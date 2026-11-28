@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.3 — 2026-11-28
+
+- If Hermes is set to compact a chat into a new session (`compression.in_place: false`), wakes armed in that Desktop or TUI chat now keep running after the compaction, including after two compactions in a row and after the app's backend restarts. Before, they were held and never ran. (#255)
+- In such a chat, `/pulse off`, pause, quiet hours and own-time settings keep applying after the compaction, and `again` re-runs the failed wake once. (#255)
+- Upgrading heals a chat that has already split in two after such a compaction: HeartBeat merges the two once and keeps the stricter settings, so a chat that was off, paused or quiet stays that way. (#255)
+- Messaging chats, and chats on Hermes's default in-place compaction, behave as before.
+- Known limit: a client crash, another window taking over the session, or an orphaned-session cleanup still reads as Stop and stays silent until Hermes reports why a turn stopped (NousResearch/hermes-agent#160325).
+
 ## 0.5.2 — 2026-11-27
 
 - If a one-time app wake reached the model before it was cut off, its failure notice now says it "may not have finished; say 'again' in its Desktop chat to run it again", not that it didn't run. (#241)
