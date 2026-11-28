@@ -132,6 +132,10 @@ class Tool:
     def __init__(self, engine, session_key_fn=current_session_key):
         self.engine, self.session_key_fn = engine, session_key_fn
 
+    def chat_platform(self, surface=''):
+        return session_platform(session_env('HERMES_SESSION_PLATFORM'), self.engine.ctx,
+                                surface=surface, source=session_env('HERMES_SESSION_SOURCE'))
+
     def app_backend_unavailable(self, *, surface='', key=None):
         platform = session_env('HERMES_SESSION_PLATFORM')
         source = session_env('HERMES_SESSION_SOURCE')
@@ -153,25 +157,27 @@ class Tool:
         if store.backend or bound_platform:
             source = session_env('HERMES_SESSION_SOURCE') if store.backend else ''
             platform = session_platform(bound_platform, self.engine.ctx, surface=surface, source=source)
-        with store.atomic():
-            if store.backend and platform in LOCAL_SURFACES and self.engine.eligible():
-                if not store.stamp_backend(key): return None
-                chat_type = chat_type or 'dm'
-            s = store.get_session(key)
-            if s is None:
-                if store.backend and store.get_meta('host:' + key) != 'backend': return None
-                store.upsert_session(Session(key, platform=platform, chat_type=chat_type,
-                    chat_id=session_env('HERMES_SESSION_CHAT_ID'), current_session_id=session_env('HERMES_SESSION_ID')))
-            else:
-                updates = {}
-                if bound_platform == 'local' and s.platform != platform and not (platform == 'local' and s.platform in LOCAL_SURFACES):
-                    updates['platform'] = platform
-                if store.backend and platform in LOCAL_SURFACES:
-                    if s.platform in ('', 'local'): updates['platform'] = platform
-                    if not s.chat_type: updates['chat_type'] = chat_type
-                if updates:
-                    store.cas_session(key, {'platform':s.platform, 'chat_type':s.chat_type}, **updates)
-            return store.get_session(key)
+        with store.thread_lock:
+            key = self.engine.chat_key(key,self.chat_platform(surface))
+            with store.atomic():
+                if store.backend and platform in LOCAL_SURFACES and self.engine.eligible():
+                    if not store.stamp_backend(key): return None
+                    chat_type = chat_type or 'dm'
+                s = store.get_session(key)
+                if s is None:
+                    if store.backend and store.get_meta('host:' + key) != 'backend': return None
+                    store.upsert_session(Session(key, platform=platform, chat_type=chat_type,
+                        chat_id=session_env('HERMES_SESSION_CHAT_ID'), current_session_id=session_env('HERMES_SESSION_ID')))
+                else:
+                    updates = {}
+                    if bound_platform == 'local' and s.platform != platform and not (platform == 'local' and s.platform in LOCAL_SURFACES):
+                        updates['platform'] = platform
+                    if store.backend and platform in LOCAL_SURFACES:
+                        if s.platform in ('', 'local'): updates['platform'] = platform
+                        if not s.chat_type: updates['chat_type'] = chat_type
+                    if updates:
+                        store.cas_session(key, {'platform':s.platform, 'chat_type':s.chat_type}, **updates)
+                return store.get_session(key)
 
     def handle(self, args, *, session_id='', **kwargs):
         result=self._handle(args,session_id=session_id,**kwargs)
@@ -512,9 +518,11 @@ class Tool:
         if p.wake_spacing_minutes>0 and session and session.last_wake_turn_at is not None:
             point=max(point,session.last_wake_turn_at+p.wake_spacing_minutes*60)
         if w.kind in {'at','owner_silent'} or watcher:
-            from .commands import quiet_until
+            from .commands import QUIET_ALL_DAY, quiet_until
             point=max(point,e.clock.now())
             point=quiet_until(e,w.session_key,urgent=w.urgent,now=point) or point
+            if point == QUIET_ALL_DAY:
+                raise Infeasible(f'{label} held by quiet hours all day')
         max_life=p.max_life_s(w)
         hard_end=(w.created_at or e.clock.now())+max_life
         due_bound=p.due_bound_s(w)
@@ -564,20 +572,22 @@ class Tool:
             if owner_requested(w): parts.append('Counts as your own reminder: not muted or capped.')
             elif agreed_watcher(w): parts.append('You asked for this watcher: not muted; daily caps still apply.')
             if w.kind in TIME_KINDS or watcher or w.kind=='owner_silent' and not w.trigger_json.get('builtin'):
-                from .commands import quiet_until
+                from .commands import QUIET_ALL_DAY, quiet_until
                 due=((s.last_human_at or e.clock.now())+parse_duration(w.trigger_json.get('after',p.checkin_after_hours*3600)) if w.kind=='owner_silent' else
                      (w.next_due_at if w.next_due_at is not None else e.clock.now()) if w.kind in TIME_KINDS else
                      w.deadline_at if w.deadline_at is not None else w.next_due_at if w.kind in PROBE_KINDS and w.next_due_at is not None else e.clock.now())
                 due=max(due,e.clock.now())
                 skip=w.kind in RECURRING_KINDS  # Poller.gate drops a recurring tick in quiet hours before spacing
                 release=quiet_until(e,w.session_key,urgent=w.urgent,now=due) if skip and not holds_messages(w) else None
-                if release and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
+                if release and release!=QUIET_ALL_DAY and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
                 if p.wake_spacing_minutes>0 and s.last_wake_turn_at is not None and not (release and skip and due==release):
                     spacing=s.last_wake_turn_at+p.wake_spacing_minutes*60
                     if spacing>due: parts.append(f'Wake spacing holds it until {local(spacing)}.')
                     due=max(due,spacing)
                 release=quiet_until(e,w.session_key,urgent=w.urgent,now=due)
-                if release and release>due: parts.append(f'Quiet hours {"hold its messages" if holds_messages(w) else "skip its ticks" if skip else "hold it"} until {local(release)}.')
+                quiet_action='hold its messages' if holds_messages(w) else 'skip its ticks' if skip else 'hold it'
+                if release==QUIET_ALL_DAY: parts.append(f'Quiet hours {quiet_action} all day.')
+                elif release and release>due: parts.append(f'Quiet hours {quiet_action} until {local(release)}.')
             if p.unanswered_gate(w,s.unanswered_count):
                 parts.append('Muted: messages are held; work still runs.' if holds_messages(w) else
                              'Muted: it waits for your reply.' if watcher else 'Muted: it is dropped unless you reply first.')

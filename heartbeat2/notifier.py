@@ -1,6 +1,7 @@
 """Profile-local v1 notifier registry and bounded closed-window notices."""
 from dataclasses import dataclass
 import logging
+from math import isfinite
 import sqlite3
 import sys
 import threading
@@ -310,7 +311,9 @@ def notice_state(engine, key):
         return 'notify failed'+error
     reason,until=_gate(engine,chat,data,engine.clock.now())
     if reason and until is None: return reason
-    if until is not None: return 'waiting until '+_time(engine,until)+' ('+reason+')'+error
+    if until is not None:
+        if not isfinite(until): return reason+(' all day' if reason=='quiet hours' else '')+error
+        return 'waiting until '+_time(engine,until)+' ('+reason+')'+error
     if data.get('state') in {'may repeat','notifier not ready'}: return data['state']+error
     return 'waiting until '+_time(engine,max(ready_at,data.get('next',0)))+error
 

@@ -15,6 +15,7 @@ from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, ba
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
 LIST_RECENT_FINISHED = 10
 FINISHED_STATUSES = FINISHED_WAKE_STATUSES
+QUIET_ALL_DAY = float('inf')
 HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h <note> | '
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
         'role every 1d [at 09:00] <charter> | role self <charter> | budget <id> <n>/day | '
@@ -33,12 +34,29 @@ def quiet_until(engine, session_key, *, urgent=False, now=None):
     if urgent and engine.policy.quiet_hours_urgent: return None
     now = engine.clock.now() if now is None else now
     override = json.loads(engine.store.get_meta('quiet:'+session_key) or '{}')
-    if override.get('until', 0) > now:
-        until=override['until']
-        return max(until,engine.policy.quiet_until(urgent=urgent,now=until) or until)
-    if 'range' in override:
-        return quiet_end(now, override['range'], engine.policy.resolved_timezone())
-    return engine.policy.quiet_until(urgent=urgent, now=now)
+    until = override['until'] if override.get('until', 0) > now else None
+    at = until if until is not None else now
+    extra = override.get('ranges', ())
+    if not extra:
+        end = (quiet_end(at, override['range'], engine.policy.resolved_timezone()) if 'range' in override
+               else engine.policy.quiet_until(urgent=urgent, now=at))
+        return end if end is not None else until
+    ranges = tuple(filter(None, (override.get('range', engine.policy.quiet_hours), *extra)))
+    if not ranges: return until
+    tz = engine.policy.resolved_timezone()
+    if len(ranges) == 1:
+        end = quiet_end(at, ranges[0], tz)
+        return end if end is not None else until
+    # Each window ends once per local day. Allow extra passes for a clock change at a day boundary.
+    for _ in range(3 * len(ranges)):
+        end = None
+        for window in ranges:
+            release = quiet_end(at, window, tz)
+            if release is not None and (end is None or release > end):
+                end = release
+        if end is None: return at if at > now else None
+        at = end
+    return QUIET_ALL_DAY
 
 
 def quiet_window(store, policy, key, now):
@@ -48,8 +66,11 @@ def quiet_window(store, policy, key, now):
     and leaves the range as it is. Returns (range, source, until): range '' means quiet hours are off."""
     override = json.loads(store.get_meta('quiet:'+key) or '{}')
     until = override['until'] if override.get('until', 0) > now else None
-    if 'range' in override: return override['range'], 'chat override', until
+    if 'range' in override:
+        return ', '.join((override['range'], *override.get('ranges', ()))), 'chat override', until
     source = policy.quiet_hours_source() if hasattr(policy, 'quiet_hours_source') else 'settings'
+    if override.get('ranges'):
+        return ', '.join(filter(None, (policy.quiet_hours, *override['ranges']))), source + ' + chat override', until
     return policy.quiet_hours, source, until
 
 
@@ -349,6 +370,8 @@ def _test(engine,w,session,cache_line,wake_cache=''):
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
     if ahead: reasons['in_flight']=f'another wake ({ahead}) takes the turn first'
+    if reason=='quiet_hours' and until is None and quiet_until(engine,session.session_key,urgent=w.urgent)==QUIET_ALL_DAY:
+        reasons['quiet_hours']='quiet hours all day'
 
     # A watcher with nothing waiting runs only when what it watches changes; its probe isn't run here.
     label='Would run on a match now: ' if w.kind in PROBE_KINDS|EVENT_KINDS and not waiting else 'Would run now: '
@@ -376,6 +399,7 @@ def handle(raw_args, runtime):
             from .tool import APP_BACKEND_REFUSAL
             return APP_BACKEND_REFUSAL
         engine.refresh()  # Never inside a transaction: refresh takes the policy lock before the store lock.
+        key = engine.chat_key(key,engine.tool.chat_platform())
         if engine.store.backend:
             session = engine.tool.identity(key=key)
             if session is None and arms and engine.tool.app_backend_unavailable(key=key):
@@ -395,6 +419,7 @@ def handle(raw_args, runtime):
                     return 'Error: /pulse needs a known app session.'
             elif session is None or not engine.deliverable(session.platform):
                 return 'Error: /pulse needs a known app session.'
+            key = session.session_key
         preview=engine.store.get_wake(rest) if action=='test' else None
         cache_line=engine.tool.cache_result(preview) if preview and preview.session_key==key else ''
         wake_cache=engine.cache_line(preview) if preview and preview.session_key==key else ''
@@ -455,7 +480,7 @@ def handle(raw_args, runtime):
             if action == 'status' and not rest:
                 status = engine.status()
                 q = quiet_until(engine,key)
-                state='on until '+_time(engine,q) if q else 'off now'
+                state='on all day' if q==QUIET_ALL_DAY else 'on until '+_time(engine,q) if q else 'off now'
                 # The range and where it comes from are always shown, so the default is known before it first holds a wake (#173).
                 window,source,until=quiet_window(engine.store,engine.policy,key,engine.clock.now())
                 if source=='chat override':
@@ -700,12 +725,18 @@ def _owntime(engine, key, rest):
             # starts (its turn arrives stale and stays silent). A turn already running finishes. A paused wake stays paused,
             # so a governor pause survives off and on; its queued turns end here too.
             wid = 'owntime_'+hashlib.sha256(key.encode()).hexdigest()[:16]
-            wake = engine.store.get_wake(wid)
-            if wake is not None and wake.status in {'active','proposed'}:
-                if not engine.store.cas_wake(wid,wake.status,expected_version=wake.version,status='cancelled',status_reason='chat_off'):
-                    raise ValueError('concurrent item change')
-            if wake is not None and wake.status in {'active','proposed','paused'}:
-                engine.cancel_occurrences(wid,'chat_off',preserve_started=True)
+            chat = engine.store.get_session(key)
+            if chat and chat.platform in LOCAL_SURFACES:
+                wakes = [w for w in engine.store.list_wakes(key) if w.trigger_json.get('own_time')]
+            else:
+                wakes = [engine.store.get_wake(wid)]
+            for wake in wakes:
+                if wake is None: continue
+                if wake.status in {'active','proposed'}:
+                    if not engine.store.cas_wake(wake.id,wake.status,expected_version=wake.version,status='cancelled',status_reason='chat_off'):
+                        raise ValueError('concurrent item change')
+                if wake.status in {'active','proposed','paused'}:
+                    engine.cancel_occurrences(wake.id,'chat_off',preserve_started=True)
         label = own_time_label(engine, key)
     if rest: engine.signal()  # The next check re-arms this chat's own time after on.
     return 'Own time: ' + label
