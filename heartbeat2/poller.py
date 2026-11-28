@@ -1157,7 +1157,8 @@ class Poller:
         message_held=self.message_hold_reason(w,s)
         from .commands import quiet_until
         quiet=quiet_until(self,s.session_key,urgent=w.urgent)
-        if quiet is not None and not message_held: return 'quiet_hours',w.kind not in RECURRING_KINDS,quiet
+        if quiet is not None and not message_held:
+            return 'quiet_hours',w.kind not in RECURRING_KINDS,quiet if math.isfinite(quiet) else None
         mute=self.policy.unanswered_gate(w,s.unanswered_count)
         if mute and w.trigger_json.get('report_back'):
             # A watcher the owner asked for may have been held by quiet hours or a cap; the mute doesn't hold its

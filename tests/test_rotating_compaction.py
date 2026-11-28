@@ -1,16 +1,16 @@
 """Desktop/TUI compaction with a transport that accepts only Hermes' live key."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 import json
 import sqlite3
 import sys
-from threading import Event
+from threading import Event, local
 from types import SimpleNamespace
 
 import pytest
 
-from heartbeat2 import commands, policy, tui_probe
+from heartbeat2 import commands, governor, policy, tui_probe
 from heartbeat2.poller import Poller
 from heartbeat2.registration import Runtime
 from test_backend_wakes import ARM, CHAT, bind, hosts, notice_sends
@@ -394,6 +394,97 @@ def test_fold_deduplicates_own_time(hosts, lineage, monkeypatch, root_status):
     assert s.get_occurrence(child.id, 'own-time-due').state == expected
 
 
+@pytest.mark.parametrize('paused_key', [K0, K1], ids=['root-paused', 'younger-paused'])
+def test_fold_preserves_governor_paused_own_time(hosts, lineage, monkeypatch, paused_key):
+    e, _ = hosts
+    e.ctx._manager.has_tui_message_injector = True
+    monkeypatch.setattr(policy, 'local_injection_supported', lambda: True)
+    s = e.store
+    for key in (K0, K1):
+        bind(monkeypatch, e, key, platform='desktop')
+        assert e.tool.identity().session_key == key
+        assert s.cas_session(key, {'episode_id': ''}, episode_id=key, last_human_at=e.clock.now())
+        assert 'on in this chat' in pulse(e, 'owntime on')
+    e.own_time()
+    paused, = s.list_wakes(paused_key)
+    duplicate, = s.list_wakes(K1 if paused_key == K0 else K0)
+    governor.pause(e, paused, 'fixture_rule')
+    assert s.add_occurrence(duplicate.id, 'queued-own-time')
+    lineage.child(K0, K1)
+
+    e.reconcile()
+    e.own_time()
+    schedule, = [w for w in s.list_wakes(K0) if w.status != 'cancelled']
+    assert (schedule.id, schedule.status, schedule.status_reason) == (
+        paused.id, 'paused', 'governor:fixture_rule')
+    assert s.get_wake(duplicate.id).status_reason == 'folded_own_time'
+    queued = s.get_occurrence(duplicate.id, 'queued-own-time')
+    assert (queued.state, queued.error, queued.force_silent) == ('superseded', 'folded_own_time', True)
+    strict_inject(e, K1, monkeypatch)
+    e.clock.advance(schedule.next_due_at - e.clock.now() + 1)
+    e.tick()
+    assert not e.ctx.calls
+    assert not s.list_occurrences(schedule.id)
+
+
+@pytest.mark.parametrize('child_window', ['13:00-16:00', '14:00-16:00'], ids=['overlap', 'touching'])
+def test_folded_quiet_blocks_one_shot_before_first_gap(hosts, lineage, monkeypatch, child_window):
+    _, e = hosts
+    for key, window in ((K0, '12:00-14:00'), (K1, child_window)):
+        bind(monkeypatch, e, key)
+        assert e.tool.identity().session_key == key
+        e.store.set_meta('quiet:' + key, json.dumps({'range': window}))
+    lineage.child(K0, K1)
+    e.reconcile()
+
+    result = e.tool.handle({**ARM, 'until': {'expires': 'in 3h'}})
+    assert not result.get('armed'), result
+    assert 'due after expiry' in result['detail']
+    assert commands.quiet_until(e, K0) == e.clock.now() + 4 * 3600
+    assert not e.store.list_wakes(K0)
+
+
+@pytest.mark.parametrize('child_window', ['15:00-16:00', ''], ids=['gap', 'single-window'])
+def test_folded_quiet_leaves_first_gap_open(hosts, lineage, monkeypatch, child_window):
+    _, e = hosts
+    for key, window in ((K0, '12:00-14:00'), (K1, child_window)):
+        bind(monkeypatch, e, key)
+        assert e.tool.identity().session_key == key
+        e.store.set_meta('quiet:' + key, json.dumps({'range': window}))
+    lineage.child(K0, K1)
+    e.reconcile()
+
+    release = e.clock.now() + 2 * 3600
+    assert commands.quiet_until(e, K0) == release
+    assert commands.quiet_until(e, K0, now=release) is None
+
+
+def test_folded_quiet_covers_all_day_until_setting_changes(hosts, lineage, monkeypatch):
+    _, e = hosts
+    bind(monkeypatch, e, K0)
+    existing = arm(e, until={'expires': 'in 8h'})
+    e.store.set_meta('quiet:' + K0, json.dumps({'range': '12:00-00:00', 'until': e.clock.now() + 3600}))
+    bind(monkeypatch, e, K1)
+    assert e.tool.identity().session_key == K1
+    e.store.set_meta('quiet:' + K1, json.dumps({'range': '00:00-12:00'}))
+    lineage.child(K0, K1)
+    e.reconcile()
+
+    result = e.tool.handle({**ARM, 'until': {'expires': 'in 18h'}})
+    assert not result.get('armed'), result
+    assert 'all day' in result['detail']
+    assert commands.quiet_until(e, K0) == float('inf')
+    assert 'on all day' in pulse(e, 'status')
+    assert 'quiet all day (chat override)' in pulse(e, 'desk')
+    strict_inject(e, K1, monkeypatch)
+    e.clock.advance(61)
+    e.tick()
+    assert not e.ctx.calls
+    assert e.store.list_occurrences(existing)[-1].error == 'quiet_hours'
+    assert pulse(e, 'quiet off') == 'Quiet for this chat: off.'
+    deliver(e, existing, K1, 'released', monkeypatch)
+
+
 @pytest.mark.parametrize('override_key', [K0, K1], ids=['root-override', 'child-override'])
 @pytest.mark.parametrize('override', ['', '16:00-17:00'], ids=['off', 'range'])
 def test_fold_quiet_preserves_inherited_settings(hosts, lineage, monkeypatch, override_key, override):
@@ -471,8 +562,11 @@ def test_inline_fold_remaps_hooks_and_delivers(hosts, lineage, monkeypatch):
 def test_startup_fold_racing_identity_does_not_recreate_split(hosts, lineage, monkeypatch):
     _, e = hosts
     split_store(e, lineage, monkeypatch)
-    scanning, release = Event(), Event()
+    scanning, identity_waiting, release = Event(), Event(), Event()
     get_session = lineage.db.get_session
+    store_type = type(e.store)
+    get_thread_lock = store_type.thread_lock.fget
+    identity_worker = local()
 
     def read(db, key):
         if key == K1:
@@ -480,12 +574,30 @@ def test_startup_fold_racing_identity_does_not_recreate_split(hosts, lineage, mo
             assert release.wait(4)
         return get_session(db, key)
 
+    @contextmanager
+    def thread_lock(store):
+        lock = get_thread_lock(store)
+        if store is e.store and getattr(identity_worker, 'observe_next_lock', False):
+            identity_worker.observe_next_lock = False
+            if lock.acquire(blocking=False):
+                lock.release()
+                pytest.fail('identity acquired the store lock before the fold released it')
+            identity_waiting.set()
+        with lock:
+            yield
+
+    def identify():
+        identity_worker.observe_next_lock = True
+        return e.tool.identity()
+
     monkeypatch.setattr(lineage.db, 'get_session', read)
+    monkeypatch.setattr(store_type, 'thread_lock', property(thread_lock))
     with ThreadPoolExecutor(max_workers=2) as threads:
         folding = threads.submit(e.reconcile)
         try:
             assert scanning.wait(2)
-            hook = threads.submit(e.tool.identity)
+            hook = threads.submit(identify)
+            assert identity_waiting.wait(2)
         finally:
             release.set()
         folding.result(timeout=4)

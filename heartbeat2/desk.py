@@ -2,7 +2,7 @@
 import json
 from types import SimpleNamespace
 
-from .commands import _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window
+from .commands import QUIET_ALL_DAY, _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window
 from .model import reads_outside_text
 from .policy import is_watcher, is_keep_warm, agreed_watcher
 from .schedule import quiet_end, zone
@@ -69,7 +69,7 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
     now, key = clock.now(), session.session_key
     # The existing command formatters/override resolver need only these read seams.
     view = SimpleNamespace(store=store, clock=clock, policy=SimpleNamespace(
-        resolved_timezone=lambda: zone(timezone), quiet_hours_urgent=policy.quiet_hours_urgent,
+        resolved_timezone=lambda: zone(timezone), quiet_hours_urgent=policy.quiet_hours_urgent, quiet_hours=policy.quiet_hours,
         quiet_until=lambda **kw: quiet_end(kw.get('now', now), policy.quiet_hours, timezone)))
     wakes = [w for w in store.list_wakes(key) if w.status in {'active', 'paused'}]
     roles = sorted((w for w in wakes if w.role), key=lambda w: (w.updated_at, w.created_at), reverse=True)
@@ -151,7 +151,9 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
         zone_name = policy.timezone_source()[0] if hasattr(policy, 'timezone_source') else str(zone(timezone))
         quiet = f'quiet hours {window} ({source}, {zone_name})' if window else f'quiet hours off ({source}, {zone_name})'
         if until is not None:
-            quiet += f', quiet until {_time(view, quiet_until(view, key) or until, compact=True)} (chat override)'
+            release = quiet_until(view, key) or until
+            period = 'all day' if release == QUIET_ALL_DAY else f'until {_time(view, release, compact=True)}'
+            quiet += f', quiet {period} (chat override)'
         # Headroom and the quiet window, so neither is learned only from a refusal or a hold (#171, #173).
         tail.append(f'- Items {used}/{policy.max_active} in this chat, {profile_used}/{policy.max_active_profile} in the profile · ' + quiet)
     reports = store.held_reports(key)

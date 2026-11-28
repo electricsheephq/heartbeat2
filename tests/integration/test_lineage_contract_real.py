@@ -18,6 +18,8 @@ def test_pinned_hermes_public_lineage(hosts, tmp_path, monkeypatch):
             pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but hermes_state is not importable')
         pytest.skip('Hermes state module unavailable')
     if not callable(getattr(SessionDB, 'get_compression_tip', None)):
+        if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
+            pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but Hermes has no compression-lineage API')
         pytest.skip('Hermes has no compression-lineage API')
 
     _, e = hosts

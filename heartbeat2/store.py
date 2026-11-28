@@ -705,11 +705,17 @@ class Store:
         def scheduled(wake):
             return wake.trigger_json.get('own_time') and wake.status in OWN_TIME_SCHEDULE_STATUSES
 
-        if not any(scheduled(wake) for wake in self.list_wakes(root)): return
+        root_schedules = [wake for wake in self.list_wakes(root) if scheduled(wake)]
+        if not root_schedules: return
+        child_schedules = [wake for wake in self.list_wakes(key) if scheduled(wake)]
+        if not child_schedules: return
+        schedules = root_schedules + child_schedules
+        # max keeps the first schedule on a tie, so the root still wins equally restrictive folds.
+        survivor = max(schedules, key=lambda wake: wake.status == 'paused')
         reason = 'folded_own_time'
-        for wake in self.list_wakes(key):
-            if scheduled(wake) and self.cas_wake(wake.id, wake.status, expected_version=wake.version,
-                                               status='cancelled', status_reason=reason):
+        for wake in schedules:
+            if wake.id != survivor.id and self.cas_wake(wake.id, wake.status, expected_version=wake.version,
+                                                        status='cancelled', status_reason=reason):
                 for occurrence in self.list_occurrences(wake.id):
                     if occurrence.state in {'pending', 'claimed'}:
                         self.cas_occurrence(wake.id, occurrence.dedupe_key, occurrence.state, 'superseded',

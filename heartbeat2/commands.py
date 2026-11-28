@@ -15,6 +15,7 @@ from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, ba
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
 LIST_RECENT_FINISHED = 10
 FINISHED_STATUSES = FINISHED_WAKE_STATUSES
+QUIET_ALL_DAY = float('inf')
 HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h <note> | '
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
         'role every 1d [at 09:00] <charter> | role self <charter> | budget <id> <n>/day | '
@@ -35,19 +36,27 @@ def quiet_until(engine, session_key, *, urgent=False, now=None):
     override = json.loads(engine.store.get_meta('quiet:'+session_key) or '{}')
     until = override['until'] if override.get('until', 0) > now else None
     at = until if until is not None else now
-    ranges = override.get('ranges', ())
-    if 'range' in override:
-        ranges = (override['range'], *ranges)
+    extra = override.get('ranges', ())
+    if not extra:
+        end = (quiet_end(at, override['range'], engine.policy.resolved_timezone()) if 'range' in override
+               else engine.policy.quiet_until(urgent=urgent, now=at))
+        return end if end is not None else until
+    ranges = tuple(filter(None, (override.get('range', engine.policy.quiet_hours), *extra)))
+    if not ranges: return until
+    tz = engine.policy.resolved_timezone()
+    if len(ranges) == 1:
+        end = quiet_end(at, ranges[0], tz)
+        return end if end is not None else until
+    # Each window ends once per local day. Allow extra passes for a clock change at a day boundary.
+    for _ in range(3 * len(ranges)):
         end = None
-    else:
-        end = engine.policy.quiet_until(urgent=urgent, now=at)
-    if ranges:
-        tz = engine.policy.resolved_timezone()
         for window in ranges:
             release = quiet_end(at, window, tz)
             if release is not None and (end is None or release > end):
                 end = release
-    return end if end is not None else until
+        if end is None: return at if at > now else None
+        at = end
+    return QUIET_ALL_DAY
 
 
 def quiet_window(store, policy, key, now):
@@ -469,7 +478,7 @@ def handle(raw_args, runtime):
             if action == 'status' and not rest:
                 status = engine.status()
                 q = quiet_until(engine,key)
-                state='on until '+_time(engine,q) if q else 'off now'
+                state='on all day' if q==QUIET_ALL_DAY else 'on until '+_time(engine,q) if q else 'off now'
                 # The range and where it comes from are always shown, so the default is known before it first holds a wake (#173).
                 window,source,until=quiet_window(engine.store,engine.policy,key,engine.clock.now())
                 if source=='chat override':

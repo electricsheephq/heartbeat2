@@ -518,9 +518,11 @@ class Tool:
         if p.wake_spacing_minutes>0 and session and session.last_wake_turn_at is not None:
             point=max(point,session.last_wake_turn_at+p.wake_spacing_minutes*60)
         if w.kind in {'at','owner_silent'} or watcher:
-            from .commands import quiet_until
+            from .commands import QUIET_ALL_DAY, quiet_until
             point=max(point,e.clock.now())
             point=quiet_until(e,w.session_key,urgent=w.urgent,now=point) or point
+            if point == QUIET_ALL_DAY:
+                raise Infeasible(f'{label} held by quiet hours all day')
         max_life=p.max_life_s(w)
         hard_end=(w.created_at or e.clock.now())+max_life
         due_bound=p.due_bound_s(w)
@@ -570,20 +572,22 @@ class Tool:
             if owner_requested(w): parts.append('Counts as your own reminder: not muted or capped.')
             elif agreed_watcher(w): parts.append('You asked for this watcher: not muted; daily caps still apply.')
             if w.kind in TIME_KINDS or watcher or w.kind=='owner_silent' and not w.trigger_json.get('builtin'):
-                from .commands import quiet_until
+                from .commands import QUIET_ALL_DAY, quiet_until
                 due=((s.last_human_at or e.clock.now())+parse_duration(w.trigger_json.get('after',p.checkin_after_hours*3600)) if w.kind=='owner_silent' else
                      (w.next_due_at if w.next_due_at is not None else e.clock.now()) if w.kind in TIME_KINDS else
                      w.deadline_at if w.deadline_at is not None else w.next_due_at if w.kind in PROBE_KINDS and w.next_due_at is not None else e.clock.now())
                 due=max(due,e.clock.now())
                 skip=w.kind in RECURRING_KINDS  # Poller.gate drops a recurring tick in quiet hours before spacing
                 release=quiet_until(e,w.session_key,urgent=w.urgent,now=due) if skip and not holds_messages(w) else None
-                if release and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
+                if release and release!=QUIET_ALL_DAY and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
                 if p.wake_spacing_minutes>0 and s.last_wake_turn_at is not None and not (release and skip and due==release):
                     spacing=s.last_wake_turn_at+p.wake_spacing_minutes*60
                     if spacing>due: parts.append(f'Wake spacing holds it until {local(spacing)}.')
                     due=max(due,spacing)
                 release=quiet_until(e,w.session_key,urgent=w.urgent,now=due)
-                if release and release>due: parts.append(f'Quiet hours {"hold its messages" if holds_messages(w) else "skip its ticks" if skip else "hold it"} until {local(release)}.')
+                quiet_action='hold its messages' if holds_messages(w) else 'skip its ticks' if skip else 'hold it'
+                if release==QUIET_ALL_DAY: parts.append(f'Quiet hours {quiet_action} all day.')
+                elif release and release>due: parts.append(f'Quiet hours {quiet_action} until {local(release)}.')
             if p.unanswered_gate(w,s.unanswered_count):
                 parts.append('Muted: messages are held; work still runs.' if holds_messages(w) else
                              'Muted: it waits for your reply.' if watcher else 'Muted: it is dropped unless you reply first.')
