@@ -370,6 +370,8 @@ def _test(engine,w,session,cache_line,wake_cache=''):
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
     if ahead: reasons['in_flight']=f'another wake ({ahead}) takes the turn first'
+    if reason=='quiet_hours' and until is None and quiet_until(engine,session.session_key,urgent=w.urgent)==QUIET_ALL_DAY:
+        reasons['quiet_hours']='quiet hours all day'
 
     # A watcher with nothing waiting runs only when what it watches changes; its probe isn't run here.
     label='Would run on a match now: ' if w.kind in PROBE_KINDS|EVENT_KINDS and not waiting else 'Would run now: '

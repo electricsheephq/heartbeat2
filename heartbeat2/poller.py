@@ -955,8 +955,8 @@ class Poller:
                 # A folded chat can already have a live schedule under its younger wake ID.
                 schedules=[item for item in s.list_wakes(session.session_key)
                            if item.trigger_json.get('own_time') and item.status_reason!='folded_own_time']
-                w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),
-                       w or next(iter(schedules),None))
+                fallback=w if w is not None and w.status_reason!='folded_own_time' else next(iter(schedules),None)
+                w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
             if w is None:
                 s.create_wake(Wake(session.session_key,
                     'This is your own time. Look at your desk: work on what you own, follow up on something you noticed, '
