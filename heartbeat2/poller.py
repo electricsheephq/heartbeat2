@@ -20,7 +20,7 @@ from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, o
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, HEADS_UP_PREFIX, OWN_TIME_SCHEDULE_STATUSES
 from . import governor, serving, tui_probe
-from .own_time_file import NOTE_FILE_STATUS, read_note_file
+from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, read_note_file
 
 LOG = logging.getLogger('heartbeat2')
 RETRY_DELAYS = (30,60,300,900,3600)
@@ -1391,9 +1391,14 @@ class Poller:
         s=self.store
         if w.trigger_json.get('own_time'):
             middle=None
-            if self.policy.own_time_note_file:
-                middle,reason=read_note_file(self.policy.own_time_note_file,self.ctx._manager)
-                s.set_meta(NOTE_FILE_STATUS,reason)
+            if note_file := self.policy.own_time_note_file:
+                try:
+                    middle,reason=read_note_file(note_file,self.ctx._manager)
+                except (Exception, SystemExit) as exc:
+                    if isinstance(exc, SystemExit) and not is_config_refusal(exc):
+                        raise
+                    middle,reason=None,'Hermes config unavailable'
+                s.set_meta(NOTE_FILE_STATUS,reason+'\n'+note_file if reason else '')
             w=replace(w,note=self.own_time_note(middle))
         from .wake_text import render_wake, render_keep_warm, escape_text
         from .desk import render_desk

@@ -127,6 +127,10 @@ def note_workspace(engine, tmp_path, monkeypatch):
     runtime_cwd = ModuleType('agent.runtime_cwd')
     runtime_cwd.resolve_agent_cwd = lambda: workspace
     monkeypatch.setitem(sys.modules, 'agent.runtime_cwd', runtime_cwd)
+    scope = ModuleType('tools.terminal_scope')
+    scope.terminal_env = lambda key, default='': default
+    scope.build_profile_terminal_scope = lambda home: {}
+    monkeypatch.setitem(sys.modules, 'tools.terminal_scope', scope)
     monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
     return workspace
 
@@ -243,7 +247,7 @@ def test_note_file_protects_the_profile_by_directory_identity(engine, note_works
     engine.dispatch(pending(engine, own(engine)))
     assert 'Inline fallback.' in engine.ctx.calls[-1][0]
     [line] = note_status(engine)
-    assert 'outside the workspace' in line
+    assert 'inside the Hermes home' in line
 
 
 def test_note_file_falls_back_when_unreadable(engine, note_workspace, monkeypatch):
@@ -296,7 +300,7 @@ def test_note_file_byte_cap(engine, note_workspace, extra):
     if extra:
         assert 'Inline fallback.' in text and prefix not in text
         [line] = note_status(engine)
-        assert 'truncated' in line and '8 KiB' in line
+        assert line == 'Own time note file: file is larger than 8 KiB; using the inline note or default.'
     else:
         assert prefix in text and 'Inline fallback.' not in text
         assert not note_status(engine)
@@ -321,3 +325,186 @@ def test_setting_changes_refresh_existing_note_without_rescheduling(engine):
         assert 'Write.' not in updated.note
         assert updated.next_due_at == wake.next_due_at
     assert updated.note == DEFAULT_NOTE
+
+
+@pytest.fixture
+def multiplex_scope(engine, note_workspace, monkeypatch):
+    engine.ctx.runner.config.multiplex_profiles = True
+    engine.ctx.runner._served_profile_homes = {'unit': engine.ctx._manager.home_path}
+    constants = ModuleType('hermes_constants')
+    constants.hermes_home_key = lambda home: home.resolve()
+    monkeypatch.setitem(sys.modules, 'hermes_constants', constants)
+    scope = {}
+    config = ModuleType('hermes_cli.config')
+    config.load_config_readonly = lambda: {'terminal': {
+        'cwd': scope.get('TERMINAL_CWD', ''), 'backend': scope.get('TERMINAL_ENV', 'local'),
+    }}
+    monkeypatch.setitem(sys.modules, 'hermes_cli.config', config)
+
+    def build(home):
+        assert home == engine.ctx._manager.home_path
+        return scope
+
+    monkeypatch.setattr(sys.modules['tools.terminal_scope'], 'build_profile_terminal_scope', build, raising=False)
+    return scope
+
+
+@pytest.mark.parametrize('cwd', [None, '.', 'auto', 'cwd', 'work', '~/work', 'absolute'])
+def test_multiplex_note_uses_profile_workspace(engine, multiplex_scope, tmp_path, monkeypatch, cwd):
+    from heartbeat2.own_time_file import read_note_file
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    launch = tmp_path / 'launch'
+    launch.mkdir()
+    monkeypatch.chdir(launch)
+    work = (launch if cwd == 'work' else tmp_path) / 'work'
+    work.mkdir()
+    if cwd is not None:
+        multiplex_scope['TERMINAL_CWD'] = str(work) if cwd == 'absolute' else cwd
+    workspace = work if cwd in {'work', '~/work', 'absolute'} else tmp_path
+    (workspace / 'note.md').write_text('Routed profile note.', encoding='utf-8')
+    assert read_note_file('note.md', engine.ctx._manager) == ('Routed profile note.', '')
+
+
+@pytest.mark.parametrize('backend', ['ssh', 'docker'])
+@pytest.mark.parametrize('surface', ['multiplex', 'standalone', 'tui'])
+def test_note_file_refuses_nonlocal_terminal(engine, note_workspace, multiplex_scope, monkeypatch,
+                                             backend, surface):
+    from heartbeat2.own_time_file import read_note_file
+
+    engine.ctx.runner.config.multiplex_profiles = surface == 'multiplex'
+    if surface == 'tui':
+        engine.ctx._manager.has_gateway_message_injector = False
+        engine.ctx._manager.has_tui_message_injector = True
+        server = ModuleType('tui_gateway.server')
+        server._profile_configured_cwd = lambda home: str(note_workspace)
+        monkeypatch.setitem(sys.modules, 'tui_gateway.server', server)
+    multiplex_scope.update(TERMINAL_ENV=backend, TERMINAL_CWD=str(note_workspace))
+    monkeypatch.setattr(sys.modules['tools.terminal_scope'], 'terminal_env',
+                        lambda key, default='': multiplex_scope.get(key, default))
+    (note_workspace / 'note.md').write_text('Local file.', encoding='utf-8')
+    assert read_note_file('note.md', engine.ctx._manager) == (None, 'the terminal runs on another host')
+
+
+@pytest.mark.parametrize(('workspace', 'target', 'allowed'), [
+    ('.hermes/profiles/active', '.hermes/profiles/active/AUTH.JSON', False),
+    ('.hermes/profiles/active', '.hermes/profiles/active/auth.json', False),
+    ('.hermes/profiles/active', '.hermes/profiles/active/config.yaml', False),
+    ('.', '.hermes/config.yaml', False),
+    ('.', '.hermes/sessions/s.json', False),
+    ('.', '.hermes/profiles/other/auth.json', False),
+    ('.', '.hermes/profiles/other/sessions/x.json', False),
+    ('.', 'symlink-to-other-auth', False),
+    ('.hermes/profiles', '.hermes/profiles/other/auth.json', False),
+    ('.hermes/workspace', '.hermes/workspace/mind/own-time.md', True),
+    ('.hermes/profiles/active/workspace', '.hermes/profiles/active/workspace/mind/own-time.md', True),
+    ('.', 'notes/own-time.md', True),
+])
+def test_note_file_hermes_home_boundaries(engine, note_workspace, tmp_path, monkeypatch,
+                                          workspace, target, allowed):
+    from heartbeat2.own_time_file import read_note_file
+
+    monkeypatch.setenv('HOME', str(tmp_path))
+    root = tmp_path / '.hermes'
+    active = root / 'profiles/active'
+    active.mkdir(parents=True)
+    engine.ctx._manager.home_path = active
+    workspace = tmp_path / workspace
+    monkeypatch.setattr(sys.modules['agent.runtime_cwd'], 'resolve_agent_cwd', lambda: workspace)
+    requested = tmp_path / target
+    path = root / 'profiles/other/auth.json' if requested.name == 'symlink-to-other-auth' else requested
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text('Fixture note.', encoding='utf-8')
+    if path != requested:
+        requested.symlink_to(path)
+    expected = ('Fixture note.', '') if allowed else (None, 'inside the Hermes home')
+    assert read_note_file(str(requested), engine.ctx._manager) == expected
+
+
+def test_note_file_uses_hermes_root_resolver(engine, note_workspace, tmp_path, monkeypatch):
+    from heartbeat2.own_time_file import read_note_file
+
+    root = tmp_path / 'custom-hermes-root'
+    root.mkdir()
+    (root / 'config.yaml').write_text('Fixture config.', encoding='utf-8')
+    constants = ModuleType('hermes_constants')
+
+    def resolve_root(*, home):
+        assert home == note_workspace.parent
+        return root
+
+    constants.get_default_hermes_root = resolve_root
+    monkeypatch.setitem(sys.modules, 'hermes_constants', constants)
+    monkeypatch.setattr(sys.modules['agent.runtime_cwd'], 'resolve_agent_cwd', lambda: tmp_path)
+    assert read_note_file('custom-hermes-root/config.yaml', engine.ctx._manager) == (
+        None, 'inside the Hermes home',
+    )
+
+
+class ConfigRefusal(SystemExit):
+    pass
+
+
+@pytest.mark.parametrize('site', ['scope', 'render'])
+@pytest.mark.parametrize('detected', [True, False], ids=['imported', 'fallback'])
+def test_config_refusal_keeps_poller_running(engine, multiplex_scope, monkeypatch, site, detected):
+    def refuse(*args):
+        raise ConfigRefusal('fixture config refusal')
+
+    backend = ModuleType('hermes_cli.config_backend')
+    if detected:
+        backend.ConfigBackendUnavailable = ConfigRefusal
+    monkeypatch.setitem(sys.modules, 'hermes_cli.config_backend', backend)
+    if site == 'scope':
+        monkeypatch.setattr(sys.modules['tools.terminal_scope'], 'build_profile_terminal_scope', refuse)
+        monkeypatch.setattr(sys.modules['hermes_cli.config'], 'load_config_readonly', refuse)
+    else:
+        monkeypatch.setattr('heartbeat2.poller.read_note_file', refuse)
+    file_settings(engine)
+    pending(engine, own(engine))
+    engine.tick()
+    assert 'Inline fallback.' in engine.ctx.calls[-1][0]
+    assert note_status(engine) == [
+        'Own time note file: Hermes config unavailable; using the inline note or default.',
+    ]
+
+
+@pytest.mark.parametrize('exception', [SystemExit, KeyboardInterrupt])
+@pytest.mark.parametrize('site', ['scope', 'render'])
+def test_note_file_preserves_process_exit(engine, multiplex_scope, monkeypatch, exception, site):
+    def interrupt(*args):
+        raise exception
+
+    if site == 'scope':
+        monkeypatch.setattr(sys.modules['tools.terminal_scope'], 'build_profile_terminal_scope', interrupt)
+        monkeypatch.setattr(sys.modules['hermes_cli.config'], 'load_config_readonly', interrupt)
+    else:
+        monkeypatch.setattr('heartbeat2.poller.read_note_file', interrupt)
+    file_settings(engine)
+    pending(engine, own(engine))
+    with pytest.raises(exception):
+        engine.tick()
+
+
+@pytest.mark.parametrize('contents', ['', ' \t\n'])
+def test_blank_note_file_uses_inline_note(engine, note_workspace, contents):
+    (note_workspace / 'note.md').write_text(contents, encoding='utf-8')
+    file_settings(engine)
+    engine.dispatch(pending(engine, own(engine)))
+    assert 'Inline fallback.' in engine.ctx.calls[-1][0]
+    assert note_status(engine) == ['Own time note file: file is empty; using the inline note or default.']
+
+
+def test_note_file_directory_has_regular_file_reason(engine, note_workspace):
+    (note_workspace / 'note.md').mkdir()
+    file_settings(engine)
+    engine.dispatch(pending(engine, own(engine)))
+    assert note_status(engine) == ['Own time note file: not a regular file; using the inline note or default.']
+
+
+def test_note_file_status_only_applies_to_the_current_path(engine, note_workspace):
+    file_settings(engine)
+    engine.dispatch(pending(engine, own(engine)))
+    assert note_status(engine)
+    file_settings(engine, 'another.md')
+    assert not note_status(engine)

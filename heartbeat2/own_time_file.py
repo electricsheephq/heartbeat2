@@ -10,47 +10,99 @@ NOTE_FILE_LIMIT = 8192
 NOTE_FILE_STATUS = 'own_time_note_file_status'
 
 
+def is_config_refusal(exc):
+    try:
+        from hermes_cli.config_backend import ConfigBackendUnavailable
+    except ImportError:
+        return isinstance(exc, SystemExit) and type(exc) is not SystemExit
+    return isinstance(exc, ConfigBackendUnavailable)
+
+
 def _workspace(manager):
-    if not getattr(manager, 'has_gateway_message_injector', False) and getattr(manager, 'has_tui_message_injector', False):
+    tui = (not getattr(manager, 'has_gateway_message_injector', False)
+           and getattr(manager, 'has_tui_message_injector', False))
+    injector = getattr(manager, '_gateway_message_injector', None)
+    multiplex = injector and getattr(getattr(injector[0], 'config', None), 'multiplex_profiles', False)
+    if multiplex or tui:
+        # A poller thread has no routed turn's terminal scope.
+        from tools.terminal_scope import build_profile_terminal_scope
+        scope = build_profile_terminal_scope(manager.home_path)
+        backend = scope.get('TERMINAL_ENV')
+    else:
+        from tools.terminal_scope import terminal_env
+        backend = terminal_env('TERMINAL_ENV')
+    if (backend or 'local').strip().lower() != 'local':
+        return None
+    if multiplex:
+        cwd = (scope.get('TERMINAL_CWD') or '').strip()
+        if cwd in {'', '.', 'auto', 'cwd'}:
+            try:
+                from gateway.cwd_placeholder import resolve_placeholder_terminal_cwd
+            except ImportError:
+                cwd = str(Path.home())
+            else:
+                cwd = resolve_placeholder_terminal_cwd(
+                    configured_cwd=cwd, terminal_backend='local', messaging_cwd=None,
+                    docker_mount_cwd_to_workspace=False, home_fallback=str(Path.home()),
+                )
+        return Path(cwd).expanduser()
+    if tui:
         from tui_gateway.server import _profile_configured_cwd
         if cwd := _profile_configured_cwd(manager.home_path):
             return Path(cwd)
-    injector = getattr(manager, '_gateway_message_injector', None)
-    if injector and getattr(getattr(injector[0], 'config', None), 'multiplex_profiles', False):
-        # A poller thread has no routed turn's terminal scope. Use this profile's
-        # configured cwd instead of the launch profile's process environment.
-        from hermes_cli.config import load_config_readonly
-        cwd = Path(load_config_readonly()['terminal']['cwd']).expanduser()
-        if not cwd.is_absolute():
-            raise ValueError
-        return cwd
     from agent.runtime_cwd import resolve_agent_cwd
     return resolve_agent_cwd()
 
 
+def _hermes_dir_stats(home):
+    try:
+        from hermes_constants import get_default_hermes_root
+    except ImportError:
+        root = home.parent.parent if home.parent.name == 'profiles' else home
+    else:
+        root = get_default_hermes_root(home=home)
+    yield home.stat()
+    yield root.stat()
+    profiles = root / 'profiles'
+    if profiles.is_dir():
+        for profile in profiles.iterdir():
+            try:
+                info = profile.stat()
+            except FileNotFoundError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                yield info
+
+
 def read_note_file(raw, manager):
     try:
-        workspace = _workspace(manager).resolve(strict=True)
+        workspace = _workspace(manager)
+    except (Exception, SystemExit) as exc:
+        if isinstance(exc, SystemExit) and not is_config_refusal(exc):
+            raise
+        return None, 'Hermes config unavailable'
+    if workspace is None:
+        return None, 'the terminal runs on another host'
+    try:
+        workspace = workspace.resolve(strict=True)
         root = workspace.stat()
-        home = Path(manager.home_path).stat()
     except Exception:
         return None, 'Hermes workspace unavailable'
     try:
         path = (workspace / raw).resolve(strict=True)
         if not path.is_relative_to(workspace):
             return None, 'outside the workspace'
-        profile = next((p for p in path.parents if os.path.samestat(p.stat(), home)), None)
-        if profile is not None:
-            if not workspace.is_relative_to(profile):
-                return None, 'outside the workspace'
-            if path.relative_to(profile).parts[0].casefold() in {'config.yaml', 'state.db', 'sessions', 'plugin-data'}:
-                return None, 'protected Hermes file'
+        # Only Hermes directories strictly above the workspace may contain a readable note.
+        parents = [p.stat() for p in path.parents if p.is_relative_to(workspace)]
+        if any(os.path.samestat(home, parent) for home in _hermes_dir_stats(Path(manager.home_path))
+               for parent in parents):
+            return None, 'inside the Hermes home'
         check_file_read(path)
         before = path.stat()
+        if not stat.S_ISREG(before.st_mode):
+            return None, 'not a regular file'
         if before.st_nlink > 1:
             return None, 'file has multiple hard links'
-        if not stat.S_ISREG(before.st_mode):
-            return None, 'unreadable (requires a regular file)'
         # Walk the resolved names from an open root so directory swaps can't redirect the read.
         flags = os.O_DIRECTORY | os.O_NOFOLLOW
         with ExitStack() as stack:
@@ -68,9 +120,10 @@ def read_note_file(raw, manager):
                     return None, 'file changed before reading'
                 data = source.read(NOTE_FILE_LIMIT)
                 if max(opened.st_size, os.fstat(fd).st_size) > NOTE_FILE_LIMIT:
-                    return None, 'read truncated at 8 KiB (file too large)'
+                    return None, 'file is larger than 8 KiB'
     except FileNotFoundError:
         return None, 'file missing'
     except (OSError, ValueError, RuntimeError):
         return None, 'file unreadable or protected'
-    return data.decode('utf-8', errors='replace'), ''
+    text = data.decode('utf-8', errors='replace')
+    return (text, '') if text.strip() else (None, 'file is empty')

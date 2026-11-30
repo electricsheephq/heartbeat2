@@ -537,8 +537,9 @@ def handle(raw_args, runtime):
                 if engine.policy.own_time_hours or engine.store.get_meta('own_time_off:'+key)=='1' or engine.store.get_meta('own_time_on:'+key)=='1':
                     lines.append('Own time: '+own_time_label(engine,key))
                 from .own_time_file import NOTE_FILE_STATUS
-                if engine.policy.own_time_note_file and (reason := engine.store.get_meta(NOTE_FILE_STATUS)):
-                    lines.append(f'Own time note file: {reason}. Using the inline note or default.')
+                reason,_,note_file=(engine.store.get_meta(NOTE_FILE_STATUS) or '').partition('\n')
+                if reason and note_file and note_file==engine.policy.own_time_note_file:
+                    lines.append(f'Own time note file: {reason}; using the inline note or default.')
                 if held: lines.append(f'Held items: {held}')
                 if engine.store.backend and held and engine.other_backend_delivers():
                     lines.append(OTHER_BACKEND_WINDOW)
