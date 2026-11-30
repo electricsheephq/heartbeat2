@@ -714,6 +714,10 @@ class Intake:
                         end_episode(e,key)
                         s.set_meta('held_since:'+o.id,'')
                         s.cas_session(key,{'busy_epoch':e.epoch},last_wake_turn_at=now)
+                    elif not is_keep_warm(w) and (current:=s.get_session(key)):
+                        # The gateway can start a turn well after it accepted it (behind an owner turn): wake spacing
+                        # counts from the real start too, so the next wake turn in this chat keeps its distance (#269).
+                        s.cas_session(key,{'last_wake_turn_at':current.last_wake_turn_at},last_wake_turn_at=now)
                     s.cas_wake(w.id,w.status,expected_version=w.version,fires=w.fires+1,model_turns=w.model_turns+1,last_fired_at=now)
                     e.ledger(w,fires=1,model_turns=1)
                 return None

@@ -110,21 +110,64 @@ def test_a_late_start_does_not_skip_the_next_tick(engine, creator, expr, minimum
     assert engine.store.get_wake(wake.id).next_due_at == first + period
 
 
-def test_a_tick_during_a_late_running_turn_is_coalesced(engine):
-    # The 10:00 turn starts 14.5 min late and is still running at 10:15: no 10:15 turn is queued behind it, so two
-    # turns of one wake never start minutes apart; the next tick is 10:30.
+def tick_until_injected(engine, limit, step=5):
+    calls = len(engine.ctx.calls)
+    while engine.clock.now() < limit:
+        engine.clock.advance(step)
+        engine.tick()
+        if len(engine.ctx.calls) > calls:
+            return engine.clock.now()
+    return None
+
+
+def test_a_tick_during_a_late_gateway_turn_waits_for_wake_spacing(engine):
+    # The gateway accepts the 10:00 turn at once but starts it at 10:09:55, behind an owner turn, and it runs past
+    # 10:15. The 10:15 tick is kept and waits for the turn; wake spacing counts from the real start, not the hand-off.
     wake, first = arm_cron(engine, 'user', QUARTER_HOURLY, 900)
     engine.clock.advance(first + 5 - engine.clock.now())
     engine.tick()
-    engine.clock.advance(first + 875 - engine.clock.now())
+    engine.clock.advance(first + 595 - engine.clock.now())
+    start(engine)
+    assert engine.store.get_session(wake.session_key).last_wake_turn_at == first + 595
+    engine.clock.advance(first + 905 - engine.clock.now())
+    engine.tick()
+    assert engine.store.get_occurrence(wake.id, f't:{first + 900:.17g}').state == 'pending'
+    engine.clock.advance(first + 995 - engine.clock.now())
+    end(engine, outcome='progress')
+    spacing = engine.policy.wake_spacing_minutes * 60
+    assert tick_until_injected(engine, first + 1800) == first + 595 + spacing
+    assert engine.store.get_wake(wake.id).next_due_at == first + 1800
+
+
+def test_a_tick_queued_behind_an_interrupted_turn_still_runs(engine):
+    # The 10:00 turn is still running at 10:15, then ends interrupted: the 10:15 tick that waited for it still runs.
+    wake, first = arm_cron(engine, 'user', QUARTER_HOURLY, 900)
+    engine.clock.advance(first + 5 - engine.clock.now())
+    engine.tick()
     start(engine)
     engine.clock.advance(first + 905 - engine.clock.now())
     engine.tick()
-    assert engine.store.get_occurrence(wake.id, f't:{first + 900:.17g}') is None
+    key = f't:{first + 900:.17g}'
+    assert engine.store.get_occurrence(wake.id, key).state == 'pending'
     engine.clock.advance(30)
+    engine.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True)
+    assert engine.store.get_occurrence(wake.id, f't:{first:.17g}').state == 'interrupted'
+    assert tick_until_injected(engine, first + 1800) is not None
+    assert engine.store.get_occurrence(wake.id, key).state == 'claimed'
+
+
+def test_a_non_numeric_tick_key_schedules_from_now(engine):
+    # Only test helpers write such keys; the turn end falls back to measuring from now instead of raising.
+    wake, first = arm_cron(engine, 'user', QUARTER_HOURLY, 900)
+    engine.store.cas_wake(wake.id, 'active', next_due_at=None)
+    engine.store.add_occurrence(wake.id, 't:test')
+    engine.tick()
+    start(engine)
+    engine.clock.advance(60)
     end(engine, outcome='progress')
-    assert engine.store.get_wake(wake.id).next_due_at == first + 1800
-    assert engine.store.list_occurrences(wake.id, state='pending') == []
+    now = engine.clock.now()
+    assert engine.store.get_wake(wake.id).next_due_at == schedule.next_cron(
+        QUARTER_HOURLY, now=now, timezone='UTC', minimum_interval_s=900)
 
 
 def test_pause_count_includes_the_tick_after_an_overdue_cron():

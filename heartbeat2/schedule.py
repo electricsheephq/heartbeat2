@@ -148,8 +148,9 @@ def next_cron_after(expr: str, *, scheduled: float, started: float, now: float,
     """The next cron tick after a fire scheduled at `scheduled` and taken up at `started`, strictly after `now`.
 
     The minimum interval is measured between scheduled ticks, so poll lag and turn length don't push the next tick back.
-    A tick taken up late (an outage) keeps at least `minimum − CRON_LATE_GRACE_S` from that moment. Turn starts of one
-    wake are kept apart by the poller (no new tick while a turn is queued or running) and by the chat's wake spacing."""
+    A tick taken up late (an outage) keeps at least `minimum − CRON_LATE_GRACE_S` from that moment. A tick that comes due
+    during a turn waits for it (one at most); the chat's wake spacing, counted from each turn's real start, keeps the two
+    turns apart."""
     if not minimum_interval_s:
         return next_cron(expr, now=now, timezone=timezone)
     if not math.isfinite(minimum_interval_s) or minimum_interval_s < 0:
