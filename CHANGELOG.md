@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.5 — 2026-11-30
+
+- A cron wake whose minimum interval is close to its own tick period no longer skips ticks. The minimum is now measured between scheduled ticks, not from when the last turn ended. An owner `*/15 * * * *` at the 15-minute floor fires every 15 minutes again, and an hourly agent cron fires every hour even when its turns run long or start late. A tick that comes due during a turn of the same wake waits for that turn, as before. A tick taken up late after downtime still keeps at least the minimum, less one minute, before the next one. The timed-pause preview counts these ticks the same way. (#269)
+- Wake spacing (`wake_spacing_minutes`) now counts from when a wake turn really starts in gateway and local chats, not only from when HeartBeat handed it to Hermes. When the gateway starts a turn late, for example behind your own message, the next wake turn in that chat still waits the full spacing. (#269)
+
 ## 0.5.4 — 2026-11-30
 
 - `pulse` now refuses `scratch` on any action other than `respond`, and says how to fix the request. Before, `update` with only `scratch` (or `pause`, `resume` or `create` carrying it) answered ok and changed nothing, so an agent believed its notes were saved. Scratch is still written with `respond` during the wake's own turn; standing instructions change with `update` and `note`. (#265)
