@@ -142,7 +142,7 @@ Outcomes: `progress` (you did something useful, even silently), `no_change` (not
 - In messaging chats, notify=false → your final reply is not posted; the work still counts. Write no text alongside tool calls on a wake turn: Hermes can post that text even when you stay silent. Never type silence markers in messaging chats.
 - In Desktop and TUI chats everything you write shows in the window. When notify=false, still call pulse respond, then reply with exactly `[SILENT]` and nothing else. While messages are held, reply with exactly `[SILENT]` even when you respond with notify=true: HeartBeat keeps the summary, not your reply.
 - `notify=true` delivers one short, specific message. Do not guilt an absent owner or mention machinery, IDs or ledgers in that message.
-- Scratch is your notebook for this wake: it replaces the prior scratch. Scratch and next_check commit only when the turn completes successfully. `next_check` applies to `every`, `self` and role wakes that aren't cron, not to probes or one-time wakes; a cron wake follows its schedule. The last respond wins.
+- Scratch is your notebook for this wake: it replaces the prior scratch. Scratch and next_check commit only when the turn completes successfully. `next_check` applies to `every`, `self` and role wakes that aren't cron, not to probes or one-time wakes; a cron wake follows its schedule. The last respond wins. `outcome`, `notify`, `summary`, `next_check` and `scratch` go only with `respond`; any other action refuses them.
 
 For an `every`, `self` or role wake (not cron), you may request the next check:
 

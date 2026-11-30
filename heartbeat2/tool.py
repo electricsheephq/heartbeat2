@@ -35,6 +35,13 @@ PARAMETERS = obj({
     'notify':BOOL, 'summary':STR, 'next_check':STR, 'scratch':STR,
 })
 PARAMETERS['required'] = ['action']
+# Fields only respond reads; any other action refuses them (#265, #267). Any key counts, null included.
+RESPOND_ONLY = ('scratch', 'next_check', 'outcome', 'notify', 'summary')
+RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
+                      'next_check': 'to change when it runs, update trigger',
+                      'outcome': 'to end a wake, cancel it',
+                      'notify': 'outside a wake turn, tell the owner in your reply',
+                      'summary': 'outside a wake turn, tell the owner in your reply'}
 DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake; '
@@ -233,11 +240,13 @@ class Tool:
                 value = trigger['after'].strip()
                 at = value if value.startswith('+') or value.lower().startswith('in ') else 'in ' + value
                 args = {**args, 'trigger': {'kind': 'at', 'at': at}}
-            if 'scratch' in args and args.get('action') != 'respond':
-                # Scratch belongs to a wake's own turn; every other action used to ignore it and still answer ok (#265).
+            respond_only = [f for f in RESPOND_ONLY if f in args]
+            if respond_only and args.get('action') != 'respond':
+                # These belong to a wake's own turn; every other action used to ignore them and still answer ok (#265, #267).
                 # Checked before identity, so a refused request doesn't register the chat.
-                raise ValueError("scratch is written with action: respond during the wake's own turn; "
-                                 'to change standing instructions, update note')
+                hints = dict.fromkeys(RESPOND_ONLY_HINTS[f] for f in respond_only)
+                raise ValueError(f"{', '.join(respond_only)} {'is' if len(respond_only) == 1 else 'are'} written with "
+                                 "action: respond during the wake's own turn; " + '; '.join(hints))
             key = self.session_key_fn()
             s = self.identity(key=key)
             if s is None:
