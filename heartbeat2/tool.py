@@ -226,6 +226,10 @@ class Tool:
                 pause_seconds = parse_duration(args['pause_for'])
                 if not 60 <= pause_seconds <= e.policy.max_lifetime_days * 86400:
                     raise ValueError(f'pause_for must be between 1 minute and {e.policy.max_lifetime_days:g} days (max_lifetime_days)')
+            if 'scratch' in args and action != 'respond':
+                # Scratch belongs to a wake's own turn; every other action used to ignore it and still answer ok (#265).
+                raise ValueError("scratch is written with action: respond during the wake's own turn; "
+                                 'to change standing instructions, update note')
             with e.store.atomic():
                 s = e.store.get_session(s.session_key)
                 flight = e.intake.flight_for(session_id, s.session_key)
