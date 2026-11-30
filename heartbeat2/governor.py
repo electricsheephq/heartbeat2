@@ -7,7 +7,7 @@ from dataclasses import replace
 import logging
 from .model import RECURRING_KINDS, PROBE_KINDS
 from .policy import cap_counts, is_keep_warm
-from .schedule import local_day, next_cron, next_every, parse_duration
+from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration
 
 VALUABLE = {'progress','done','needs_attention'}
 
@@ -91,7 +91,7 @@ def owner_answer(engine,wake,answer):
         return {'ok':True,'cadence_s':interval,'cache':engine.cache_line(w,seconds=interval)} if answer=='slow' else {'ok':True}
 
 
-def apply(engine,wake,*,next_check=None,not_after=None):
+def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
     s,p=engine.store,engine.policy
     w=s.get_wake(wake.id)
     if w.status!='active': return
@@ -117,14 +117,25 @@ def apply(engine,wake,*,next_check=None,not_after=None):
         eff=interval(w,eff,ttl,floor)
         updates['eff_interval_s']=eff
         if w.kind=='cron':
-            due=next_cron(w.trigger_json['cron'],now=engine.clock.now(),timezone=p.resolved_timezone(),
-                          minimum_interval_s=w.base_interval_s or 0)
+            expr=w.trigger_json['cron']
+            now=engine.clock.now()
+            tz=p.resolved_timezone()
+            scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
+
+            def next_due(minimum):
+                if scheduled is None:
+                    return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum)
+                started=fire.started_at if fire.started_at is not None else scheduled
+                return next_cron_after(expr,scheduled=scheduled,started=started,now=now,timezone=tz,
+                                       minimum_interval_s=minimum)
+
+            due=next_due(w.base_interval_s or 0)
             skips=p.noop_backoff_factor**min(k,16)-1
             kept,added=set(),0
             # A bounded number of cron times is materialised; a larger backoff
             # jumps the cron search boundary rather than burning a long loop.
             if skips>256:
-                due=next_cron(w.trigger_json['cron'],now=engine.clock.now(),timezone=p.resolved_timezone(),minimum_interval_s=eff)
+                due=next_due(eff)
             else:
                 for _ in range(skips):
                     key=f't:{due:.17g}'
@@ -193,7 +204,7 @@ def finish(engine,wake,occurrence):
                       **engine.usage_counts(occurrence))
         w=s.get_wake(w.id)
         if engine.end_max_fires(w): return
-        apply(engine,w,next_check=occurrence.next_check_s)
+        apply(engine,w,next_check=occurrence.next_check_s,fire=occurrence)
         history=[o for o in s.list_occurrences(w.id) if o.state=='done']
         babysit_done=w.babysit and (occurrence.notify or
             len(history)>=3 and all(o.outcome=='no_change' for o in history[-3:]))
@@ -229,7 +240,7 @@ def engagement(engine,o,*,next_check=None,late=False):
         s.cas_wake(w.id,w.status,expected_version=w.version,engaged=w.engaged+1,noop_streak=0,ignored_streak=0)
         engine.ledger(w,engaged=1)
         if not late:
-            engine.evaluate(s.get_wake(w.id),lambda:apply(engine,s.get_wake(w.id),next_check=next_check))
+            engine.evaluate(s.get_wake(w.id),lambda:apply(engine,s.get_wake(w.id),next_check=next_check,fire=o))
         elif s.get_meta('governed:'+o.id):  # Not yet governed: finish applies the schedule with this credit counted.
             engine.evaluate(s.get_wake(w.id),lambda:_late(engine,w.id,backoff))
 
