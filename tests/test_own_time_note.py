@@ -1,4 +1,5 @@
 import builtins
+from hashlib import sha256
 import io
 import os
 import sys
@@ -131,6 +132,8 @@ def note_workspace(engine, tmp_path, monkeypatch):
     scope.terminal_env = lambda key, default='': default
     scope.build_profile_terminal_scope = lambda home: {}
     monkeypatch.setitem(sys.modules, 'tools.terminal_scope', scope)
+    monkeypatch.setitem(sys.modules, 'tui_gateway.launch_profile_policy',
+                        ModuleType('tui_gateway.launch_profile_policy'))
     monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
     return workspace
 
@@ -386,6 +389,51 @@ def test_note_file_refuses_nonlocal_terminal(engine, note_workspace, multiplex_s
     assert read_note_file('note.md', engine.ctx._manager) == (None, 'the terminal runs on another host')
 
 
+@pytest.mark.parametrize(('surface', 'process', 'profile', 'launch'), [
+    ('tui', 'ssh', '', ''),
+    ('multiplex', 'ssh', '', ''),
+    ('tui', 'local', '', 'ssh'),
+    ('multiplex', 'local', '', 'ssh'),
+    ('standalone', 'local', 'ssh', ''),
+    ('standalone', 'local', '', 'ssh'),
+    ('tui', '', 'local', 'local'),
+    ('multiplex', 'local', '', 'local'),
+    ('standalone', 'local', 'local', 'local'),
+])
+def test_note_file_checks_all_terminal_backend_signals(engine, multiplex_scope, note_workspace,
+                                                      monkeypatch, surface, process, profile, launch):
+    from heartbeat2.own_time_file import read_note_file
+
+    manager = engine.ctx._manager
+    engine.ctx.runner.config.multiplex_profiles = surface == 'multiplex'
+    if surface == 'tui':
+        manager.has_gateway_message_injector = False
+        manager.has_tui_message_injector = True
+        server = ModuleType('tui_gateway.server')
+        server._profile_configured_cwd = lambda home: str(note_workspace)
+        monkeypatch.setitem(sys.modules, 'tui_gateway.server', server)
+
+    monkeypatch.setenv('TERMINAL_ENV', process)
+    scope = sys.modules['tools.terminal_scope']
+    monkeypatch.setattr(scope, 'terminal_env', os.environ.get)
+    profile_scope = {'TERMINAL_CWD': str(note_workspace)}
+    if profile:
+        profile_scope['TERMINAL_ENV'] = profile
+
+    def build(home, *, env_overlay=None):
+        assert home == manager.home_path
+        return {**(env_overlay or {}), **profile_scope}
+
+    monkeypatch.setattr(scope, 'build_profile_terminal_scope', build)
+    launch_policy = ModuleType('tui_gateway.launch_profile_policy')
+    launch_policy.launch_terminal_env = lambda: {'TERMINAL_ENV': launch}
+    monkeypatch.setitem(sys.modules, 'tui_gateway.launch_profile_policy', launch_policy)
+    (note_workspace / 'note.md').write_text('Local file.', encoding='utf-8')
+    expected = ((None, 'the terminal runs on another host') if 'ssh' in (process, profile, launch)
+                else ('Local file.', ''))
+    assert read_note_file('note.md', manager) == expected
+
+
 @pytest.mark.parametrize(('workspace', 'target', 'allowed'), [
     ('.hermes/profiles/active', '.hermes/profiles/active/AUTH.JSON', False),
     ('.hermes/profiles/active', '.hermes/profiles/active/auth.json', False),
@@ -469,6 +517,19 @@ def test_config_refusal_keeps_poller_running(engine, multiplex_scope, monkeypatc
     ]
 
 
+def test_note_file_reports_other_workspace_exceptions(engine, multiplex_scope, monkeypatch):
+    def fail_scope(*args):
+        raise RuntimeError('fixture workspace failure')
+
+    monkeypatch.setattr(sys.modules['tools.terminal_scope'], 'build_profile_terminal_scope', fail_scope)
+    file_settings(engine)
+    engine.dispatch(pending(engine, own(engine)))
+    assert 'Inline fallback.' in engine.ctx.calls[-1][0]
+    assert note_status(engine) == [
+        'Own time note file: Hermes workspace unavailable; using the inline note or default.',
+    ]
+
+
 @pytest.mark.parametrize('exception', [SystemExit, KeyboardInterrupt])
 @pytest.mark.parametrize('site', ['scope', 'render'])
 def test_note_file_preserves_process_exit(engine, multiplex_scope, monkeypatch, exception, site):
@@ -508,3 +569,34 @@ def test_note_file_status_only_applies_to_the_current_path(engine, note_workspac
     assert note_status(engine)
     file_settings(engine, 'another.md')
     assert not note_status(engine)
+
+
+def test_note_file_status_hashes_a_surrogate_path(engine, note_workspace):
+    from heartbeat2.own_time_file import NOTE_FILE_STATUS
+
+    path = 'missing-\udcff.md'
+    file_settings(engine, path)
+    engine.dispatch(pending(engine, own(engine)))
+    assert 'Inline fallback.' in engine.ctx.calls[-1][0]
+    assert note_status(engine) == ['Own time note file: file missing; using the inline note or default.']
+    assert engine.store.get_meta(NOTE_FILE_STATUS) == 'file missing\n' + sha256(
+        path.encode('utf-8', 'surrogatepass'),
+    ).hexdigest()
+
+
+def test_note_file_status_write_failure_keeps_the_turn(engine, note_workspace, monkeypatch, caplog):
+    from heartbeat2.own_time_file import NOTE_FILE_STATUS
+
+    set_meta = engine.store.set_meta
+
+    def fail_status(key, value):
+        if key == NOTE_FILE_STATUS:
+            raise RuntimeError('fixture status write failure')
+        return set_meta(key, value)
+
+    monkeypatch.setattr(engine.store, 'set_meta', fail_status)
+    file_settings(engine)
+    engine.dispatch(pending(engine, own(engine)))
+    assert 'Inline fallback.' in engine.ctx.calls[-1][0]
+    assert any(record.levelname == 'WARNING' and 'note file status' in record.message
+               for record in caplog.records)

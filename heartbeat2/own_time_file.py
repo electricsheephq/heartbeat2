@@ -1,5 +1,6 @@
 """Read a bounded owner note from the Hermes workspace at dispatch."""
 from contextlib import ExitStack
+from hashlib import sha256
 import os
 from pathlib import Path
 import stat
@@ -8,6 +9,10 @@ from .probes import check_file_read
 
 NOTE_FILE_LIMIT = 8192
 NOTE_FILE_STATUS = 'own_time_note_file_status'
+
+
+def note_file_digest(setting):
+    return sha256(setting.encode('utf-8', 'surrogatepass')).hexdigest()
 
 
 def is_config_refusal(exc):
@@ -19,19 +24,24 @@ def is_config_refusal(exc):
 
 
 def _workspace(manager):
+    from tools.terminal_scope import build_profile_terminal_scope, terminal_env
+
     tui = (not getattr(manager, 'has_gateway_message_injector', False)
            and getattr(manager, 'has_tui_message_injector', False))
     injector = getattr(manager, '_gateway_message_injector', None)
     multiplex = injector and getattr(getattr(injector[0], 'config', None), 'multiplex_profiles', False)
-    if multiplex or tui:
-        # A poller thread has no routed turn's terminal scope.
-        from tools.terminal_scope import build_profile_terminal_scope
-        scope = build_profile_terminal_scope(manager.home_path)
-        backend = scope.get('TERMINAL_ENV')
+    scope = build_profile_terminal_scope(manager.home_path)
+    backends = [terminal_env('TERMINAL_ENV'), scope.get('TERMINAL_ENV')]
+    try:
+        from tui_gateway.launch_profile_policy import launch_terminal_env
+    except ImportError as exc:
+        if exc.name not in {'tui_gateway', 'tui_gateway.launch_profile_policy'}:
+            raise
     else:
-        from tools.terminal_scope import terminal_env
-        backend = terminal_env('TERMINAL_ENV')
-    if (backend or 'local').strip().lower() != 'local':
+        launch_scope = build_profile_terminal_scope(manager.home_path, env_overlay=launch_terminal_env())
+        backends.append(launch_scope.get('TERMINAL_ENV'))
+    # A remote launch backend may also block a local secondary profile's note.
+    if any((backend or '').strip().lower() not in ('', 'local') for backend in backends):
         return None
     if multiplex:
         cwd = (scope.get('TERMINAL_CWD') or '').strip()
@@ -78,9 +88,11 @@ def read_note_file(raw, manager):
     try:
         workspace = _workspace(manager)
     except (Exception, SystemExit) as exc:
-        if isinstance(exc, SystemExit) and not is_config_refusal(exc):
+        if is_config_refusal(exc):
+            return None, 'Hermes config unavailable'
+        if isinstance(exc, SystemExit):
             raise
-        return None, 'Hermes config unavailable'
+        return None, 'Hermes workspace unavailable'
     if workspace is None:
         return None, 'the terminal runs on another host'
     try:
