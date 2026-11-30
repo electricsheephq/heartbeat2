@@ -95,6 +95,21 @@ config_schema:
     max: 168
     label: "Own time (hours between turns)"
     description: "0 = off. The agent gets a turn of its own this often to work on its roles, follow things up, reflect or rest. Each is a full model turn; quiet hours hold its messages, not its work."
+  own_time_note:
+    type: str
+    default: ""
+    label: "Own time note"
+    description: "Replace the middle of the own-time note with up to 4,000 characters. Blank uses the default."
+  own_time_note_file:
+    type: str
+    default: ""
+    label: "Own time note file"
+    description: "Path inside the Hermes workspace. Read when own time fires. A readable file up to 8 KiB overrides the inline note."
+  own_time_playbox:
+    type: str
+    default: ""
+    label: "Own time playbox"
+    description: "Name up to 5 comma-separated paths, up to 200 characters each, in the own-time note. HeartBeat only mentions them."
   daily_cost_limit_usd:
     type: number
     default: 0

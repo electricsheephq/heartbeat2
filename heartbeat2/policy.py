@@ -188,6 +188,9 @@ class Policy:
     max_model_wakes_per_day: int = 24
     daily_cost_limit_usd: float = 0.0
     own_time_hours: int = 0
+    own_time_note: str = ""
+    own_time_note_file: str = ""
+    own_time_playbox: str = ""
     role_turns_per_day_default: int = 6
     role_turns_per_day_max: int = 12
     max_children_per_wake_turn: int = 3
@@ -273,6 +276,17 @@ class Policy:
                 value = float(value)
                 if not math.isfinite(value) or value < 0:
                     raise ValueError(f'invalid nonnegative number setting: {f.name}')
+            elif f.name in {"own_time_note", "own_time_note_file", "own_time_playbox"}:
+                if not isinstance(value, str):
+                    raise ValueError(f"{f.name} must be text")
+                if f.name == "own_time_note" and len(value) > 4000:
+                    raise ValueError("own_time_note must be at most 4000 characters")
+                value = value.strip()
+                if f.name == "own_time_playbox" and value:
+                    paths = [path.strip() for path in value.split(",")]
+                    if len(paths) > 5 or any(not path or len(path) > 200 for path in paths):
+                        raise ValueError("own_time_playbox must contain up to 5 non-empty paths of at most 200 characters each")
+                    value = ", ".join(paths)
             else:
                 # YAML 1.1 turns yes/no/on/off into bools before we see them.
                 if isinstance(value, bool):
