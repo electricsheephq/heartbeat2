@@ -58,6 +58,17 @@ def test_tool_count_stops_at_expiry_and_max_fires(engine, limits):
     assert result.get('skips', {}).get('fires') == (3 if 'expires_in' in limits else 2)
 
 
+def test_tool_overdue_every_counts_from_the_pause_start_like_the_poller(engine):
+    # Due 30 min ago, 2 h cadence, paused for 1 h 45 min: the poller would run the overdue tick now and the next one
+    # 2 h from now, after the pause ends, so no scheduled fire falls inside the pause.
+    now = engine.clock.now()
+    wake = arm(engine, 'every', trigger_json={'kind': 'every', 'every': '2h'},
+               eff_interval_s=7200, next_due_at=now - 1800)
+    result = pause(engine, wake.id, pause_for='1h45m')
+    assert result.get('ok') and engine.store.get_wake(wake.id).status == 'paused', result
+    assert 'skips' not in result
+
+
 def test_tool_anchored_every_keeps_wall_time_over_dst(engine):
     tz = ZoneInfo('America/New_York')
     engine.policy = replace(engine.policy, timezone=tz.key)
