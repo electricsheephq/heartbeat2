@@ -426,11 +426,10 @@ def test_note_file_checks_all_terminal_backend_signals(engine, multiplex_scope, 
 
     monkeypatch.setattr(scope, 'build_profile_terminal_scope', build)
     launch_policy = ModuleType('tui_gateway.launch_profile_policy')
-    launch_policy.launch_terminal_env = lambda: {'TERMINAL_ENV': launch}
+    launch_policy._snapshot = {'TERMINAL_ENV': launch, 'OTHER': 'x'}  # already frozen by Hermes
     monkeypatch.setitem(sys.modules, 'tui_gateway.launch_profile_policy', launch_policy)
-    secret_scope = ModuleType('agent.secret_scope')
-    secret_scope.is_multiplex_active = lambda: True
-    monkeypatch.setitem(sys.modules, 'agent.secret_scope', secret_scope)
+    monkeypatch.setitem(sys.modules, 'tui_gateway', ModuleType('tui_gateway'))
+    sys.modules['tui_gateway'].launch_profile_policy = launch_policy
     (note_workspace / 'note.md').write_text('Local file.', encoding='utf-8')
     expected = ((None, 'the terminal runs on another host') if 'ssh' in (process, profile, launch)
                 else ('Local file.', ''))
@@ -438,9 +437,10 @@ def test_note_file_checks_all_terminal_backend_signals(engine, multiplex_scope, 
 
 
 @pytest.mark.parametrize('process', ['local', 'ssh'])
-def test_note_lookup_never_freezes_the_launch_env_before_multiplexing(engine, note_workspace, monkeypatch, process):
-    # Hermes freezes its launch env on the first launch_terminal_env() call; before multiplexing is active,
-    # HeartBeat must read the live env instead, or a later launch-profile setting would be lost (review DD1).
+@pytest.mark.parametrize('multiplex_flag', [False, True])
+def test_note_lookup_never_captures_the_launch_env(engine, note_workspace, monkeypatch, process, multiplex_flag):
+    # Hermes freezes its launch env on the first capture, process-wide; HeartBeat must never be that capture,
+    # even when a messaging gateway set the multiplex flag before Hermes captured (review DD1, delta 3).
     from heartbeat2.own_time_file import read_note_file
 
     manager = engine.ctx._manager
@@ -450,18 +450,22 @@ def test_note_lookup_never_freezes_the_launch_env_before_multiplexing(engine, no
     monkeypatch.setattr(scope, 'build_profile_terminal_scope',
                         lambda home, *, env_overlay=None: {'TERMINAL_CWD': str(note_workspace)})
     launch_policy = ModuleType('tui_gateway.launch_profile_policy')
+    launch_policy._snapshot = None
 
-    def frozen():
-        raise AssertionError('launch_terminal_env() called before multiplexing is active')
+    def capture():
+        raise AssertionError('HeartBeat captured the launch env')
 
-    launch_policy.launch_terminal_env = frozen
+    launch_policy.capture_launch_env = launch_policy.launch_terminal_env = capture
     monkeypatch.setitem(sys.modules, 'tui_gateway.launch_profile_policy', launch_policy)
+    monkeypatch.setitem(sys.modules, 'tui_gateway', ModuleType('tui_gateway'))
+    sys.modules['tui_gateway'].launch_profile_policy = launch_policy
     secret_scope = ModuleType('agent.secret_scope')
-    secret_scope.is_multiplex_active = lambda: False
+    secret_scope.is_multiplex_active = lambda: multiplex_flag
     monkeypatch.setitem(sys.modules, 'agent.secret_scope', secret_scope)
     (note_workspace / 'note.md').write_text('Local file.', encoding='utf-8')
     expected = (None, 'the terminal runs on another host') if process == 'ssh' else ('Local file.', '')
     assert read_note_file('note.md', manager) == expected
+    assert launch_policy._snapshot is None
 
 
 @pytest.mark.parametrize(('workspace', 'target', 'allowed'), [
