@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from .model import Wake, agent_authored
 
 _DURATION = re.compile(r"(\d+(?:\.\d+)?)\s*(s(?:econds?|ecs?)?|m(?:inutes?|ins?)?|h(?:ours?|rs?)?|d(?:ays?)?|w(?:eeks?|ks?)?)", re.I)
+PAUSE_SKIP_CAP = 50
 
 
 def parse_duration(value: str | float) -> float:
@@ -236,3 +237,41 @@ def time_due(wake: Wake, *, now: float, catch_up_s: float,
         next_due = next_every(now, wake.eff_interval_s, jitter_unit=jitter_unit,
             cache_ttl=cache_ttl if agent_authored(wake) else None,minimum_s=minimum_s)
     return DueTime("pending", key, due, next_due)
+
+
+def skipped_fires(wake: Wake, start: float, until: float, *, timezone: str | tzinfo,
+                  cap: int = PAUSE_SKIP_CAP) -> tuple[int, float | None]:
+    """Count scheduled fires in (start, until], up to cap, starting at the stored due time."""
+    try:
+        due = wake.next_due_at
+        if wake.kind not in {"cron", "every"} or due is None or due > until:
+            return 0, None
+        anchor = (wake.trigger_json.get("at") or None) if wake.kind == "every" else None
+        interval = wake.eff_interval_s
+
+        def next_fire(now):
+            if wake.kind == "cron":
+                return next_cron(wake.trigger_json["cron"], now=now, timezone=timezone,
+                                 minimum_interval_s=interval or 0)
+            return next_every(now, interval, anchor=anchor, timezone=timezone)
+
+        if due <= start:
+            # Like time_due, an overdue tick is coalesced and the next one is scheduled from now (here, the pause start).
+            due = next_fire(start)
+        # A fire at or after expiry, or past max_fires, would never have run, so it isn't skipped either.
+        limit = cap if wake.max_fires is None else min(cap, max(0, wake.max_fires - wake.fires))
+        count, first = 0, None
+        while (count < limit and start < due <= until
+               and (wake.expires_at is None or due < wake.expires_at)):
+            if first is None:
+                first = due
+            count += 1
+            if count == limit or due == until:
+                break
+            following = next_fire(due)
+            if not following > due:
+                return 0, None
+            due = following
+        return count, first
+    except Exception:
+        return 0, None
