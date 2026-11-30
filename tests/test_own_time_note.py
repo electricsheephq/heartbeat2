@@ -428,9 +428,39 @@ def test_note_file_checks_all_terminal_backend_signals(engine, multiplex_scope, 
     launch_policy = ModuleType('tui_gateway.launch_profile_policy')
     launch_policy.launch_terminal_env = lambda: {'TERMINAL_ENV': launch}
     monkeypatch.setitem(sys.modules, 'tui_gateway.launch_profile_policy', launch_policy)
+    secret_scope = ModuleType('agent.secret_scope')
+    secret_scope.is_multiplex_active = lambda: True
+    monkeypatch.setitem(sys.modules, 'agent.secret_scope', secret_scope)
     (note_workspace / 'note.md').write_text('Local file.', encoding='utf-8')
     expected = ((None, 'the terminal runs on another host') if 'ssh' in (process, profile, launch)
                 else ('Local file.', ''))
+    assert read_note_file('note.md', manager) == expected
+
+
+@pytest.mark.parametrize('process', ['local', 'ssh'])
+def test_note_lookup_never_freezes_the_launch_env_before_multiplexing(engine, note_workspace, monkeypatch, process):
+    # Hermes freezes its launch env on the first launch_terminal_env() call; before multiplexing is active,
+    # HeartBeat must read the live env instead, or a later launch-profile setting would be lost (review DD1).
+    from heartbeat2.own_time_file import read_note_file
+
+    manager = engine.ctx._manager
+    monkeypatch.setenv('TERMINAL_ENV', process)
+    scope = sys.modules['tools.terminal_scope']
+    monkeypatch.setattr(scope, 'terminal_env', lambda name: '')
+    monkeypatch.setattr(scope, 'build_profile_terminal_scope',
+                        lambda home, *, env_overlay=None: {'TERMINAL_CWD': str(note_workspace)})
+    launch_policy = ModuleType('tui_gateway.launch_profile_policy')
+
+    def frozen():
+        raise AssertionError('launch_terminal_env() called before multiplexing is active')
+
+    launch_policy.launch_terminal_env = frozen
+    monkeypatch.setitem(sys.modules, 'tui_gateway.launch_profile_policy', launch_policy)
+    secret_scope = ModuleType('agent.secret_scope')
+    secret_scope.is_multiplex_active = lambda: False
+    monkeypatch.setitem(sys.modules, 'agent.secret_scope', secret_scope)
+    (note_workspace / 'note.md').write_text('Local file.', encoding='utf-8')
+    expected = (None, 'the terminal runs on another host') if process == 'ssh' else ('Local file.', '')
     assert read_note_file('note.md', manager) == expected
 
 

@@ -31,15 +31,20 @@ def _workspace(manager):
     injector = getattr(manager, '_gateway_message_injector', None)
     multiplex = injector and getattr(getattr(injector[0], 'config', None), 'multiplex_profiles', False)
     scope = build_profile_terminal_scope(manager.home_path)
-    backends = [terminal_env('TERMINAL_ENV'), scope.get('TERMINAL_ENV')]
+    backends = [terminal_env('TERMINAL_ENV'), scope.get('TERMINAL_ENV'), os.environ.get('TERMINAL_ENV')]
     try:
+        from agent.secret_scope import is_multiplex_active
         from tui_gateway.launch_profile_policy import launch_terminal_env
     except ImportError as exc:
-        if exc.name not in {'tui_gateway', 'tui_gateway.launch_profile_policy'}:
+        if exc.name not in {'agent.secret_scope', 'tui_gateway', 'tui_gateway.launch_profile_policy'}:
             raise
     else:
-        launch_scope = build_profile_terminal_scope(manager.home_path, env_overlay=launch_terminal_env())
-        backends.append(launch_scope.get('TERMINAL_ENV'))
+        # Hermes freezes its launch env on the first launch_terminal_env() call, so read the overlay only once
+        # multiplexing has frozen it; before that the live env above is the launch profile's (as Hermes's own
+        # _launch_env does).
+        if is_multiplex_active():
+            launch_scope = build_profile_terminal_scope(manager.home_path, env_overlay=launch_terminal_env())
+            backends.append(launch_scope.get('TERMINAL_ENV'))
     # A remote launch backend may also block a local secondary profile's note.
     if any((backend or '').strip().lower() not in ('', 'local') for backend in backends):
         return None
