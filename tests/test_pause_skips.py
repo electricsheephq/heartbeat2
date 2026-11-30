@@ -69,6 +69,15 @@ def test_tool_overdue_every_counts_from_the_pause_start_like_the_poller(engine):
     assert 'skips' not in result
 
 
+def test_tool_every_count_is_labelled_an_estimate(engine):
+    # Each later fire of a plain every wake carries the poller's jitter, so the count is "about"; cron stays exact.
+    wake = arm(engine, 'every', trigger_json={'kind': 'every', 'every': '2h'},
+               eff_interval_s=7200, next_due_at=engine.clock.now() + 3600)
+    result = pause(engine, wake.id, pause_for='4h')
+    assert result['skips'] == {'fires': 2, 'first': result['skips']['first'], 'approx': True}
+    assert result['receipt'].startswith('This pause skips about 2 scheduled fires (first at ')
+
+
 def test_tool_anchored_every_keeps_wall_time_over_dst(engine):
     tz = ZoneInfo('America/New_York')
     engine.policy = replace(engine.policy, timezone=tz.key)

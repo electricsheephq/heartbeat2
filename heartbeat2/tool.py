@@ -82,12 +82,17 @@ def pause_skip_notice(engine, wake, start, until):
     except Exception:
         return None
     skips = {'fires': count, 'first': local}
-    if count == 1:
-        return skips, f'This pause skips 1 scheduled fire at {local}.'
+    # A plain `every` wake's later fires carry the poller's random jitter, so near the pause's ends the count can be off by one.
+    approx = wake.kind == 'every' and not wake.trigger_json.get('at')
     if count == PAUSE_SKIP_CAP:
         skips['at_least'] = True
-    label = f'at least {count}' if count == PAUSE_SKIP_CAP else str(count)
-    return skips, f'This pause skips {label} scheduled fires (first at {local}).'
+        return skips, f'This pause skips at least {count} scheduled fires (first at {local}).'
+    if approx:
+        skips['approx'] = True
+        return skips, f'This pause skips about {count} scheduled {"fire" if count == 1 else "fires"} (first at {local}).'
+    if count == 1:
+        return skips, f'This pause skips 1 scheduled fire at {local}.'
+    return skips, f'This pause skips {count} scheduled fires (first at {local}).'
 
 
 def filter_text(w, limit=None):
