@@ -14,9 +14,10 @@ from heartbeat2.policy import Policy, is_owner
 from test_engine import KEY, arm, end, engine, pending, session, start
 
 
-NOTE = ('This is your own time. Look at your desk: work on what you own, follow up on something '
-        'you noticed, think something through, tidy your notes or memory, or rest. '
-        "Message the owner only if it's worth their attention.")
+NOTE = ("This is your own time. It's yours: do what you want with it. You may work on something you own, "
+        "follow up on something you noticed, write, explore an idea, think something through, or just rest; "
+        "no output is owed. Your desk and work queue are there if you choose them, but they aren't own time "
+        "unless you choose them. Message the owner only if it's worth their attention.")
 OWN_ID = 'owntime_' + hashlib.sha256(KEY.encode()).hexdigest()[:16]
 
 

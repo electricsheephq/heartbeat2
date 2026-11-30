@@ -4,7 +4,7 @@ Coalescing/claim/refund follows Hermes heartbeat.py; fingerprint gating follows
 cron/monitor.py; estop and busy ordering follows gateway/run_goals.py.
 """
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -20,6 +20,7 @@ from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, o
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, HEADS_UP_PREFIX, OWN_TIME_SCHEDULE_STATUSES
 from . import governor, serving, tui_probe
+from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
 LOG = logging.getLogger('heartbeat2')
 RETRY_DELAYS = (30,60,300,900,3600)
@@ -935,6 +936,16 @@ class Poller:
         if self.policy.dm_only and chat.chat_type!='dm': return 'dm_only'
         return '' if meta('own_time_on:'+key)=='1' else 'not_opted_in'
 
+    def own_time_note(self, middle=None):
+        if middle is None:
+            middle=self.policy.own_time_note or (
+                "It's yours: do what you want with it. You may work on something you own, follow up on something you noticed, "
+                "write, explore an idea, think something through, or just rest; no output is owed. "
+                "Your desk and work queue are there if you choose them, but they aren't own time unless you choose them.")
+        if self.policy.own_time_playbox:
+            middle+=f" Your own things: wants, ideas, writing: {self.policy.own_time_playbox}."
+        return f"This is your own time. {middle} Message the owner only if it's worth their attention."
+
     def own_time(self):
         s,now=self.store,self.clock.now()
         hours=self.policy.own_time_hours
@@ -954,6 +965,7 @@ class Poller:
         floor=max(self.policy.min_interval_minutes,self.policy.agent_ungated_floor_minutes)*60
         interval=max(hours*3600,floor)
         maximum=max(2*hours*3600,floor)
+        note=self.own_time_note()[:2000]  # Match the wake column limit; render the full note at dispatch.
         for session in s.list_sessions():
             if not deliverable_platform(session.platform) or self.own_time_refusal(session,session.session_key): continue
             if session.last_human_at is None or not session.episode_id: continue
@@ -966,15 +978,14 @@ class Poller:
                 fallback=w if w is not None and w.status_reason!='folded_own_time' else next(iter(schedules),None)
                 w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
             if w is None:
-                s.create_wake(Wake(session.session_key,
-                    'This is your own time. Look at your desk: work on what you own, follow up on something you noticed, '
-                    'think something through, tidy your notes or memory, or rest. Message the owner only if it\'s worth their attention.',
-                    'self',id=wid,platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,
+                s.create_wake(Wake(session.session_key,note,'self',id=wid,
+                    platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,
                     armed_session_id=session.current_session_id,creator='user',title='Own time',reason='Own time.',
                     trigger_json={'builtin':True,'own_time':True,'hours':hours,'floor':floor},base_interval_s=interval,eff_interval_s=interval,
                     pacing_min_s=floor,pacing_max_s=maximum,next_due_at=now+interval))
                 continue
             updates={}
+            if w.note!=note: updates['note']=note
             # Every reason own time stops on its own comes back here, once this chat may have it again ('not_dm' is 0.4.1's).
             reactivate=w.status in {'done','orphaned'} or w.status=='cancelled' and w.status_reason in {'settings','non_gateway','not_dm','dm_only','chat_off','not_opted_in'}
             if w.trigger_json.get('hours')!=hours or w.trigger_json.get('floor',floor)!=floor or reactivate:
@@ -1378,6 +1389,23 @@ class Poller:
 
     def render_occurrence(self,w,o,session,*,held_by='',message_held='',cache_line='',handoffs='',held_reports=''):
         s=self.store
+        if w.trigger_json.get('own_time'):
+            middle=None
+            if note_file := self.policy.own_time_note_file:
+                try:
+                    middle,reason=read_note_file(note_file,self.ctx._manager)
+                except (Exception, SystemExit) as exc:
+                    if is_config_refusal(exc):
+                        middle,reason=None,'Hermes config unavailable'
+                    elif isinstance(exc, SystemExit):
+                        raise
+                    else:
+                        middle,reason=None,'file unreadable or protected'
+                try:
+                    s.set_meta(NOTE_FILE_STATUS,reason+'\n'+note_file_digest(note_file) if reason else '')
+                except Exception:
+                    LOG.warning('Could not save own time note file status')
+            w=replace(w,note=self.own_time_note(middle))
         from .wake_text import render_wake, render_keep_warm, escape_text
         from .desk import render_desk
         from .intake import marker_tag
