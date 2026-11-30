@@ -262,12 +262,15 @@ def skipped_fires(wake: Wake, start: float, until: float, *, timezone: str | tzi
             else:
                 # The poller coalesces overdue ticks before scheduling the next one.
                 due = next_fire(start)
+        # A fire at or after expiry, or past max_fires, would never have run, so it isn't skipped either.
+        limit = cap if wake.max_fires is None else min(cap, max(0, wake.max_fires - wake.fires))
         count, first = 0, None
-        while count < cap and start < due <= until:
+        while (count < limit and start < due <= until
+               and (wake.expires_at is None or due < wake.expires_at)):
             if first is None:
                 first = due
             count += 1
-            if count == cap or due == until:
+            if count == limit or due == until:
                 break
             following = next_fire(due)
             if not following > due:
