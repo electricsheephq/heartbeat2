@@ -145,7 +145,11 @@ def next_cron(expression: str, *, now: float, timezone: str | tzinfo,
 
 def next_cron_after(expr: str, *, scheduled: float, started: float, now: float,
                     timezone: str | tzinfo, minimum_interval_s: float | None) -> float:
-    """Find the next future cron tick after applying the fire's minimum interval."""
+    """The next cron tick after a fire scheduled at `scheduled` and taken up at `started`, strictly after `now`.
+
+    The minimum interval is measured between scheduled ticks, so poll lag and turn length don't push the next tick back.
+    A tick taken up late (an outage) keeps at least `minimum − CRON_LATE_GRACE_S` from that moment. Turn starts of one
+    wake are kept apart by the poller (no new tick while a turn is queued or running) and by the chat's wake spacing."""
     if not minimum_interval_s:
         return next_cron(expr, now=now, timezone=timezone)
     if not math.isfinite(minimum_interval_s) or minimum_interval_s < 0:
@@ -269,8 +273,13 @@ def skipped_fires(wake: Wake, start: float, until: float, *, timezone: str | tzi
             return next_every(now, interval, anchor=anchor, timezone=timezone)
 
         if due <= start:
-            # Like time_due, an overdue tick is coalesced and the next one is scheduled from now (here, the pause start).
-            due = next_fire(start)
+            # Like time_due, an overdue tick is coalesced and the next one is scheduled from now (here, the pause start);
+            # a cron's minimum is measured from the overdue tick itself, as time_due does.
+            if wake.kind == "cron":
+                due = next_cron_after(wake.trigger_json["cron"], scheduled=due, started=start, now=start,
+                                      timezone=timezone, minimum_interval_s=interval)
+            else:
+                due = next_fire(start)
         # A fire at or after expiry, or past max_fires, would never have run, so it isn't skipped either.
         limit = cap if wake.max_fires is None else min(cap, max(0, wake.max_fires - wake.fires))
         count, first = 0, None

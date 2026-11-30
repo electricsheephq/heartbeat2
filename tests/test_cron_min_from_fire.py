@@ -85,3 +85,51 @@ def test_poller_and_governor_keep_cron_cadence(engine, creator, expr, minimum, t
 def test_pause_count_agrees_with_owner_cron_cadence(engine):
     wake, pause_start, until, fires, _ = run_cadence(engine, 'user', QUARTER_HOURLY, 900, 60, 2)
     assert schedule.skipped_fires(wake, pause_start, until, timezone='UTC') == (len(fires), fires[0])
+
+
+def arm_cron(engine, creator, expr, minimum):
+    first = schedule.next_cron(expr, now=engine.clock.now(), timezone='UTC')
+    wake = arm(engine, 'cron', creator=creator, trigger_json={'cron': expr},
+               base_interval_s=minimum, eff_interval_s=minimum, next_due_at=first)
+    return wake, first
+
+
+@pytest.mark.parametrize(('creator', 'expr', 'minimum', 'start_late', 'turn_length', 'period'), [
+    pytest.param('user', QUARTER_HOURLY, 900, 240, 60, 900, id='owner-4min-late'),
+    pytest.param('agent', HOURLY, 3300, 600, 300, 3600, id='agent-10min-late'),
+])
+def test_a_late_start_does_not_skip_the_next_tick(engine, creator, expr, minimum, start_late, turn_length, period):
+    # Chat spacing or a busy chat can start a turn minutes after the poller took up its tick; the next tick still runs.
+    wake, first = arm_cron(engine, creator, expr, minimum)
+    engine.clock.advance(first + 5 - engine.clock.now())
+    engine.tick()
+    engine.clock.advance(first + start_late - engine.clock.now())
+    start(engine)
+    engine.clock.advance(turn_length)
+    end(engine, outcome='progress')
+    assert engine.store.get_wake(wake.id).next_due_at == first + period
+
+
+def test_a_tick_during_a_late_running_turn_is_coalesced(engine):
+    # The 10:00 turn starts 14.5 min late and is still running at 10:15: no 10:15 turn is queued behind it, so two
+    # turns of one wake never start minutes apart; the next tick is 10:30.
+    wake, first = arm_cron(engine, 'user', QUARTER_HOURLY, 900)
+    engine.clock.advance(first + 5 - engine.clock.now())
+    engine.tick()
+    engine.clock.advance(first + 875 - engine.clock.now())
+    start(engine)
+    engine.clock.advance(first + 905 - engine.clock.now())
+    engine.tick()
+    assert engine.store.get_occurrence(wake.id, f't:{first + 900:.17g}') is None
+    engine.clock.advance(30)
+    end(engine, outcome='progress')
+    assert engine.store.get_wake(wake.id).next_due_at == first + 1800
+    assert engine.store.list_occurrences(wake.id, state='pending') == []
+
+
+def test_pause_count_includes_the_tick_after_an_overdue_cron():
+    # Paused 5 s after 10:00 with 10:00 still due: the poller would schedule 10:15, which the pause to 10:20 skips.
+    from heartbeat2.model import Wake
+    wake = Wake('agent:main:telegram:dm:unit', 'Check.', 'cron', next_due_at=TEN, eff_interval_s=900,
+                trigger_json={'cron': QUARTER_HOURLY})
+    assert schedule.skipped_fires(wake, TEN + 5, TEN + 1200, timezone='UTC') == (1, TEN + 900)

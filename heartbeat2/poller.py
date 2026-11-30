@@ -854,7 +854,11 @@ class Poller:
                 due=time_due(w,now=now,catch_up_s=10**9 if w.trigger_json.get('report_back') or owner_reminder else self.policy.catch_up_hours*3600,
                              timezone=tz,jitter_unit=self.jitter(),**self.timing(w))
                 if due:
-                    if not (w.kind in RECURRING_KINDS and due.state=='pending' and s.list_occurrences(w.id,state='pending')):
+                    # A cron tick that arrives while this wake's previous turn is still queued or running is coalesced
+                    # into it, as one that finds a pending tick is: the turn-end schedule skips ticks that pass during a turn (#269).
+                    in_turn=(w.kind=='cron' and due.state=='pending'
+                             and (s.list_occurrences(w.id,state='claimed') or s.list_occurrences(w.id,state='started')))
+                    if not in_turn and not (w.kind in RECURRING_KINDS and due.state=='pending' and s.list_occurrences(w.id,state='pending')):
                         s.add_occurrence(w.id,due.dedupe_key,state=due.state)
                     if s.get_meta('restart_due:'+w.id):
                         for pending in s.list_occurrences(w.id,state='pending'):

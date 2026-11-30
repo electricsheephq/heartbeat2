@@ -120,13 +120,18 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
             expr=w.trigger_json['cron']
             now=engine.clock.now()
             tz=p.resolved_timezone()
-            scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
+            try:
+                scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
+            except ValueError:
+                scheduled=None
 
             def next_due(minimum):
                 if scheduled is None:
                     return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum)
-                started=fire.started_at if fire.started_at is not None else scheduled
-                return next_cron_after(expr,scheduled=scheduled,started=started,now=now,timezone=tz,
+                # The poller took up this tick at created_at; time_due measured from the same moment, so a turn that
+                # started late (chat spacing, a busy chat, a hold) doesn't push the next tick back.
+                picked_up=fire.created_at or scheduled
+                return next_cron_after(expr,scheduled=scheduled,started=picked_up,now=now,timezone=tz,
                                        minimum_interval_s=minimum)
 
             due=next_due(w.base_interval_s or 0)
