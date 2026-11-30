@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.4 — 2026-11-30
+
+- `pulse` now refuses `scratch` on any action other than `respond`, and says how to fix the request. Before, `update` with only `scratch` (or `pause`, `resume` or `create` carrying it) answered ok and changed nothing, so an agent believed its notes were saved. Scratch is still written with `respond` during the wake's own turn; standing instructions change with `update` and `note`. (#265)
+- A timed pause of a recurring wake (`pulse pause` with `pause_for`, or `/pulse pause <id> for <duration>`) now says how many scheduled fires it skips and when the first one was due, for example "This pause skips 1 scheduled fire at Mon 30 Nov 09:00." For an `every` wake the count reads "about N", because its later fires carry a little random timing. The pause still resumes at its end, so those fires don't run. `/pulse pause <id> <duration>` also works without `for`. (#263)
+- **Known limit.** A cron wake can fire less often than scheduled when its minimum interval is close to its own tick period, because the minimum is measured from when the last turn ended: an owner `*/15 * * * *` at the 15-minute floor fires every 30 minutes, and an hourly agent cron whose turns run past 5 minutes fires every 2 hours. Daily and weekly crons are unaffected. A fix is planned for the next release (#269).
+
 ## 0.5.3 — 2026-11-28
 
 - If Hermes is set to compact a chat into a new session (`compression.in_place: false`), wakes armed in that Desktop or TUI chat now keep running after the compaction, including after two compactions in a row and after the app's backend restarts. Before, they were held and never ran. (#255)
