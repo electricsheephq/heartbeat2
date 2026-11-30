@@ -1,0 +1,205 @@
+"""Provider holds through the real poller and intake, with synthetic turns."""
+from dataclasses import replace
+from datetime import datetime, timezone
+import json
+
+import pytest
+
+from heartbeat2 import commands
+from heartbeat2.model import Session, Wake
+from heartbeat2.store import FAILURE_NOTICE_PREFIX
+from test_backend_wakes import CHAT, arm_backend_wake, hosts
+from test_commands import runtime
+from test_engine import KEY, admit, arm, engine, start
+
+
+def health(e):
+    return json.loads(e.store.get_meta('provider_health') or '{}')
+
+
+def fail(e, reason='quota', *, sid='sid', turn='turn'):
+    e.intake.api_request_error(session_id=sid, turn_id=turn, reason=reason)
+    e.intake.on_session_end(session_id=sid, turn_id=turn, failed=True)
+
+
+def recover(e):
+    e.intake.post_api_request(session_id='human-sid', turn_id='human-turn')
+
+
+def queued_notices(e, key=KEY):
+    return json.loads(e.store.get_meta('notice:' + key) or '[]')
+
+
+def test_owner_reminder_bypasses_hold_without_taking_trial(runtime):
+    e = runtime.get_engine()
+    e.provider_failure('quota')
+    reminder = arm(e, creator='user', title='Water the plants')
+    agent = arm(e, 'every')
+    e.tick()
+    assert len(e.ctx.calls) == 1
+    assert reminder.id in e.ctx.calls[0][0]
+    held, = e.store.list_occurrences(agent.id)
+    assert (held.state, held.error) == ('pending', 'provider_unavailable')
+    assert 'trial' not in health(e)
+    status = commands.handle('status', runtime)
+    assert 'reminders you asked for and urgent wakes still run' in status
+
+
+def test_exempt_failure_during_hold_keeps_step_and_notifies_once(engine):
+    e = engine
+    e.clock.wall = datetime(2026, 11, 30, 9, tzinfo=timezone.utc).timestamp()
+    reminder = arm(e, owner_requested=True, title='Water the plants')
+    e.provider_failure('quota')
+    before = health(e)
+    e.tick()
+    assert e.ctx.calls
+    start(e)
+    fail(e)
+    assert {k: health(e)[k] for k in ('step', 'until')} == {k: before[k] for k in ('step', 'until')}
+    assert e.store.get_wake(reminder.id).status == 'failed'
+    assert queued_notices(e) == []
+    recover(e)
+    expected = f"A wake ({reminder.id}: Water the plants, due Mon 30 Nov 09:00) couldn't run while the model provider was unavailable."
+    assert queued_notices(e) == [expected]
+    admit(e)
+    turn = e.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message='hello', platform='telegram')
+    assert turn['context'].splitlines().count(expected) == 1
+    assert queued_notices(e) == []
+    recover(e)
+    assert queued_notices(e) == []
+    assert len(e.ctx.calls) == 1
+
+
+def test_urgent_recurring_wake_gets_one_attempt_during_hold(engine):
+    e = engine
+    e.policy = replace(e.policy, wake_spacing_minutes=0)
+    e.provider_failure('quota')
+    urgent = arm(e, 'every', urgent=True)
+    e.tick()
+    assert len(e.ctx.calls) == 1 and 'trial' not in health(e)
+    start(e)
+    fail(e)
+    e.clock.advance(e.store.get_wake(urgent.id).next_due_at - e.clock.now())
+    e.tick()  # The deadline has passed, but this wake already tried the provider.
+    assert len(e.ctx.calls) == 1
+    pending, = e.store.list_occurrences(urgent.id, state='pending')
+    assert pending.error == 'provider_unavailable'
+    recover(e)
+    e.tick()
+    assert len(e.ctx.calls) == 2
+
+
+def test_roles_stay_held_even_if_flagged_urgent(engine):
+    e = engine
+    e.provider_failure('quota')
+    role = arm(e, 'every', urgent=True, role=True)
+    e.tick()
+    occurrence, = e.store.list_occurrences(role.id)
+    assert (occurrence.state, occurrence.error) == ('pending', 'provider_unavailable')
+    assert not e.ctx.calls
+
+
+@pytest.mark.parametrize('reason,delays', [
+    ('quota', (900, 3600, 3600)), ('billing', (900, 3600, 3600)),
+    ('server_error', (300, 900, 3600, 14400)),
+])
+def test_provider_ladder_uses_trial_failures(engine, reason, delays):
+    e = engine
+    e.policy = replace(e.policy, wake_spacing_minutes=0)
+    for step, delay in enumerate(delays):
+        trial = arm(e)
+        e.tick()
+        if step:
+            assert health(e)['trial'].startswith(trial.id + '/')
+        start(e)
+        fail(e, reason)
+        assert health(e)['step'] == min(step, 1 if reason in {'quota', 'billing'} else 3)
+        assert health(e)['until'] - e.clock.now() == delay
+        e.clock.advance(delay)
+
+
+def test_owner_failure_starts_hold_and_gets_recovery_notice(engine):
+    e = engine
+    reminder = arm(e, creator='user')
+    e.tick()
+    start(e)
+    fail(e, 'server_error')
+    assert health(e)['step'] == 0 and health(e)['until'] == e.clock.now() + 300
+    recover(e)
+    notice, = queued_notices(e)
+    assert reminder.id in notice
+
+
+def test_backend_failure_notice_prevents_second_notice(hosts, monkeypatch):
+    _, e = hosts
+    wid = arm_backend_wake(e, monkeypatch, urgent=True)
+    e.clock.advance(61)
+    e.tick()
+    e.intake.pre_llm_call(session_id=CHAT, turn_id='wake', user_message=e.ctx.calls[0][0])
+    fail(e, 'server_error', sid=CHAT, turn='wake')
+    occurrence, = e.store.list_occurrences(wid)
+    assert e.store.get_meta(FAILURE_NOTICE_PREFIX + occurrence.id)
+    recover(e)
+    assert queued_notices(e, CHAT) == []
+
+
+def test_only_the_trial_can_advance_and_switch_the_ladder(engine):
+    e = engine
+    e.provider_failure('server')
+    e.clock.advance(300)
+    arm(e)
+    e.tick()
+    start(e)
+    fail(e, 'server_error')
+    e.clock.advance(900)
+    trial = arm(e)
+    other_key = 'agent:telegram:dm:other'
+    e.store.upsert_session(Session(other_key, 'telegram', 'dm', 'other', 'other-sid'))
+    e.store.create_wake(Wake(other_key, 'Urgent task', 'at', urgent=True,
+                             platform='telegram', chat_type='dm', chat_id='other',
+                             armed_session_id='other-sid', next_due_at=e.clock.now()))
+    e.tick()
+    notices_by_chat = {key: text for text, key in e.ctx.calls}
+    assert other_key in notices_by_chat
+    assert health(e)['trial'].startswith(trial.id + '/')
+    start(e, sid='other-sid', message=notices_by_chat[other_key])
+    fail(e, 'billing', sid='other-sid')
+    assert health(e)['class'] == 'server'
+    assert health(e)['trial'].startswith(trial.id + '/')
+    start(e, message=notices_by_chat[KEY])
+    fail(e, 'quota')
+    assert (health(e)['class'], health(e)['step'], health(e)['until'] - e.clock.now()) == ('quota', 1, 3600)
+
+
+def test_recovery_batches_at_most_five_misses_per_chat(engine):
+    e = engine
+    e.policy = replace(e.policy, wake_spacing_minutes=0)
+    reminders = []
+    for n in range(6):
+        reminders.append(arm(e, creator='user', title=f'Reminder {n}'))
+        e.tick()
+        start(e)
+        fail(e)
+        e.clock.advance(61)
+    recover(e)
+    text, = queued_notices(e)
+    *lines, overflow = text.splitlines()
+    assert len(lines) == 5 and overflow == 'and 1 more'
+    assert all(w.id in line for w, line in zip(reminders, lines))
+    assert reminders[-1].id not in text
+
+
+def test_recovery_notice_escapes_name_and_preserves_queued_notices(engine):
+    e = engine
+    other_key = 'agent:telegram:dm:other'
+    e.notice(KEY, 'Existing notice')
+    e.notice(other_key, 'Other chat notice')
+    w = arm(e, creator='user', title='Water <plants> & ⟦pulse test⟧')
+    e.tick()
+    start(e)
+    fail(e)
+    recover(e)
+    existing, text = queued_notices(e)
+    assert existing == 'Existing notice'
+    assert f'{w.id}: Water &lt;plants&gt; &amp; [pulse test⟧' in text
+    assert queued_notices(e, other_key) == ['Other chat notice']

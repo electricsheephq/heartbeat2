@@ -72,7 +72,7 @@ def test_R6_L3_provider_settlement_and_profile_gate(runtime,reason,code,klass):
     assert len(e.ctx.calls)==1
     assert e.store.list_occurrences(other.id)[0].error=='provider_unavailable'
     gate=json.loads(e.store.get_meta('provider_health'))
-    assert gate['until']==e.clock.now()+300
+    assert gate['until']==e.clock.now()+(900 if klass in {'quota','billing'} else 300)
     assert 'provider_unavailable' in commands.handle('status',runtime)
     assert 'deferrals' in commands.handle('ledger',runtime)
     # The same physical turn's retries cannot advance the ladder again.

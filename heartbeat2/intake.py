@@ -708,6 +708,7 @@ class Intake:
                         s.cas_occurrence(wid,dedupe,o.state,'superseded',attempt=o.attempt,force_silent=True,error='stale_turn')
                     return None
                 if o.state=='claimed' and s.start(wid,dedupe,attempt=attempt):
+                    e.note_provider_attempt(w)
                     # A backend transport can accept without ever starting a wake turn.
                     if s.backend and not is_keep_warm(w):
                         from .notifier import end_episode
@@ -947,17 +948,18 @@ class Intake:
                     s.set_meta('provider_error:'+o.id,kind)
                     # The physical attempt may recover through retries, refresh
                     # or fallback. Only G5/end/timeout can settle the turn.
-                    if first: e.provider_failure(kind)
+                    if first: e.provider_failure(kind,o)
                     s.set_meta(stamp,'1')
             elif session_id and turn_id:
                 if not s.get_meta(stamp):
-                    s.set_meta(stamp,'1'); e.provider_failure(kind)
+                    s.set_meta(stamp,'1')
+                    if not s.get_meta('provider_health'): e.provider_failure(kind)
         return None
 
     @fail_open
     def post_api_request(self,session_id='',turn_id='',usage=None,**kwargs):
         e,s=self.engine,self.engine.store
-        s.set_meta('provider_health','')
+        e.provider_recovered()
         e.signal()
         if delegated_child(kwargs.get('platform','')): return None
         self._follow(session_id)
