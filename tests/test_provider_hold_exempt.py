@@ -113,6 +113,27 @@ def test_urgent_only_wake_trials_after_its_hold_expires_and_recovers(engine):
     assert not health(e)
 
 
+def test_urgent_hourly_wake_records_only_the_early_provider_miss(engine):
+    e = engine
+    e.policy = replace(e.policy, wake_spacing_minutes=0)
+    urgent = arm(e, 'every', urgent=True, title='Hourly check')
+    e.provider_failure('quota')
+    for index in range(3):
+        e.tick()
+        assert len(e.ctx.calls) == index + 1
+        claimed, = e.store.list_occurrences(urgent.id, state='claimed')
+        assert health(e).get('trial') == (claimed.id if index else None)
+        start(e)
+        fail(e)
+        wake = e.store.get_wake(urgent.id)
+        e.clock.advance(max(wake.next_due_at, health(e)['until']) - e.clock.now())
+
+    recover(e)
+    notice, = queued_notices(e)
+    line, = notice.splitlines()
+    assert f'{urgent.id}: Hourly check' in line
+
+
 def test_roles_stay_held_even_if_flagged_urgent(engine):
     e = engine
     e.provider_failure('quota')
@@ -180,6 +201,59 @@ def test_recovery_before_exempt_settlement_queues_miss_without_reopening_hold(en
     e.intake.on_session_end(session_id='sid', turn_id='turn', failed=True)
     recover(e)
     assert queued_notices(e) == queued
+
+
+def test_exempt_retry_after_other_chat_recovers_reopens_hold_once(engine, monkeypatch):
+    e = engine
+    other_key = 'agent:telegram:dm:other'
+    e.store.upsert_session(Session(other_key, 'telegram', 'dm', 'other', 'other-sid'))
+    reminder = arm(e, creator='user')
+    e.tick()
+    start(e)
+    e.intake.api_request_error(session_id='sid', turn_id='turn', reason='quota')
+    assert health(e)['class'] == 'quota'
+    e.clock.advance(1)
+    with monkeypatch.context() as other:
+        other.setattr(e.tool, 'session_key_fn', lambda: other_key)
+        e.intake.pre_llm_call(session_id='other-sid', turn_id='owner', user_message='hello', platform='telegram')
+        assert e.intake.bindings['other-sid'] == other_key
+        e.intake.post_api_request(session_id='other-sid', turn_id='owner')
+    assert not health(e)
+
+    e.clock.advance(1)
+    e.intake.api_request_error(session_id='sid', turn_id='turn', reason='quota')
+    reopened = health(e)
+    assert (reopened.get('step'), reopened.get('until')) == (0, e.clock.now() + 900)
+    occurrence, = e.store.list_occurrences(reminder.id)
+    e.clock.advance(1)
+    e.intake.api_request_error(session_id='sid', turn_id='turn', reason='quota')
+    assert float(e.store.get_meta('provider_error_at:' + occurrence.id)) == e.clock.now()
+    assert health(e) == reopened
+    e.intake.on_session_end(session_id='sid', turn_id='turn', failed=True)
+
+    settled = health(e)
+    (wake_id, text), = settled.pop('missed')[KEY]
+    assert wake_id == reminder.id and reminder.id in text
+    assert settled == reopened
+    assert queued_notices(e) == []
+
+
+def test_exempt_settlement_compares_recovery_to_the_latest_error(engine):
+    e = engine
+    reminder = arm(e, creator='user')
+    e.tick()
+    start(e)
+    recover(e)
+    e.clock.advance(1)
+    occurrence, = e.store.list_occurrences(reminder.id)
+    e.store.set_meta('provider_error:' + occurrence.id, 'quota')
+    e.store.set_meta('provider_error_at:' + occurrence.id, str(e.clock.now()))
+    assert not health(e)
+
+    e.intake.on_session_end(session_id='sid', turn_id='turn', failed=True)
+
+    assert health(e).get('until') == e.clock.now() + 900
+    assert queued_notices(e) == []
 
 
 @pytest.mark.parametrize('earlier_recovery', [False, True], ids=['no-stamp', 'older-stamp'])

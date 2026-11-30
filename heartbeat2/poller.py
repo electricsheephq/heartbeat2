@@ -1264,6 +1264,8 @@ class Poller:
         if health and not provider_early_attempt_available(w,health):
             health['trial']=o.id
             s.set_meta('provider_health',json.dumps(health))
+            if provider_exempt(w):
+                s.set_meta('provider_trial:'+o.id,str(o.attempt))
         from .desk import held_report_lines, _plain, _clip, _oneline
         reports=''
         if (w.role or w.trigger_json.get('own_time') or w.trigger_json.get('report_back')) and not message_held and not o.force_silent:
@@ -1465,12 +1467,15 @@ class Poller:
             self.terminal_one_shot(s.get_wake(w.id))
             if count_error or provider: governor.error(self,s.get_wake(w.id))
             self.end_max_fires(s.get_wake(w.id))
-            if provider and not json.loads(s.get_meta('provider_health') or '{}'):
+            health=json.loads(s.get_meta('provider_health') or '{}') if provider else {}
+            if provider and not health:
                 recovered_at=s.get_meta('provider_recovered_at')
                 attempt_at=o.started_at if o.started_at is not None else (o.claimed_at or 0)
+                attempt_at=float(s.get_meta('provider_error_at:'+o.id) or attempt_at)
                 if not recovered_at or float(recovered_at)<attempt_at:
                     self.provider_failure(provider,o)
-            if provider and provider_exempt(w) and not (s.backend and s.get_meta(FAILURE_NOTICE_PREFIX+o.id)):
+            if (provider and provider_exempt(w) and not (s.backend and s.get_meta(FAILURE_NOTICE_PREFIX+o.id))
+                    and health.get('trial')!=o.id and s.get_meta('provider_trial:'+o.id)!=str(o.attempt)):
                 self.record_provider_miss(w,o)
             session=s.get_session(w.session_key)
             if session:

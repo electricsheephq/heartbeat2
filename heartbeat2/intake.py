@@ -946,9 +946,10 @@ class Intake:
                 if o and o.state=='started' and o.attempt==f.attempt:
                     first=not s.get_meta('provider_error:'+o.id)
                     s.set_meta('provider_error:'+o.id,kind)
+                    s.set_meta('provider_error_at:'+o.id,str(e.clock.now()))
                     # The physical attempt may recover through retries, refresh
                     # or fallback. Only G5/end/timeout can settle the turn.
-                    if first: e.provider_failure(kind,o)
+                    if first or not s.get_meta('provider_health'): e.provider_failure(kind,o)
                     s.set_meta(stamp,'1')
             elif session_id and turn_id:
                 if not s.get_meta(stamp):
