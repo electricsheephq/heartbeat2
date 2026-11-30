@@ -210,6 +210,11 @@ class Tool:
                 value = trigger['after'].strip()
                 at = value if value.startswith('+') or value.lower().startswith('in ') else 'in ' + value
                 args = {**args, 'trigger': {'kind': 'at', 'at': at}}
+            if 'scratch' in args and args.get('action') != 'respond':
+                # Scratch belongs to a wake's own turn; every other action used to ignore it and still answer ok (#265).
+                # Checked before identity, so a refused request doesn't register the chat.
+                raise ValueError("scratch is written with action: respond during the wake's own turn; "
+                                 'to change standing instructions, update note')
             key = self.session_key_fn()
             s = self.identity(key=key)
             if s is None:
