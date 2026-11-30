@@ -58,7 +58,7 @@ def test_R7_L5_builtin_checkin_stays_muted(engine):
 
 
 @pytest.mark.parametrize('gate', ['quiet_hours', 'daily_model_cap', 'daily_message_cap',
-                                   'busy', 'wake_spacing', 'provider_unavailable'])
+                                   'busy', 'wake_spacing'])
 def test_R7_L5_owner_obeys_other_gates(engine, gate):
     e = engine
     e.acquire()  # Startup reconciliation clears stale busy flags first.
