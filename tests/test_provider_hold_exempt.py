@@ -8,9 +8,10 @@ import pytest
 from heartbeat2 import commands
 from heartbeat2.model import Session, Wake
 from heartbeat2.store import FAILURE_NOTICE_PREFIX
+from test_app_sessions import bind
 from test_backend_wakes import CHAT, arm_backend_wake, hosts
 from test_commands import runtime
-from test_engine import KEY, admit, arm, engine, start
+from test_engine import KEY, admit, arm, engine, session, start
 
 
 def health(e):
@@ -80,13 +81,36 @@ def test_urgent_recurring_wake_gets_one_attempt_during_hold(engine):
     start(e)
     fail(e)
     e.clock.advance(e.store.get_wake(urgent.id).next_due_at - e.clock.now())
-    e.tick()  # The deadline has passed, but this wake already tried the provider.
-    assert len(e.ctx.calls) == 1
-    pending, = e.store.list_occurrences(urgent.id, state='pending')
-    assert pending.error == 'provider_unavailable'
-    recover(e)
     e.tick()
     assert len(e.ctx.calls) == 2
+    claimed, = e.store.list_occurrences(urgent.id, state='claimed')
+    assert health(e)['trial'] == claimed.id
+    start(e)
+    fail(e)
+    assert (health(e)['step'], health(e)['until'] - e.clock.now()) == (1, 3600)
+
+
+def test_urgent_only_wake_trials_after_its_hold_expires_and_recovers(engine):
+    e = engine
+    e.policy = replace(e.policy, wake_spacing_minutes=0, min_interval_minutes=10)
+    urgent = arm(e, 'every', urgent=True, creator='user', base_interval_s=600, eff_interval_s=600)
+    e.tick()
+    start(e)
+    fail(e)
+    until = health(e)['until']
+    e.clock.advance(e.store.get_wake(urgent.id).next_due_at - e.clock.now())
+    assert e.clock.now() < until
+    e.tick()
+    pending, = e.store.list_occurrences(urgent.id, state='pending')
+    assert pending.error == 'provider_unavailable' and len(e.ctx.calls) == 1
+    e.clock.advance(until - e.clock.now())
+    e.tick()
+    assert len(e.ctx.calls) == 2
+    assert health(e)['trial'] == pending.id
+    start(e)
+    assert e.store.get_occurrence(urgent.id, pending.dedupe_key).state == 'started'
+    e.intake.post_api_request(session_id='sid', turn_id='turn')
+    assert not health(e)
 
 
 def test_roles_stay_held_even_if_flagged_urgent(engine):
@@ -130,6 +154,57 @@ def test_owner_failure_starts_hold_and_gets_recovery_notice(engine):
     assert reminder.id in notice
 
 
+def test_recovery_before_exempt_settlement_queues_miss_without_reopening_hold(engine, monkeypatch):
+    e = engine
+    other_key = 'agent:telegram:dm:other'
+    e.store.upsert_session(Session(other_key, 'telegram', 'dm', 'other', 'other-sid'))
+    reminder = arm(e, creator='user')
+    e.tick()
+    start(e)
+    e.intake.api_request_error(session_id='sid', turn_id='turn', reason='quota')
+    assert health(e)['class'] == 'quota'
+    with monkeypatch.context() as other:
+        other.setattr(e.tool, 'session_key_fn', lambda: other_key)
+        e.intake.pre_llm_call(session_id='other-sid', turn_id='owner', user_message='hello', platform='telegram')
+        assert e.intake.bindings['other-sid'] == other_key
+        e.intake.post_api_request(session_id='other-sid', turn_id='owner')
+    assert not health(e) and queued_notices(e) == []
+
+    e.intake.on_session_end(session_id='sid', turn_id='turn', failed=True)
+    occurrence, = e.store.list_occurrences(reminder.id)
+    assert (occurrence.state, occurrence.error) == ('interrupted', 'provider_error:quota')
+    assert not health(e)
+    queued = queued_notices(e)
+    notice, = queued
+    assert reminder.id in notice and queued_notices(e, other_key) == []
+    e.intake.on_session_end(session_id='sid', turn_id='turn', failed=True)
+    recover(e)
+    assert queued_notices(e) == queued
+
+
+@pytest.mark.parametrize('earlier_recovery', [False, True], ids=['no-stamp', 'older-stamp'])
+def test_exempt_settlement_starts_hold_without_recent_recovery(engine, earlier_recovery):
+    e = engine
+    if earlier_recovery:
+        recover(e)
+        e.clock.advance(1)
+    reminder = arm(e, creator='user')
+    e.tick()
+    start(e)
+    occurrence, = e.store.list_occurrences(reminder.id)
+    assert occurrence.state == 'started' and not health(e)
+    # Settlement can see a stored error even when no hold was created by the hook.
+    e.store.set_meta('provider_error:' + occurrence.id, 'quota')
+
+    e.intake.on_session_end(session_id='sid', turn_id='turn', failed=True)
+
+    assert health(e).get('until') == e.clock.now() + 900
+    assert queued_notices(e) == []
+    recover(e)
+    notice, = queued_notices(e)
+    assert reminder.id in notice
+
+
 def test_backend_failure_notice_prevents_second_notice(hosts, monkeypatch):
     _, e = hosts
     wid = arm_backend_wake(e, monkeypatch, urgent=True)
@@ -143,7 +218,7 @@ def test_backend_failure_notice_prevents_second_notice(hosts, monkeypatch):
     assert queued_notices(e, CHAT) == []
 
 
-def test_only_the_trial_can_advance_and_switch_the_ladder(engine):
+def test_only_the_trial_can_advance_and_switch_the_ladder(engine, monkeypatch):
     e = engine
     e.provider_failure('server')
     e.clock.advance(300)
@@ -155,15 +230,19 @@ def test_only_the_trial_can_advance_and_switch_the_ladder(engine):
     trial = arm(e)
     other_key = 'agent:telegram:dm:other'
     e.store.upsert_session(Session(other_key, 'telegram', 'dm', 'other', 'other-sid'))
-    e.store.create_wake(Wake(other_key, 'Urgent task', 'at', urgent=True,
-                             platform='telegram', chat_type='dm', chat_id='other',
-                             armed_session_id='other-sid', next_due_at=e.clock.now()))
+    urgent = e.store.create_wake(Wake(other_key, 'Urgent task', 'at', urgent=True,
+                                     platform='telegram', chat_type='dm', chat_id='other',
+                                     armed_session_id='other-sid', next_due_at=e.clock.now()))
     e.tick()
     notices_by_chat = {key: text for text, key in e.ctx.calls}
     assert other_key in notices_by_chat
     assert health(e)['trial'].startswith(trial.id + '/')
-    start(e, sid='other-sid', message=notices_by_chat[other_key])
-    fail(e, 'billing', sid='other-sid')
+    with monkeypatch.context() as other:
+        other.setattr(e.tool, 'session_key_fn', lambda: other_key)
+        start(e, sid='other-sid', message=notices_by_chat[other_key])
+        occurrence, = e.store.list_occurrences(urgent.id)
+        assert occurrence.state == 'started'
+        fail(e, 'billing', sid='other-sid')
     assert health(e)['class'] == 'server'
     assert health(e)['trial'].startswith(trial.id + '/')
     start(e, message=notices_by_chat[KEY])
@@ -203,3 +282,24 @@ def test_recovery_notice_escapes_name_and_preserves_queued_notices(engine):
     assert existing == 'Existing notice'
     assert f'{w.id}: Water &lt;plants&gt; &amp; [pulse test⟧' in text
     assert queued_notices(e, other_key) == ['Other chat notice']
+
+
+def test_recovery_notice_follows_wake_to_folded_chat(engine, monkeypatch):
+    e = engine
+    root = 'desktop-root'
+    monkeypatch.setattr('heartbeat2.policy.local_injection_supported', lambda: True)
+    bind(monkeypatch, 'desktop')
+    session(e, platform='desktop')
+    e.store.upsert_session(Session(root, 'desktop', 'dm', 'root', 'root-sid'))
+    reminder = arm(e, creator='user', platform='desktop')
+    e.tick()
+    e.intake.pre_llm_call(session_id='sid', turn_id='turn', user_message=e.ctx.calls[0][0], platform='desktop')
+    fail(e)
+    assert e.store.get_wake(reminder.id).status == 'failed'
+    assert e.store.fold_chat(root, [KEY]) == {KEY}
+    assert e.store.get_wake(reminder.id).session_key == root
+
+    recover(e)
+    notice, = queued_notices(e, root)
+    assert reminder.id in notice
+    assert queued_notices(e) == []

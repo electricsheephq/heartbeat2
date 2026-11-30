@@ -158,7 +158,7 @@ OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown
                             'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX)
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'last_gc_at', 'last_error',
-                         'outages', 'off_since', 'provider_health', 'stop_hint_shown'})
+                         'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
 
 
 class Store:

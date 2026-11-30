@@ -62,6 +62,10 @@ def provider_exempt(w):
     return (w.urgent or (owner_class(w) and one_shot(w))) and not (w.role or is_keep_warm(w))
 
 
+def provider_early_attempt_available(w,health):
+    return provider_exempt(w) and w.id not in health.get('exempt_attempted',())
+
+
 class Poller:
     def __init__(self,ctx,store,policy,clock,*,paused=check_paused,jitter=None,
                  compression_tip=None,session_key_fn=None,probe_runner=None,boot_at=None):
@@ -1148,8 +1152,7 @@ class Poller:
             trial=self.store.get_occurrence(wid,key)
             if not trial or trial.state not in {'claimed','started'}:
                 health.pop('trial'); self.store.set_meta('provider_health',json.dumps(health))
-        if health and (w.id in health.get('exempt_attempted',())
-                       or not provider_exempt(w) and (health['until']>now or health.get('trial'))):
+        if health and not provider_early_attempt_available(w,health) and (health['until']>now or health.get('trial')):
             return 'provider_unavailable',True,health['until'] if health['until']>now else None
         if w.role and self.store.dispatches_today(w.id,self.policy.resolved_timezone())>=self.policy.role_budget(w):
             return 'role_budget',False,None
@@ -1258,7 +1261,7 @@ class Poller:
             s.set_meta('spend:'+o.id, 'owner' if owner_class(w) or is_keep_warm(w) else 'agent')
         o=s.get_occurrence(w.id,o.dedupe_key)
         health=json.loads(s.get_meta('provider_health') or '{}')
-        if health and not provider_exempt(w):
+        if health and not provider_early_attempt_available(w,health):
             health['trial']=o.id
             s.set_meta('provider_health',json.dumps(health))
         from .desk import held_report_lines, _plain, _clip, _oneline
@@ -1462,10 +1465,13 @@ class Poller:
             self.terminal_one_shot(s.get_wake(w.id))
             if count_error or provider: governor.error(self,s.get_wake(w.id))
             self.end_max_fires(s.get_wake(w.id))
-            if provider:
-                if not s.get_meta('provider_health'): self.provider_failure(provider,o)
-                if provider_exempt(w) and not (s.backend and s.get_meta(FAILURE_NOTICE_PREFIX+o.id)):
-                    self.record_provider_miss(w,o)
+            if provider and not json.loads(s.get_meta('provider_health') or '{}'):
+                recovered_at=s.get_meta('provider_recovered_at')
+                attempt_at=o.started_at if o.started_at is not None else (o.claimed_at or 0)
+                if not recovered_at or float(recovered_at)<attempt_at:
+                    self.provider_failure(provider,o)
+            if provider and provider_exempt(w) and not (s.backend and s.get_meta(FAILURE_NOTICE_PREFIX+o.id)):
+                self.record_provider_miss(w,o)
             session=s.get_session(w.session_key)
             if session:
                 may_clear=not (cause=='restart' and session.busy_epoch in LOCAL_EPOCHS)
@@ -1536,6 +1542,10 @@ class Poller:
         when=datetime.fromtimestamp(due,zone(self.policy.resolved_timezone()))
         name=escape_text(' '.join((w.title or w.note).split())[:60])
         text=f"A wake ({w.id}: {name}, due {when:%a %d %b %H:%M}) couldn't run while the model provider was unavailable."
+        if not health:
+            # Another turn recovered the provider before this turn settled.
+            self.notice(w.session_key,text)
+            return
         health.setdefault('missed',{}).setdefault(w.session_key,[]).append([w.id,text])
         s.set_meta('provider_health',json.dumps(health))
 
@@ -1543,11 +1553,16 @@ class Poller:
         s=self.store
         with s.atomic():
             missed=json.loads(s.get_meta('provider_health') or '{}').get('missed',{})
+            by_chat={}
             for key,entries in missed.items():
-                lines=[text for _,text in entries[:5]]
-                if len(entries)>5: lines.append(f'and {len(entries)-5} more')
-                self.notice(key,'\n'.join(lines))
+                for wid,text in entries:
+                    w=s.get_wake(wid)
+                    by_chat.setdefault(w.session_key if w else key,[]).append(text)
+            for key,lines in by_chat.items():
+                extra=[f'and {len(lines)-5} more'] if len(lines)>5 else []
+                self.notice(key,'\n'.join(lines[:5]+extra))
             s.set_meta('provider_health','')
+            s.set_meta('provider_recovered_at',str(self.clock.now()))
 
     def status(self):
         # A command process may not own the gateway's thread or lock.
