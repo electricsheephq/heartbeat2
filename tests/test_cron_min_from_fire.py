@@ -1,10 +1,11 @@
 """Cron minimums follow scheduled fires, with a guard for late starts."""
+import random
 from datetime import datetime, timezone
 
 import pytest
 
 from heartbeat2 import schedule
-from test_engine import arm, end, engine, start
+from test_engine import arm, end, engine, session, start
 
 
 TEN = datetime(2026, 11, 30, 10, tzinfo=timezone.utc).timestamp()
@@ -156,6 +157,30 @@ def test_a_tick_queued_behind_an_interrupted_turn_still_runs(engine):
     assert engine.store.get_occurrence(wake.id, key).state == 'claimed'
 
 
+def test_an_older_turn_end_does_not_move_a_queued_ticks_schedule_back(engine):
+    # An owner */5 cron keeps its expression at the 15-minute floor. The gateway starts the 10:00 turn at 10:09:55;
+    # at 10:15:05 the poller queues 10:15 and schedules 10:30. The 10:00 turn ending at 10:16:35 must not bring 10:20 back.
+    wake, first = arm_cron(engine, 'user', '*/5 * * * *', 900)
+    engine.clock.advance(first + 5 - engine.clock.now())
+    engine.tick()
+    engine.clock.advance(first + 595 - engine.clock.now())
+    start(engine)
+    engine.clock.advance(first + 905 - engine.clock.now())
+    engine.tick()
+    assert engine.store.get_wake(wake.id).next_due_at == first + 1800
+    engine.clock.advance(first + 995 - engine.clock.now())
+    end(engine, outcome='progress')
+    assert engine.store.get_wake(wake.id).next_due_at == first + 1800
+    assert tick_until_injected(engine, first + 1800) == first + 1195
+    start(engine)
+    engine.clock.advance(first + 1205 - engine.clock.now())
+    engine.tick()
+    assert engine.store.get_occurrence(wake.id, f't:{first + 1200:.17g}') is None
+    engine.clock.advance(30)
+    end(engine, outcome='progress')
+    assert engine.store.get_wake(wake.id).next_due_at == first + 1800
+
+
 def test_a_non_numeric_tick_key_schedules_from_now(engine):
     # Only test helpers write such keys; the turn end falls back to measuring from now instead of raising.
     wake, first = arm_cron(engine, 'user', QUARTER_HOURLY, 900)
@@ -168,6 +193,69 @@ def test_a_non_numeric_tick_key_schedules_from_now(engine):
     now = engine.clock.now()
     assert engine.store.get_wake(wake.id).next_due_at == schedule.next_cron(
         QUARTER_HOURLY, now=now, timezone='UTC', minimum_interval_s=900)
+
+
+SIM_CRONS = [('*/5 * * * *', 'user'), ('*/15 * * * *', 'user'), ('*/30 * * * *', 'agent'), ('0 * * * *', 'agent'),
+             ('*/15 * * * *', 'agent'), ('*/10 * * * *', 'user')]
+
+
+def simulate(engine, seed, hours=4, step=15):
+    """One seeded timeline through the real poller: gateway start delays, short and long turns, interrupted turns and
+    owner busy holds. Returns (expr, minimum, starts) with starts as (time, dedupe_key) for every wake turn."""
+    r = random.Random(seed)
+    expr, creator = SIM_CRONS[seed % len(SIM_CRONS)]
+    turns = []
+    for _ in range(60):
+        delay = 0 if r.random() < 0.5 else r.choice([r.uniform(5, 120), r.uniform(120, 560)])
+        length = r.choice([r.uniform(10, 90), r.uniform(90, 600), r.uniform(600, 1500)])
+        turns.append((round(delay / 15) * 15, round(length / 15) * 15, r.random() < 0.1))
+    holds = sorted((r.uniform(0, hours * 3600), r.uniform(60, 1200)) for _ in range(r.randint(0, 4)))
+    minimum = 900 if creator == 'user' else 3300
+    wake, first = arm_cron(engine, creator, expr, minimum)
+    assert engine.policy.interval_floor(wake) == minimum
+    t0 = first - 5
+    engine.clock.advance(t0 - engine.clock.now())
+    starts, injections, queued, turn_end, interrupt, hold_until, next_hold = [], 0, None, None, False, None, 0
+    while engine.clock.now() < t0 + hours * 3600:
+        engine.clock.advance(step)
+        now = engine.clock.now()
+        if hold_until is not None and now >= hold_until:
+            session(engine, busy_since=None)
+            hold_until = None
+        while next_hold < len(holds) and t0 + holds[next_hold][0] <= now:
+            if hold_until is None and queued is None and turn_end is None:
+                session(engine, busy_since=now)
+                hold_until = now + holds[next_hold][1]
+            next_hold += 1
+        calls = len(engine.ctx.calls)
+        engine.tick()
+        if len(engine.ctx.calls) > calls:
+            delay, length, interrupt = turns[injections % len(turns)]
+            injections += 1
+            queued = (now + delay, length)
+        if queued is not None and now >= queued[0]:
+            start(engine)
+            starts.append((now, engine.intake.flights['sid'].dedupe_key))
+            turn_end, queued = now + queued[1], None
+        if turn_end is not None and now >= turn_end:
+            if interrupt:
+                engine.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True)
+            else:
+                end(engine, outcome='progress')
+            turn_end = None
+    return expr, minimum, starts
+
+
+@pytest.mark.parametrize('seed', [0, 1, 3, 5, 53, 54])
+def test_seeded_timelines_keep_the_minimum_and_the_spacing(engine, seed):
+    # Two scheduled ticks that both run are at least the minimum apart, and two wake turns start at least the chat's
+    # wake spacing apart, however late the gateway starts a turn, how long it runs or whether it is interrupted.
+    expr, minimum, starts = simulate(engine, seed)
+    ticks = sorted(float(key[2:]) for _, key in starts if key.startswith('t:'))
+    assert len(ticks) >= 4
+    assert [b - a for a, b in zip(ticks, ticks[1:]) if b - a < minimum] == []
+    spacing = engine.policy.wake_spacing_minutes * 60
+    assert [b[0] - a[0] for a, b in zip(starts, starts[1:]) if b[0] - a[0] < spacing] == []
 
 
 def test_pause_count_includes_the_tick_after_an_overdue_cron():

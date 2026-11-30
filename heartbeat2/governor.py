@@ -124,13 +124,24 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
                 scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
             except ValueError:
                 scheduled=None
+            anchor=fire
+            if scheduled is not None:
+                # While this turn ran, the poller may have queued a newer tick of this wake and set next_due from it.
+                # Measure from the newest queued tick, as the poller did, so a turn end never moves next_due earlier.
+                for queued in s.list_occurrences(w.id):
+                    if queued.state not in {'pending','claimed','started'} or not queued.dedupe_key.startswith('t:'): continue
+                    try:
+                        at=float(queued.dedupe_key[2:])
+                    except ValueError:
+                        continue
+                    if at>scheduled: scheduled,anchor=at,queued
 
             def next_due(minimum):
                 if scheduled is None:
                     return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum)
                 # The poller took up this tick at created_at; time_due measured from the same moment, so a turn that
                 # started late (chat spacing, a busy chat, a hold) doesn't push the next tick back.
-                picked_up=fire.created_at or scheduled
+                picked_up=anchor.created_at or scheduled
                 return next_cron_after(expr,scheduled=scheduled,started=picked_up,now=now,timezone=tz,
                                        minimum_interval_s=minimum)
 
