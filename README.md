@@ -310,6 +310,14 @@ Owner wakes, cron and anchored repeats retain their timing. Cache lines show the
 whole prompt at the cache-write price (about 2x input on a 1h Claude cache), where a warm message pays the read price (about
 0.1x). `/pulse warm on` turns on keep-warm for that one chat: just before the cache would expire, HeartBeat sends a tiny silent
 turn ("reply [SILENT]", no tools) that reads the cache and keeps it alive, so the next real message stays warm. If you don't come back before it pauses, those pings were spent for nothing, so the pause is set with that in mind.
+
+**Why keep-warm pays.** A ping costs a cache read; the cold start it prevents costs a cache write of the whole prompt. A worked example at one Claude model's list prices ($0.20 per million tokens to read the cache, $8 per million to write a 1-hour cache), on a chat whose prompt is about 450,000 tokens:
+- A ping reads the cache: about $0.09.
+- A cold start rewrites the whole prompt: about $3.60, about 40 times a ping.
+- So about 40 pings cost the same as one cold start they prevent. In one measurement on a long, busy chat, keep-warm fired 72 times in 16 days for about $10 in total, which it earns back by preventing 3 cold starts.
+- The ratio holds at any prompt size, because both costs scale with the prompt. That is why keep-warm skips small prompts (`keep_warm_min_tokens`), where a cold start is cheap anyway, and pauses after `keep_warm_idle_hours` without your messages, when the cache is unlikely to be used again.
+Prices differ by model and change over time; `/pulse ledger` shows the pings' own cost on its own row.
+
 - It pings only where a ping can pay off: on routes whose cache lasts 30 minutes or more, while the chat's prompt is at least
   `keep_warm_min_tokens`, and while you've written in the last `keep_warm_idle_hours`. When you come back, it starts again.
 - Any real turn in the chat (yours or a wake's) moves the next ping out, so an active chat gets no pings. It never pings a cache
