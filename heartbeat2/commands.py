@@ -10,7 +10,7 @@ from . import governor
 from . import cache
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
 from .schedule import parse_duration, quiet_end, local_day, _DURATION
-from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note
+from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
 LIST_RECENT_FINISHED = 10
@@ -603,6 +603,8 @@ def handle(raw_args, runtime):
             if action not in {'why','pause','resume','cancel','ok','keep','slow','stop','watch'}:
                 raise ValueError(HELP)
             match = re.fullmatch(r'(\S+)(?: for (\S+))?',rest)
+            if not match and action == 'pause' and not rest.startswith('all '):
+                match = re.fullmatch(r'(\S+) (\S+)',rest)
             if not match: raise ValueError('expected an item id or all')
             wid, duration = match.groups()
             if duration and action != 'pause': raise ValueError('for is supported only with pause')
@@ -667,10 +669,14 @@ def _transition(engine,session,wake,action,seconds):
     else: changes={'status':'paused','status_reason':'watch_requested' if action=='watch' else 'command'}
     if not engine.store.cas_wake(wake.id,wake.status,expected_version=wake.version,**changes):
         raise ValueError('concurrent item change')
-    engine.store.set_meta('resume_after:'+wake.id,str(engine.clock.now()+seconds) if action=='pause' and seconds else '')
+    pause_start = engine.clock.now() if action == 'pause' and seconds else None
+    pause_until = pause_start + seconds if pause_start is not None else None
+    engine.store.set_meta('resume_after:'+wake.id,str(pause_until) if pause_until is not None else '')
     if changes['status'] in {'paused','cancelled'}: engine.cancel_occurrences(wake.id,changes['status'])
     engine.store.set_meta('card:'+wake.id,'')
     output=_item(engine,engine.store.get_wake(wake.id))+_clamps(clamps)
+    if pause_until is not None and (notice := pause_skip_notice(engine, wake, pause_start, pause_until)):
+        output+='\n'+notice[1]
     if action in {'ok','resume'}: output+='\n'+engine.tool.receipt(engine.store.get_wake(wake.id),session)
     if action=='watch': output+='\nPaused. Ask your agent to turn it into a watcher (pulse update with a file, process, url or command trigger).'
     return output

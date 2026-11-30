@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 from .model import Wake, agent_authored
 
 _DURATION = re.compile(r"(\d+(?:\.\d+)?)\s*(s(?:econds?|ecs?)?|m(?:inutes?|ins?)?|h(?:ours?|rs?)?|d(?:ays?)?|w(?:eeks?|ks?)?)", re.I)
+PAUSE_SKIP_CAP = 50
 
 
 def parse_duration(value: str | float) -> float:
@@ -236,3 +237,42 @@ def time_due(wake: Wake, *, now: float, catch_up_s: float,
         next_due = next_every(now, wake.eff_interval_s, jitter_unit=jitter_unit,
             cache_ttl=cache_ttl if agent_authored(wake) else None,minimum_s=minimum_s)
     return DueTime("pending", key, due, next_due)
+
+
+def skipped_fires(wake: Wake, start: float, until: float, *, timezone: str | tzinfo,
+                  cap: int = PAUSE_SKIP_CAP) -> tuple[int, float | None]:
+    """Count scheduled fires in (start, until], up to cap, starting at the stored due time."""
+    try:
+        due = wake.next_due_at
+        if wake.kind not in {"cron", "every"} or due is None or due > until:
+            return 0, None
+        anchor = (wake.trigger_json.get("at") or None) if wake.kind == "every" else None
+        interval = wake.eff_interval_s
+
+        def next_fire(now):
+            if wake.kind == "cron":
+                return next_cron(wake.trigger_json["cron"], now=now, timezone=timezone,
+                                 minimum_interval_s=interval or 0)
+            return next_every(now, interval, anchor=anchor, timezone=timezone)
+
+        if due <= start:
+            if wake.kind == "every" and not anchor:
+                step = parse_duration(interval)
+                due += (math.floor((start - due) / step) + 1) * step
+            else:
+                # The poller coalesces overdue ticks before scheduling the next one.
+                due = next_fire(start)
+        count, first = 0, None
+        while count < cap and start < due <= until:
+            if first is None:
+                first = due
+            count += 1
+            if count == cap or due == until:
+                break
+            following = next_fire(due)
+            if not following > due:
+                return 0, None
+            due = following
+        return count, first
+    except Exception:
+        return 0, None

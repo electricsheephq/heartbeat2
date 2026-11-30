@@ -9,7 +9,7 @@ import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
 from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, holds_messages, cap_counts, is_keep_warm, agreed_watcher
-from .schedule import parse_at, parse_duration, next_every, next_cron
+from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires
 from . import serving
 
 
@@ -70,6 +70,24 @@ def session_env(name):
 
 class Infeasible(ValueError):
     pass
+
+
+def pause_skip_notice(engine, wake, start, until):
+    try:
+        tz = engine.policy.resolved_timezone()
+        count, first = skipped_fires(wake, start, until, timezone=tz)
+        if not count:
+            return None
+        local = datetime.fromtimestamp(first, tz).strftime('%a %d %b %H:%M')
+    except Exception:
+        return None
+    skips = {'fires': count, 'first': local}
+    if count == 1:
+        return skips, f'This pause skips 1 scheduled fire at {local}.'
+    if count == PAUSE_SKIP_CAP:
+        skips['at_least'] = True
+    label = f'at least {count}' if count == PAUSE_SKIP_CAP else str(count)
+    return skips, f'This pause skips {label} scheduled fires (first at {local}).'
 
 
 def filter_text(w, limit=None):
@@ -457,8 +475,11 @@ class Tool:
                         return {'error':'concurrent_change'}
                     if action in {'pause','cancel'}:
                         e.cancel_occurrences(w.id,'paused' if action=='pause' else 'cancelled',preserve_started=True)
+                    pause_until = None
                     if action == 'pause':
-                        e.store.set_meta('resume_after:'+w.id,str(e.clock.now()+pause_seconds) if pause_seconds is not None else '')
+                        pause_start = e.clock.now() if pause_seconds is not None else None
+                        pause_until = pause_start + pause_seconds if pause_start is not None else None
+                        e.store.set_meta('resume_after:'+w.id,str(pause_until) if pause_until is not None else '')
                     elif action in {'resume','cancel'}:
                         e.store.set_meta('resume_after:'+w.id,'')
                     if action == 'resume': e.store.set_meta('card:'+w.id,'')
@@ -472,6 +493,8 @@ class Tool:
                     item={'ok':True,'armed':w.status=='active','wake':asdict(w),'clamped':clamps,'cache':self.cache_result(w)}
                     if 'handoff_to' in args: item['handoff_to'] = args['handoff_to']
                     if action in {'update','resume'}: item['receipt']=self.receipt(w,s)
+                    if pause_until is not None and (notice := pause_skip_notice(e, w, pause_start, pause_until)):
+                        item['skips'], item['receipt'] = notice
                     results.append(item)
                 return results[0] if args.get('id') != 'all' and results else {'ok':True,'results':results}
         except ValueError as exc:
