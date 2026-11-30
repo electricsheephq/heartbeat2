@@ -43,7 +43,7 @@ def test_owner_reminder_bypasses_hold_without_taking_trial(runtime):
     assert (held.state, held.error) == ('pending', 'provider_unavailable')
     assert 'trial' not in health(e)
     status = commands.handle('status', runtime)
-    assert 'reminders you asked for and urgent wakes still run' in status
+    assert 'one-time reminders you asked for and urgent wakes (not roles) still get one try each' in status
 
 
 def test_exempt_failure_during_hold_keeps_step_and_notifies_once(engine):

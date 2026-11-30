@@ -544,7 +544,7 @@ def handle(raw_args, runtime):
                     lines.append('your Claude cache lasts 5 min, so every wake is cold; set `prompt_caching: {cache_ttl: auto}` (1h for chat) in config.yaml')
                 health=json.loads(engine.store.get_meta('provider_health') or '{}')
                 if health:
-                    lines.append(f'Provider gate: provider_unavailable ({health["class"]}) · next recovery attempt: {_time(engine,health["until"])}; reminders you asked for and urgent wakes still run; any successful model call clears it.')
+                    lines.append(f'Provider gate: provider_unavailable ({health["class"]}) · next recovery attempt: {_time(engine,health["until"])}; one-time reminders you asked for and urgent wakes (not roles) still get one try each; any successful model call clears it.')
                 if status.get('state')=='stalled': lines.append('Stalled since '+_time(engine,status.get('since')))
                 if not engine.injection_allowed(): lines.append(INJECTION_CONFIG)
                 lines.extend(_item(engine,w,role_today.get(w.id)) for w in active)
