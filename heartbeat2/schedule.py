@@ -14,6 +14,7 @@ from .model import Wake, agent_authored
 
 _DURATION = re.compile(r"(\d+(?:\.\d+)?)\s*(s(?:econds?|ecs?)?|m(?:inutes?|ins?)?|h(?:ours?|rs?)?|d(?:ays?)?|w(?:eeks?|ks?)?)", re.I)
 PAUSE_SKIP_CAP = 50
+CRON_LATE_GRACE_S = 60
 
 
 def parse_duration(value: str | float) -> float:
@@ -142,6 +143,23 @@ def next_cron(expression: str, *, now: float, timezone: str | tzinfo,
         raise ValueError("invalid cron expression") from exc
 
 
+def next_cron_after(expr: str, *, scheduled: float, started: float, now: float,
+                    timezone: str | tzinfo, minimum_interval_s: float | None) -> float:
+    """The next cron tick after a fire scheduled at `scheduled` and taken up at `started`, strictly after `now`.
+
+    The minimum interval is measured between scheduled ticks, so poll lag and turn length don't push the next tick back.
+    A tick taken up late (an outage) keeps at least `minimum − CRON_LATE_GRACE_S` from that moment. A tick that comes due
+    during a turn waits for it (one at most); the chat's wake spacing, counted from each turn's real start, keeps the two
+    turns apart."""
+    if not minimum_interval_s:
+        return next_cron(expr, now=now, timezone=timezone)
+    if not math.isfinite(minimum_interval_s) or minimum_interval_s < 0:
+        raise ValueError("invalid cron minimum interval")
+    earliest = max(scheduled + minimum_interval_s, started + minimum_interval_s - CRON_LATE_GRACE_S)
+    # Include a tick exactly at earliest, while keeping the search strictly after now.
+    return next_cron(expr, now=max(now, earliest - 0.000001), timezone=timezone)
+
+
 def local_neighbours(wake: Wake, due: float, timezone: str | tzinfo) -> tuple[float, float] | None:
     """The wake's own local times just before and just after `due` in `timezone`, or None when `due` is one of them.
 
@@ -229,8 +247,8 @@ def time_due(wake: Wake, *, now: float, catch_up_s: float,
     if wake.kind == "at":
         return DueTime("missed" if now - due > catch_up_s else "pending", key, due, None)
     if wake.kind == "cron":
-        next_due = next_cron(wake.trigger_json["cron"], now=now, timezone=timezone,
-                             minimum_interval_s=wake.eff_interval_s or 0)
+        next_due = next_cron_after(wake.trigger_json["cron"], scheduled=due, started=now, now=now,
+                                   timezone=timezone, minimum_interval_s=wake.eff_interval_s)
     elif wake.kind == "every" and wake.trigger_json.get("at"):
         next_due = next_every(now, wake.eff_interval_s, anchor=wake.trigger_json["at"], timezone=timezone)
     else:
@@ -256,8 +274,13 @@ def skipped_fires(wake: Wake, start: float, until: float, *, timezone: str | tzi
             return next_every(now, interval, anchor=anchor, timezone=timezone)
 
         if due <= start:
-            # Like time_due, an overdue tick is coalesced and the next one is scheduled from now (here, the pause start).
-            due = next_fire(start)
+            # Like time_due, an overdue tick is coalesced and the next one is scheduled from now (here, the pause start);
+            # a cron's minimum is measured from the overdue tick itself, as time_due does.
+            if wake.kind == "cron":
+                due = next_cron_after(wake.trigger_json["cron"], scheduled=due, started=start, now=start,
+                                      timezone=timezone, minimum_interval_s=interval)
+            else:
+                due = next_fire(start)
         # A fire at or after expiry, or past max_fires, would never have run, so it isn't skipped either.
         limit = cap if wake.max_fires is None else min(cap, max(0, wake.max_fires - wake.fires))
         count, first = 0, None
