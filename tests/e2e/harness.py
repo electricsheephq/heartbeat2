@@ -206,6 +206,10 @@ class PulseRig:
 
         assert helper.REPO_ROOT.resolve() == self.pin
         self.gateway._env["PWD"] = str(self.gateway.home)
+        # Hermes 0.23.5+ queues a Telegram text that arrives within 3 s of a turn's start instead of interrupting it
+        # (NousResearch/hermes-agent#152516). The busy cases send the owner message inside the wake turn's first model
+        # request, so turn the grace off to keep testing interrupt itself; older pins ignore the variable.
+        self.gateway._env["HERMES_TELEGRAM_FOLLOWUP_GRACE_SECONDS"] = "0"
         self.gateway.start(timeout=50)
         if self.heartbeat2:
             self.wait(lambda: self.pulse_db.exists(), "plugin database created", 20)
