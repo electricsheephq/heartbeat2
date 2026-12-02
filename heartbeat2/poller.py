@@ -81,8 +81,8 @@ class Poller:
         self.intake=Intake(self)
         self.tool=Tool(self,session_key_fn or current_session_key)
         self.probe_runner=probe_runner or self._probe
-        self.epoch=uuid.uuid4().hex
-        if store.backend: self.epoch=serving.backend_epoch(self.epoch)
+        # pid:create_time:nonce on every store, so a reloaded module can still tell its own process's claims (#262).
+        self.epoch=serving.backend_epoch(uuid.uuid4().hex)
         self._app_closed_until={}
         self._backend_missing={}
         LOCAL_EPOCHS.add(self.epoch)
@@ -95,6 +95,7 @@ class Poller:
         self._probing=False
         self.restart=lambda: None
         self.signal=lambda: None
+        self.hook_flights=lambda: self.intake.flights  # A runtime points its runner at the hook engine's flights.
         self.needs_restart=self._needs_restart
         from .notifier import NotificationWorker
         self.notifications=NotificationWorker(store)
@@ -205,6 +206,10 @@ class Poller:
         # A replaced delivery runner can leave a queued prompt in this process.
         return o.pid==os.getpid() and self._own_backend_epoch(o.epoch)
 
+    def _holds_flight(self,o):
+        flights=list((self.hook_flights() or {}).values())
+        return any((f.wake_id,f.dedupe_key,f.attempt)==(o.wake_id,o.dedupe_key,o.attempt) and not f.invalid for f in flights)
+
     def has_own_work(self):
         return any(self._own_claim(o) for state in ('claimed','started')
                    for o in self.store.list_occurrences(state=state))
@@ -236,10 +241,17 @@ class Poller:
                     if o.state=='claimed':
                         self._resend_backend_claim(o,'restart_refund')
                         continue
+                # An in-process plugin reload is not a restart: this process's claimed turn may still be queued in
+                # Hermes, and its pre_llm_call starts it here; the claimed-ack ladder refunds one never injected (#262).
+                if o.state=='claimed' and not s.backend and self._own_claim(o): continue
                 if o.state=='claimed':
                     self.refund_claimed(o,'restart_refund')
                     s.set_meta('recovered:'+o.id,'1')
-                elif o.state=='started': self.interrupt(o,'restart')
+                elif o.state=='started':
+                    # Kept only when this runtime's own hook started it. Known limit: a turn already running when the
+                    # plugin reloaded lost its flight with the previous runtime, so it is interrupted as before.
+                    if not s.backend and self._own_claim(o) and self._holds_flight(o): continue
+                    self.interrupt(o,'restart')
             for session in s.list_sessions() if self.process_start else []:
                 if session.busy_since is None: continue
                 local=(self._own_backend_epoch(session.busy_epoch) if s.backend

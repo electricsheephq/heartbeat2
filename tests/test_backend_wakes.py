@@ -7,6 +7,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 from inspect import getsource
 import json
 import os
+import re
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -2025,6 +2026,9 @@ def test_gateway_matches_v0434(tmp_path, clock, monkeypatch):
     for (status, calls, notices, tables), (old_status, old_calls, old_notices, old_tables) in zip(current, previous, strict=True):
         assert (status, calls, notices) == (old_status, old_calls, old_notices)
         for table, rows in tables.items():
+            # Gateway epochs are pid-qualified since #262; the nonce is the same fixture value.
+            rows = [tuple(re.sub(r'^\d+:[0-9.]*:(?=fixture-epoch$)', '', v) if isinstance(v, str) else v for v in row)
+                    for row in rows]
             assert rows == old_tables[table], table
 
 
