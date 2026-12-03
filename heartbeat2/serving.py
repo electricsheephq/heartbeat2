@@ -79,7 +79,8 @@ def process_nonce():
     nonce=getattr(sys,'_heartbeat2_process_nonce',None)
     if not nonce:
         import uuid
-        nonce=sys._heartbeat2_process_nonce=uuid.uuid4().hex
+        # setdefault publishes one value atomically, so concurrent first calls (two profiles bootstrapping) agree.
+        nonce=vars(sys).setdefault('_heartbeat2_process_nonce',uuid.uuid4().hex)
     return nonce
 
 
