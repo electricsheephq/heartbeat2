@@ -10,6 +10,11 @@ from test_v039 import command
 RUN_LINE = 'The owner asked to run this now (/pulse run).'
 
 
+def as_other_process(e, wake_id, dedupe_key):
+    # A restart is another process: this one's own claims survive an in-process reconcile (#262).
+    e.store.connection.execute('UPDATE occurrences SET pid=pid+1 WHERE wake_id=? AND dedupe_key=?', (wake_id, dedupe_key))
+
+
 def update(e, w, trigger):
     result = e.tool.handle(dict(action='update', id=w.id, trigger=trigger), session_id='sid2')
     assert result.get('ok'), result
@@ -86,6 +91,7 @@ def test_refund_sites_preserve_control_then_supersede_changed_claim(engine, comm
             if changed:
                 update(e, w, {'kind': 'reaction'})
             if site == 'restart':
+                as_other_process(e, w.id, old.dedupe_key)
                 e.process_start = True
                 e.reconcile()
             else:
@@ -194,6 +200,7 @@ def test_marked_claim_that_starts_settles_normally(engine, settlement):
     if settlement == 'done':
         end(e)
     else:
+        as_other_process(e, w.id, old.dedupe_key)
         e.process_start = True
         e.reconcile()
     actual = e.store.get_occurrence(w.id, old.dedupe_key)

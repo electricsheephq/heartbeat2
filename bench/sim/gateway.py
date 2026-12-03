@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 import hashlib
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -279,6 +280,8 @@ class FakeGateway:
         if kind=='human':self.human(name,event.get('text','Continue.'),drained=event.get('drained',False))
         elif kind=='injector':self.injectors[profile].configure(event['mode'],event.get('delay_s',0))
         elif kind=='restart':
+            # The dying process's claims carry its own pid (0 = another process here), not this one's (#262).
+            e.store.connection.execute("UPDATE occurrences SET pid=0 WHERE state IN ('claimed','started') AND pid=?",(os.getpid(),))
             had_standby=profile in self.standbys
             self.close_profile(profile);self.build(profile)
             if had_standby:
