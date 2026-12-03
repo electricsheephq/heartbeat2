@@ -266,22 +266,22 @@ def test_forced_reload_mid_fire(tmp_path, monkeypatch, hermes, caplog, point):
             assert first.closed and second is not first
             rt_hook, rt_tool = _surfaces(manager, 'after reload ('+point+')')
             if point == 'after_inject':
-                # A reloaded runtime serves at once; the injected turn's first hook comes after it holds the lock.
-                _wait(lambda: second._runner is not None and second._runner._lock_file is not None,
-                      'reloaded runtime to serve')
+                # A reloaded runtime serves at once; the injected turn's first hook comes after its runner reconciled
+                # (registration adds False to _reconciled only once the gateway acquire, and so reconcile, returned).
+                _wait(lambda: False in second._reconciled, 'reloaded runner to reconcile')
                 manager.invoke_hook('pre_llm_call', session_id=SID, turn_id='turn', platform='telegram',
                                     user_message=call['content'])
             if point == 'hook_first':
                 assert holder.held.wait(10), 'lock holder never took the released lock'
                 assert second._runner is None or second._runner._lock_file is None
+                assert False not in second._reconciled
                 manager.invoke_hook('pre_llm_call', session_id=SID, turn_id='turn', platform='telegram',
                                     user_message=call['content'])
                 hooked = second.get_engine().store.get_occurrence(occurrence.wake_id, occurrence.dedupe_key)
                 print('HOOK FIRST state', hooked.state)
                 holder.release()
                 # The runner retries the lock on its own 30 s step, then reconciles with the turn still running.
-                _wait(lambda: second._runner is not None and second._runner._lock_file is not None,
-                      'reloaded runner to take the lock', timeout=45)
+                _wait(lambda: False in second._reconciled, 'reloaded runner to reconcile', timeout=45)
             result = json.loads(registry.dispatch('pulse', {'action': 'respond', 'outcome': 'no_change', 'notify': False,
                                                             'summary': 'nothing new'}, session_id=SID))
         finally:

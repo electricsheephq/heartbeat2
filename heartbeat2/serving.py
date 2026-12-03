@@ -73,6 +73,16 @@ def _create_time(psutil, pid):
         return None
 
 
+def process_nonce():
+    """One random id per interpreter. Kept on sys, so it survives Hermes re-executing this module on a plugin reload
+    and is fresh in any new process or after exec (#262)."""
+    nonce=getattr(sys,'_heartbeat2_process_nonce',None)
+    if not nonce:
+        import uuid
+        nonce=sys._heartbeat2_process_nonce=uuid.uuid4().hex
+    return nonce
+
+
 def backend_epoch(nonce):
     pid=os.getpid()
     try: import psutil
