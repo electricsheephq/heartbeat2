@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import random
+from threading import Lock
 import uuid
 
 from .model import Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, agent_authored
@@ -23,6 +24,8 @@ from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
 LOG = logging.getLogger('heartbeat2')
+_COMPRESSION_TIP_LOG_LOCK = Lock()
+_compression_tip_attribute_error_logged = False
 RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -278,12 +281,27 @@ class Poller:
             self.process_start=False
 
     def _compression_tip(self,sid):
+        global _compression_tip_attribute_error_logged
+        open_persistence_reader = None
         try:
-            from hermes_state import SessionDB
-            with SessionDB(db_path=self.ctx._manager.home_path/'state.db',read_only=True) as db:
-                return db.get_compression_tip(sid)
+            try:
+                from persistence_assembly import open_persistence_reader
+            except ImportError:
+                from hermes_state import SessionDB
+                with SessionDB(db_path=self.ctx._manager.home_path/'state.db',read_only=True) as db:
+                    return db.get_compression_tip(sid)
+            with open_persistence_reader(self.ctx._manager.home_path) as store:
+                return store.lineage.tip(sid)
+        except AttributeError as exc:
+            if open_persistence_reader is not None and LOG.isEnabledFor(logging.DEBUG):
+                with _COMPRESSION_TIP_LOG_LOCK:
+                    if _compression_tip_attribute_error_logged:
+                        return None
+                    _compression_tip_attribute_error_logged = True
+                LOG.debug('Hermes storage compression tip lookup failed (%s)',type(exc).__name__)
         except Exception:
-            return None
+            pass
+        return None
 
     def _local_ancestors(self,live):
         from hermes_state import SessionDB

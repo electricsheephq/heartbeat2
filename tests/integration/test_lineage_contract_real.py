@@ -17,7 +17,11 @@ def test_pinned_hermes_public_lineage(hosts, tmp_path, monkeypatch):
         if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
             pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but hermes_state is not importable')
         pytest.skip('Hermes state module unavailable')
-    if not callable(getattr(SessionDB, 'get_compression_tip', None)):
+    try:
+        from persistence_assembly import open_persistence_reader
+    except ImportError:
+        open_persistence_reader = None
+    if open_persistence_reader is None and not callable(getattr(SessionDB, 'get_compression_tip', None)):
         if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
             pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but Hermes has no compression-lineage API')
         pytest.skip('Hermes has no compression-lineage API')
@@ -25,6 +29,8 @@ def test_pinned_hermes_public_lineage(hosts, tmp_path, monkeypatch):
     _, e = hosts
     branch, branch_tip, reset, stale = 'branch', 'branch-tip', 'reset', 'stale-sibling'
     path = tmp_path / 'state.db'
+    assert e._compression_tip(K0) is None
+    assert not path.exists()
     with SessionDB(db_path=path) as db:
         db.create_session(K0, 'desktop')
         bind(monkeypatch, e, K0)
@@ -42,10 +48,16 @@ def test_pinned_hermes_public_lineage(hosts, tmp_path, monkeypatch):
         db.end_session(branch, 'compression')
         db.create_session(branch_tip, 'desktop', parent_session_id=branch)
 
+    expected_tips = {K0: K2, K1: K2, branch: branch_tip, reset: reset, 'unknown': 'unknown'}
     with SessionDB(db_path=path, read_only=True) as db:
-        assert db.get_compression_tip(K0) == K2
-        assert db.get_compression_tip(branch) == branch_tip
+        if open_persistence_reader is None:
+            assert {sid: db.get_compression_tip(sid) for sid in expected_tips} == expected_tips
         assert db.get_session(branch_tip)['parent_session_id'] == branch
+    if open_persistence_reader is not None:
+        with open_persistence_reader(tmp_path) as store:
+            assert {sid: store.lineage.tip(sid) for sid in expected_tips} == expected_tips
+
+    assert {sid: e._compression_tip(sid) for sid in expected_tips} == expected_tips
 
     assert e.chat_key(K1, 'desktop') == e.chat_key(K2, 'desktop') == K0
     assert e.chat_key(branch_tip, 'desktop') == branch
