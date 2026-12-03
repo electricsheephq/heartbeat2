@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.5.6 — 2026-12-03
+
+- During a model-provider hold (quota, billing or an outage), a one-time reminder you asked for and an urgent wake each still get one try, instead of waiting with every other wake. Roles and keep-warm wait as before. If a reminder's one try hits a provider error, it isn't retried: it is listed in the notice sent once the provider works again. An urgent recurring wake's later fires wait like the rest of the hold. (#270)
+- Quota and billing holds now retry after 15 minutes, then every hour, instead of stretching to 4 hours. Other provider errors keep 5 minutes, 15 minutes, 1 hour, then 4 hours. (#270)
+- When the provider works again, each chat gets one notice, with its next turn, listing the reminders and urgent wakes that couldn't run (at most 5, then "and N more"). `/pulse status` says reminders you asked for and urgent wakes still run during a hold. (#270)
+- The `pulse` tool refuses `outcome`, `notify`, `summary` and `next_check` on any action other than `respond`, instead of ignoring them and answering ok, as it already did for `scratch`. (#267)
+- Own time can carry your own words. `own_time_note` (up to 4,000 characters) replaces the middle of the own-time note. `own_time_note_file` names a file in the profile's workspace, read each time own time fires: at most 8 KiB, never inside a Hermes home unless the workspace sits within it, skipped when the terminal runs on another host, and falling back to the inline note or the default with a `/pulse status` line. `own_time_playbox` names up to 5 of the agent's own paths without reading them. The default note now says the desk and work queue are optional and resting counts. Known limit: the workspace follows the profile's configured terminal directory; set an absolute `terminal.cwd` if Hermes falls back to the directory the gateway was started in. (#280)
+- README and skill: why keep-warm pays, and when to leave it off. (#278)
+- Gateway tests on Hermes 0.23.5. The end-to-end harness turns off Hermes 0.23.5's 3-second Telegram follow-up grace, so the owner-message-during-a-wake case still tests an interrupt (#284). CI also runs the suite against v0.23.5, as an advisory check for now (#285).
+- Known limits: two rare orderings can give a chat a second notice line for the same outage. Nothing is lost, and the hold's ladder is unchanged.
+
 ## 0.5.5 — 2026-11-30
 
 - A cron wake whose minimum interval is close to its own tick period no longer skips ticks. The minimum is now measured between scheduled ticks, not from when the last turn ended. An owner `*/15 * * * *` at the 15-minute floor fires every 15 minutes again, and an hourly agent cron fires every hour even when its turns run long or start late. A tick that comes due during a turn of the same wake waits for that turn, as before. A tick taken up late after downtime still keeps at least the minimum, less one minute, before the next one. The timed-pause preview counts these ticks the same way. (#269)
