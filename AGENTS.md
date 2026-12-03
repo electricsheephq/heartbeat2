@@ -37,6 +37,8 @@ A pull request merges only when these 13 required checks pass:
 - `Real Hermes loader (v0.21.6)`, `Real Hermes loader (pinned-main)`
 - `Real Telegram gateway (v0.21.6)`, `Real Telegram gateway (v0.21.7)`, `Real Telegram gateway (v0.23.1)`, `Real Telegram gateway (v0.23.5)`, `Real Telegram gateway (main)`
 
+`Real Hermes loader (v0.23.5)` also runs on every pull request but is advisory: it is not required yet.
+
 Renaming one of the required jobs above, or changing the Hermes versions they pin, changes the check names. Maintainers update the required
 checks in the same change.
 
