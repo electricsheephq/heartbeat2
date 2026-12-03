@@ -40,6 +40,9 @@ jobs:
             sha: 818c13be1dc4fd28987e1e881a9408224afd4535
           - target: pinned-main
             sha: 04eb00cef7d9ac2730ed5fd9039a6f3287eb49ca
+          # Advisory until promoted to a required check (after 3 consecutive green runs on main).
+          - target: v0.23.5
+            sha: a428f5344f777ccafe389c79d5b09384abef1437
     env:
       HERMES_HOME: ${{ github.workspace }}/hermes-home
       HERMES_DISABLE_LAZY_INSTALLS: '1'
