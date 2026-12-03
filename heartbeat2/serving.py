@@ -101,7 +101,8 @@ def gateway_turn_state(db_path):
     """Share the Store lock and Intake state across reloads of this gateway view."""
     from threading import RLock
 
-    registry=vars(sys).setdefault('_heartbeat2_gateway_turn_state',{})
+    # Versioned: this entry outlives the module code across reloads, so a release that changes its shape renames it.
+    registry=vars(sys).setdefault('_heartbeat2_gateway_turn_state_v1',{})
     key=(db_path.resolve(),'gateway')
     entry=registry.get(key)
     if entry is None:

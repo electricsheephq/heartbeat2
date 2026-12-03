@@ -92,7 +92,7 @@ def test_carried_flight_with_wrong_attempt_or_dedupe_is_refused(engine, reopen, 
 
 def test_fresh_process_starts_empty_and_interrupts_old_started_row(engine, reopen, monkeypatch):
     o = _start(engine)
-    monkeypatch.delattr(sys, '_heartbeat2_gateway_turn_state')
+    monkeypatch.delattr(sys, '_heartbeat2_gateway_turn_state_v1')
     monkeypatch.delattr(sys, '_heartbeat2_process_nonce')
     restarted = reopen()
     assert all(not getattr(restarted.intake, name) for name in TURN_STATE)

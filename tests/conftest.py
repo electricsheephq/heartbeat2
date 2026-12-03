@@ -14,7 +14,7 @@ sys.path.insert(0, str(PLUGIN_ROOT))
 
 
 def clear_gateway_turn_registry():
-    registry = vars(sys).pop('_heartbeat2_gateway_turn_state', {})
+    registry = vars(sys).pop('_heartbeat2_gateway_turn_state_v1', {})
     for lock, state in registry.values():
         # Restart simulations reuse the fixture's Store, which still holds these containers.
         with lock:

@@ -259,8 +259,8 @@ class Poller:
                     self.refund_claimed(o,'restart_refund')
                     s.set_meta('recovered:'+o.id,'1')
                 elif o.state=='started':
-                    # Kept only when this runtime's own hook started it. Known limit: a turn already running when the
-                    # plugin reloaded lost its flight with the previous runtime, so it is interrupted as before.
+                    # Kept when a hook in this process holds its flight; a plugin reload keeps the flight, because the
+                    # gateway's per-turn state is process-scoped (serving.gateway_turn_state, #262).
                     if not s.backend and self._own_gateway_claim(o) and self._holds_flight(o): continue
                     self.interrupt(o,'restart')
             for session in s.list_sessions() if self.process_start else []:
