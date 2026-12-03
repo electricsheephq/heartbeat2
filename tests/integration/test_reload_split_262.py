@@ -74,6 +74,10 @@ def _home(tmp_path, monkeypatch, name='home'):
 
 @pytest.fixture
 def hermes(tmp_path, monkeypatch):
+    # A temporary home before Hermes is imported, so a run without HERMES_HOME never touches a real one.
+    default_home = tmp_path/'hermes-home'
+    default_home.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(default_home))
     plugins = _load_hermes()
     monkeypatch.setenv('HERMES_DISABLE_LAZY_INSTALLS', '1')
     # Only heartbeat2 is discovered: an empty bundled dir keeps unrelated bundled plugins out of the sweep.
