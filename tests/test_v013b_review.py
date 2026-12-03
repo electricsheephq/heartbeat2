@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from conftest import clock  # noqa: F401
+from conftest import clear_gateway_turn_registry, clock  # noqa: F401
 from test_engine import engine, arm, session, start, admit, KEY  # noqa: F401
 from test_v013b import NOTE, interrupted, replay
 from heartbeat2 import commands
@@ -83,6 +83,7 @@ def crashed(engine, state='started'):
         start(engine)
     o, = engine.store.list_occurrences(w.id)
     engine.store.connection.execute('UPDATE occurrences SET epoch=? WHERE wake_id=?', ('crashed-process', w.id))
+    clear_gateway_turn_registry()
     engine.intake = Intake(engine)
     return engine.store.get_wake(w.id), engine.store.get_occurrence(w.id, o.dedupe_key)
 

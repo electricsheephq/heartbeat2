@@ -13,6 +13,23 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT))
 
 
+def clear_gateway_turn_registry():
+    registry = vars(sys).pop('_heartbeat2_gateway_turn_state_v1', {})
+    for lock, state in registry.values():
+        # Restart simulations reuse the fixture's Store, which still holds these containers.
+        with lock:
+            for container in vars(state).values():
+                container.clear()
+
+
+@pytest.fixture(autouse=True)
+def isolate_gateway_turn_registry():
+    # Clear last, after monkeypatch has restored any registry a test temporarily removed.
+    clear_gateway_turn_registry()
+    yield
+    clear_gateway_turn_registry()
+
+
 class FakeClock:
     def __init__(self, wall=1760270400.0, elapsed=100.0):
         self.wall = wall
@@ -75,7 +92,7 @@ def clock():
 
 
 @pytest.fixture(autouse=True)
-def no_network(monkeypatch):
+def no_network(isolate_gateway_turn_registry, monkeypatch):
     def refused(*args, **kwargs):
         raise AssertionError("U1 unit tests must not use network")
     monkeypatch.setattr(socket.socket, "connect", refused)
@@ -124,7 +141,7 @@ def install_probe_helpers(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def hermes_probe_helpers(request, monkeypatch):
+def hermes_probe_helpers(request, isolate_gateway_turn_registry, monkeypatch):
     if 'integration' not in request.node.path.parts:
         return install_probe_helpers(monkeypatch)
 

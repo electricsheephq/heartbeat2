@@ -22,7 +22,7 @@ from .clock import Clock
 from .model import (Wake, Occurrence, Session, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
                     TERMINAL_OCCURRENCE_STATES)
 from .schedule import local_day
-from .serving import backend_epoch_alive
+from .serving import backend_epoch_alive, gateway_turn_state
 
 SCHEMA_VERSION = 1
 # Notifier v1 supplies a send callback with no end-to-end timeout.
@@ -166,7 +166,11 @@ class Store:
     def __init__(self, path: str | Path, clock: Clock, *, backend=False):
         self.path, self.clock = Path(path), clock
         self.backend = backend
-        self._lock = threading.RLock()
+        if backend:
+            self._lock = threading.RLock()
+            self.turn_state = None
+        else:
+            self._lock, self.turn_state = gateway_turn_state(self.path)
         self._savepoint = 0
         self.notify_reservation = None
         self._after_commit = []

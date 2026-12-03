@@ -330,13 +330,14 @@ class Flight:
 class Intake:
     def __init__(self,engine):
         self.engine=engine
-        self.flights={}
-        self.children={}
-        self.bindings={}
-        self.turns={}
-        self.anchors={}
-        self.inbounds=set()
-        self.owner_turns={}
+        state=engine.store.turn_state or serving.TurnState()
+        self.flights=state.flights
+        self.children=state.children
+        self.bindings=state.bindings
+        self.turns=state.turns
+        self.anchors=state.anchors
+        self.inbounds=state.inbounds
+        self.owner_turns=state.owner_turns
 
     @fail_open
     def subagent_start(self,parent_session_id='',child_session_id='',**_):
@@ -1071,6 +1072,11 @@ class Intake:
         if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
         if f is None and not self.bindings.get(session_id): return None
         with s.atomic():
+            # Re-read under the lock: since this state is shared across plugin reloads (#262), a successor's
+            # newer turn may have replaced the flight after the unlocked check above.
+            f=self.flights.get(session_id)
+            if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
+            if f is None and not self.bindings.get(session_id): return None
             key=f.session_key if f else self.bindings.get(session_id)
             if not key: return None
             session=s.get_session(key)

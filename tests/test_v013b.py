@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import clear_gateway_turn_registry
 from heartbeat2 import cache, commands
 from heartbeat2.intake import Intake
 from heartbeat2.model import Session
@@ -27,6 +28,7 @@ def interrupted(engine, **changes):
     start(engine)
     o, = engine.store.list_occurrences(w.id)
     engine.interrupt(o, 'restart')
+    clear_gateway_turn_registry()
     engine.intake = Intake(engine)  # New process; no flights or owner admission.
     return engine.store.get_wake(w.id), engine.store.get_occurrence(w.id, o.dedupe_key)
 
