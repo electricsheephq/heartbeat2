@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from heartbeat2.intake import TODO_HEADER, origin_rows
+from heartbeat_hermes_compat import consecutive_user_merger
 from test_engine import engine
 from test_u11c import hermes_origin, humans, steer_row
 from test_v016 import api, begin_wake, silent_reply
@@ -16,7 +17,7 @@ def hermes():
     try:
         return (importlib.import_module('agent.conversation_compression'),
                 importlib.import_module('tools.todo_tool'),
-                importlib.import_module('agent.agent_runtime_helpers'))
+                consecutive_user_merger())
     except ImportError:
         if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
             pytest.fail('Hermes compression is not importable at the required pin')
@@ -102,7 +103,7 @@ def test_real_repair_merging_an_owner_row_after_a_snapshot_counts(hermes, engine
     api(e, rows)
     boundary(hermes, rows, 'check the deploy')
     rows.append(owner(hermes_origin('and roll back if red', 'signal'), wrapped, False))
-    rows, repairs = hermes[2]._merge_consecutive_users(rows)
+    rows, repairs = hermes[2](rows)
     assert repairs == 1 and TODO_HEADER in rows[-1]['content'], 'positive control: Hermes merged after the snapshot'
     api(e, rows)
     assert humans(e) == 2
@@ -113,7 +114,7 @@ def test_real_repair_after_a_quoted_header_counts(hermes, engine):
     row, history = begin_wake(e, [], 'signal')
     rows = history + [WORKING, {'role': 'user', 'content': 'please explain ' + TODO_HEADER + ' literally'},
                       owner(hermes_origin('new follow-up', 'signal'), False, False)]
-    rows, repairs = hermes[2]._merge_consecutive_users(rows)
+    rows, repairs = hermes[2](rows)
     assert repairs == 1
     api(e, rows)
     assert humans(e) == 1
@@ -141,7 +142,7 @@ def test_real_repair_merging_bare_text_after_a_snapshot_counts(hermes, engine):
     api(e, rows)
     boundary(hermes, rows, 'check the deploy')
     rows.append({'role': 'user', 'content': 'and roll back if red'})
-    rows, repairs = hermes[2]._merge_consecutive_users(rows)
+    rows, repairs = hermes[2](rows)
     assert repairs == 1 and rows[-1]['content'].endswith('and roll back if red')
     api(e, rows)
     # On gateway messaging platforms every mid-turn owner message is ORIGIN-wrapped

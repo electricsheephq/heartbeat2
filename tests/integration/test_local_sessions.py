@@ -7,6 +7,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from functools import wraps
 import importlib
+from inspect import signature
 import json
 import os
 from pathlib import Path
@@ -70,7 +71,6 @@ async def _rig(tmp_path, monkeypatch, clock):
     from gateway.run import GatewayRunner
     from gateway.session_authority import initialize_session_authority
     from hermes_constants import set_hermes_home_override, reset_hermes_home_override
-    from hermes_state import SessionDB
     from run_agent import AIAgent
 
     (home/'config.yaml').write_text(json.dumps({
@@ -83,13 +83,19 @@ async def _rig(tmp_path, monkeypatch, clock):
         'model_context_length': 32768,
     }))
     token = set_hermes_home_override(home)
-    runtime = db = manager = runner = authority = None
+    runtime = db = manager = runner = authority = persistence = None
     try:
         runner = GatewayRunner(GatewayConfig(sessions_dir=home/'sessions'))
-        db = SessionDB(home/'state.db')
-        runner.session_store._db = runner._session_db = db
+        if 'persistence' in signature(initialize_session_authority).parameters:
+            persistence = runner.persistence
+            storage = {'persistence': persistence}
+        else:
+            from hermes_state import SessionDB
+            db = SessionDB(home/'state.db')
+            runner.session_store._db = runner._session_db = db
+            storage = {'db': db}
         authority = await initialize_session_authority(
-            runner, profile_id=str(home), instance_id='local-fixture', db=db)
+            runner, profile_id=str(home), instance_id='local-fixture', **storage)
         # Resolve the real profile manager used by the real agent hook/tool paths.
         manager = plugins.get_plugin_manager()
         manager._discovered = True  # Register this plugin only, without unrelated discovery.
@@ -108,7 +114,8 @@ async def _rig(tmp_path, monkeypatch, clock):
         engine = runtime.get_engine()
         monkeypatch.setattr(engine, 'signal', lambda: None)
         rig = NS(home=home, runner=runner, authority=authority, db=db, ctx=ctx,
-                 engine=engine, clock=clock, creates=[], responses=[], hooks=[])
+                 persistence=persistence, engine=engine, clock=clock, creates=[],
+                 responses=[], hooks=[])
 
         original_hook = runtime.hook
         def observe_hook(name, **kwargs):
@@ -171,6 +178,9 @@ async def _rig(tmp_path, monkeypatch, clock):
             runtime.close()
         if runner is not None:
             runner._running = False
+            if persistence is not None:
+                runner.session_store.close_all_db_handles()
+                runner.close_all_session_db_handles()
         if db is not None:
             db.close()
         reset_hermes_home_override(token)
@@ -185,8 +195,18 @@ def _viewer(rig):
 
 
 def _rows(rig, sid):
+    if rig.persistence is not None:
+        from gateway.session_authority import admission_row
+        return [admission_row(row) for row in rig.persistence.admissions.list(
+            session_id=sid, pending_only=False)]
     from hermes_state_runtime import list_session_admissions
     return list_session_admissions(rig.db, session_id=sid, pending_only=False)
+
+
+def _transcript(rig, sid):
+    if rig.persistence is not None:
+        return [row.as_wire_row() for row in rig.persistence.messages.read_transcript(sid)]
+    return rig.db.get_messages(sid)
 
 
 async def _settled(rig, sid, count):
@@ -241,7 +261,7 @@ async def _deliver(rig, ref, occurrence, events):
                and event['params']['payload'].get('text') == ANSWER
                for event in events[event_start:])
     assert any(row['role'] == 'assistant' and row.get('content') == ANSWER
-               for row in rig.db.get_messages(ref.session_id))
+               for row in _transcript(rig, ref.session_id))
 
 
 @pytest.mark.parametrize('surface', ['desktop', 'tui'])
