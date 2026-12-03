@@ -2,7 +2,7 @@
 
 ## 0.5.6 — 2026-12-03
 
-- During a model-provider hold (quota, billing or an outage), a one-time reminder you asked for and an urgent wake each still get one try, instead of waiting with every other wake. Roles and keep-warm wait as before. After its one try, such a wake waits like the rest of that hold. (#270)
+- During a model-provider hold (quota, billing or an outage), a one-time reminder you asked for and an urgent wake each still get one try, instead of waiting with every other wake. Roles and keep-warm wait as before. If a reminder's one try hits a provider error, it isn't retried: it is listed in the notice sent once the provider works again. An urgent recurring wake's later fires wait like the rest of the hold. (#270)
 - Quota and billing holds now retry after 15 minutes, then every hour, instead of stretching to 4 hours. Other provider errors keep 5 minutes, 15 minutes, 1 hour, then 4 hours. (#270)
 - When the provider works again, each chat gets one notice, with its next turn, listing the reminders and urgent wakes that couldn't run (at most 5, then "and N more"). `/pulse status` says reminders you asked for and urgent wakes still run during a hold. (#270)
 - The `pulse` tool refuses `outcome`, `notify`, `summary` and `next_check` on any action other than `respond`, instead of ignoring them and answering ok, as it already did for `scratch`. (#267)
