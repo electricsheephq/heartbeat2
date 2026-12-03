@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from conftest import FakeCtx, FakeClock
+from conftest import FakeCtx, FakeClock, clear_gateway_turn_registry
 from heartbeat2.model import Wake, Session
 from heartbeat2.policy import Policy
 from heartbeat2.store import Store
@@ -212,6 +212,7 @@ def test_I7_ack_three_attempts_dead_and_crash_interrupted(engine):
     w2 = arm(e)
     e.tick(); start(e)
     e.close()
+    clear_gateway_turn_registry()
     e2 = Poller(e.ctx, e.store, e.policy, e.clock, paused=lambda: False)
     try:
         e2.tick()

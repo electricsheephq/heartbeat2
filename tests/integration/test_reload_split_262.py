@@ -2,7 +2,7 @@
 
 Real Hermes plugin discovery, unload and tool registry; a fake gateway injector and a temp HERMES_HOME.
 No model is called: the injected turn's hooks and tool are driven the way the agent loop calls them.
-Each case asserts the healthy outcome (occurrence started, respond ok); the mid-turn reload is a stated limit.
+Each case asserts the healthy outcome (occurrence started, respond ok).
 """
 import importlib
 import json
@@ -197,9 +197,6 @@ def test_forced_reload_in_one_gateway(tmp_path, monkeypatch, hermes, caplog):
         reset_hermes_home_override(token)
 
 
-MID_TURN = 'a reload mid-turn loses the previous runtime\'s flight (stated limit, #262)'
-
-
 class LockHolder:
     """Takes the profile's gateway poller lock the moment the old runtime releases it, so the reloaded runtime's
     runner cannot reconcile before the queued turn's first hook runs (an ordering seam, not a Hermes mock)."""
@@ -233,7 +230,7 @@ class LockHolder:
 @pytest.mark.parametrize('point', [
     'after_inject',  # the reloaded runner reconciles first, then the queued turn's pre_llm_call runs
     'hook_first',    # the queued turn's pre_llm_call runs on the reloaded runtime before its runner reconciles
-    pytest.param('after_pre_llm_call', marks=pytest.mark.xfail(strict=True, reason=MID_TURN)),
+    'after_pre_llm_call',
 ])
 def test_forced_reload_mid_fire(tmp_path, monkeypatch, hermes, caplog, point):
     """The real forced reload landing inside one wake fire (as a provider-miss retry in a turn's tool or STT step
@@ -263,16 +260,18 @@ def test_forced_reload_mid_fire(tmp_path, monkeypatch, hermes, caplog, point):
                                     user_message=call['content'])
                 started = first.get_engine().store.get_occurrence(occurrence.wake_id, occurrence.dedupe_key)
                 print('BEFORE RELOAD state', started.state)
+                assert (started.state, started.attempt) == ('started', 1)
             if point == 'hook_first':
                 holder = LockHolder(home)
             manager.discover_and_load(force=True)
             second = _registration(manager)._RUNTIMES[manager.scope_key]
             assert first.closed and second is not first
             rt_hook, rt_tool = _surfaces(manager, 'after reload ('+point+')')
-            if point == 'after_inject':
-                # A reloaded runtime serves at once; the injected turn's first hook comes after its runner reconciled
-                # (registration adds False to _reconciled only once the gateway acquire, and so reconcile, returned).
+            if point in {'after_inject', 'after_pre_llm_call'}:
+                # Registration adds False to _reconciled after the gateway acquire has run reconcile. In the
+                # mid-turn case, go directly to respond so a second pre_llm_call cannot rebuild the flight.
                 _wait(lambda: False in second._reconciled, 'reloaded runner to reconcile')
+            if point == 'after_inject':
                 manager.invoke_hook('pre_llm_call', session_id=SID, turn_id='turn', platform='telegram',
                                     user_message=call['content'])
             if point == 'hook_first':
@@ -297,6 +296,11 @@ def test_forced_reload_mid_fire(tmp_path, monkeypatch, hermes, caplog, point):
         assert rt_hook is second and rt_tool is second
         assert current.state in ('started', 'done'), current
         assert result.get('ok'), result
+        if point == 'after_pre_llm_call':
+            manager.invoke_hook('on_session_end', session_id=SID, turn_id='turn', platform='telegram', completed=True)
+            final = _outcome(store, occurrence, result, caplog)
+            assert (final.state, final.attempt, final.outcome) == ('done', 1, 'no_change'), final
+            assert store.get_meta('recovered:'+final.id) is None
     finally:
         if holder is not None: holder.release()
         reset_hermes_home_override(token)

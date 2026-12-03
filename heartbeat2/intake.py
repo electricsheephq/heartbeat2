@@ -330,13 +330,14 @@ class Flight:
 class Intake:
     def __init__(self,engine):
         self.engine=engine
-        self.flights={}
-        self.children={}
-        self.bindings={}
-        self.turns={}
-        self.anchors={}
-        self.inbounds=set()
-        self.owner_turns={}
+        state=engine.store.turn_state or serving.TurnState()
+        self.flights=state.flights
+        self.children=state.children
+        self.bindings=state.bindings
+        self.turns=state.turns
+        self.anchors=state.anchors
+        self.inbounds=state.inbounds
+        self.owner_turns=state.owner_turns
 
     @fail_open
     def subagent_start(self,parent_session_id='',child_session_id='',**_):
