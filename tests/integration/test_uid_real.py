@@ -1,14 +1,17 @@
-"""Owner identity through a real Hermes loop and SessionDB, with a mocked provider."""
+"""Owner identity through a real Hermes loop and session store, with a mocked provider."""
 import copy
 import importlib
 import json
 import os
-from contextlib import ExitStack, closing
+import sqlite3
+from contextlib import ExitStack, closing, contextmanager
+from importlib.util import find_spec
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock, patch
 
 import pytest
 
+from heartbeat_hermes_compat import consecutive_user_merger
 from test_engine import KEY, engine, session
 from test_u11c import hermes_origin, humans
 
@@ -19,11 +22,10 @@ def hermes():
         pytest.skip('set HEARTBEAT2_REQUIRE_HERMES for pinned real-loop acceptance')
     try:
         return NS(agent=importlib.import_module('run_agent').AIAgent,
-                  db=importlib.import_module('hermes_state').SessionDB,
                   compression=importlib.import_module('agent.conversation_compression'),
                   compressor=importlib.import_module('agent.context_compressor').ContextCompressor,
                   micro=importlib.import_module('agent.micro_compaction').MicroCompactionMixin,
-                  repair=importlib.import_module('agent.agent_runtime_helpers')._merge_consecutive_users,
+                  repair=consecutive_user_merger(),
                   steer=importlib.import_module('agent.prompt_builder').steer_user_row,
                   stamp=importlib.import_module('agent.message_metadata').stamp_message_uid,
                   todo=importlib.import_module('tools.todo_tool'))
@@ -38,7 +40,37 @@ def response(content='', calls=None):
               model='test/model', usage=None)
 
 
-def make_agent(h, db, sid):
+@contextmanager
+def uid_store(tmp_path, sid, platform):
+    if find_spec('persistence_assembly') is None:
+        from hermes_state import SessionDB
+        path = tmp_path / 'hermes.db'
+        with closing(SessionDB(db_path=path)) as db:
+            db.create_session(sid, platform, model='test/model')
+            yield (path, {'session_db': db},
+                   lambda role, content: db.append_message(session_id=sid, role=role, content=content),
+                   lambda repair: db.get_messages_as_conversation(sid, repair_alternation=repair))
+        return
+
+    from persistence.conversation.messages import ConversationRequest, NewMessage
+    from persistence.conversation.sessions import NewSession
+    from persistence_assembly import open_persistence, profile_scope, store_location
+
+    scope = profile_scope(home=tmp_path)
+    with open_persistence(scope, eager=True) as store:
+        store.sessions.create(NewSession(session_id=sid, source=platform, model='test/model'))
+
+        def append(role, content):
+            store.messages.append(sid, NewMessage(role=role, content=content))
+
+        def read(repair):
+            request = ConversationRequest(repair_alternation=repair)
+            return [row.as_openai_message() for row in store.messages.read_conversation(sid, request)]
+
+        yield store_location(scope), {'persistence': store}, append, read
+
+
+def make_agent(h, sid, **storage):
     tooldef = [{'type': 'function', 'function': {'name': 'web_search', 'description': 'synthetic',
                                                'parameters': {'type': 'object', 'properties': {}}}}]
     with patch('model_tools.get_tool_definitions', return_value=tooldef), \
@@ -46,7 +78,7 @@ def make_agent(h, db, sid):
          patch('agent.process_bootstrap.OpenAI'):
         a = h.agent(api_key='synthetic-test-key', base_url='https://provider.invalid/v1',
                     quiet_mode=True, skip_context_files=True, skip_memory=True,
-                    session_db=db, session_id=sid)
+                    session_id=sid, **storage)
     a.client = MagicMock()
     a._cached_system_prompt = 'Synthetic test.'
     a._use_prompt_caching = False
@@ -73,18 +105,19 @@ def test_uid_real_loop(hermes, engine, tmp_path, case, platform):
     def tool_call(n):
         return NS(id=f'call_{n}', type='function', function=NS(name='web_search', arguments='{}'))
     with ExitStack() as stack:
-        db = stack.enter_context(closing(h.db(db_path=tmp_path / 'hermes.db')))
         sid = '20261013_000000_uidtest'
-        db.create_session(sid, platform, model='test/model')
-        a = make_agent(h, db, sid)
+        path, storage, append, read = stack.enter_context(uid_store(tmp_path, sid, platform))
+        a = make_agent(h, sid, **storage)
         old = []
         if scenario in {3, 4, 5, 8, 9, 12}:
             for n in range(2 if scenario == 3 else 1):
-                db.append_message(session_id=sid, role='user', content=origin(f'old-{n}', f'old-{n}'))
-                db.append_message(session_id=sid, role='assistant', content='earlier answer')
+                append('user', origin(f'old-{n}', f'old-{n}'))
+                append('assistant', 'earlier answer')
             if scenario == 12:
-                db._conn.execute('UPDATE messages SET message_uid=NULL WHERE session_id=?', (sid,))
-            old = db.get_messages_as_conversation(sid, repair_alternation=False)
+                # Seed the legacy null-UID shape directly in this fixture's database.
+                with closing(sqlite3.connect(path)) as conn, conn:
+                    conn.execute('UPDATE messages SET message_uid=NULL WHERE session_id=?', (sid,))
+            old = read(False)
             if scenario == 12:
                 old = [r for r in old if r['role'] == 'user']
                 assert old[0].get('message_uid') is None
@@ -184,7 +217,7 @@ def test_uid_real_loop(hermes, engine, tmp_path, case, platform):
         assert result.get('completed'), result
         if scenario == 9:
             state.update(api=0, turn='replay', calls=0)
-            restored = copy.deepcopy(db.get_messages_as_conversation(sid, repair_alternation=True))
+            restored = copy.deepcopy(read(True))
             result = a.run_conversation('synthetic internal wake', conversation_history=restored,
                                         persist_user_display_kind='internal_notification')
             assert result.get('completed'), result
