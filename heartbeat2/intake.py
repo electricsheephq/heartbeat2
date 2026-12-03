@@ -1072,6 +1072,11 @@ class Intake:
         if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
         if f is None and not self.bindings.get(session_id): return None
         with s.atomic():
+            # Re-read under the lock: since this state is shared across plugin reloads (#262), a successor's
+            # newer turn may have replaced the flight after the unlocked check above.
+            f=self.flights.get(session_id)
+            if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
+            if f is None and not self.bindings.get(session_id): return None
             key=f.session_key if f else self.bindings.get(session_id)
             if not key: return None
             session=s.get_session(key)

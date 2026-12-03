@@ -6,6 +6,8 @@ from types import SimpleNamespace
 import threading
 
 import pytest
+
+from conftest import clear_gateway_turn_registry
 import yaml
 
 from heartbeat2 import commands, governor
@@ -244,6 +246,8 @@ def test_restart_interrupt_only_clears_preboot_busy(engine, live):
     e.tick()
     start(e)
     e.close()
+    # A restart is a new process: its gateway turn state starts empty (#262).
+    clear_gateway_turn_registry()
     e.clock.advance(1)
     runner = Poller(e.ctx, e.store, e.policy, e.clock, paused=lambda: False)
     if live:
