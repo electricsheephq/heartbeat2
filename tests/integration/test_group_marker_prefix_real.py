@@ -27,6 +27,8 @@ def test_real_sender_prefix_authorizes_tagged_group_wake(group):
     e = group
     _, o, text = claim(e)
     prefixed = prefix(runner, event, source, text)
-    assert prefixed == '[Owner ] Name] '+text
+    # Hermes 0.23.2 and later drop the label's own delimiters from display names (upstream #127053);
+    # older pins keep them. Either way the marker below must still authorize the wake.
+    assert prefixed in ('[Owner ] Name] '+text, '[Owner Name] '+text)
     assert marker(prefixed, secret=e.store.get_meta('marker_secret')) == (o.wake_id, o.dedupe_key, o.attempt)
     assert prefix(runner, event, replace(source, chat_type='dm'), text) == text
