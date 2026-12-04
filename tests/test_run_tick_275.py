@@ -1,9 +1,13 @@
 """A recurring tick keeps its own retry budget after an unstarted /pulse run."""
 import json
+from types import SimpleNamespace
 
 import pytest
 
+from heartbeat2 import commands
+from heartbeat2.model import Wake
 from test_engine import KEY, arm, engine, session
+from test_shared_route_hold_227 import HOLD, TOPIC, WAIT_NOTICE, inject_three, notices, only_row, topic
 from test_v039 import command, snapshot
 
 
@@ -71,6 +75,35 @@ def test_scheduled_tick_gets_all_three_attempts(engine, tick_during_refund):
     assert 'A wake was not acknowledged after three attempts.' in json.loads(engine.store.get_meta('notice:'+KEY))
 
 
+def test_due_tick_keeps_manual_run_waiting_for_topic_owner(topic):
+    e = topic
+    wake = e.store.create_wake(Wake(
+        TOPIC, 'Check the task.', 'every', platform='telegram', chat_type='group', chat_id='unit',
+        armed_session_id='sid', next_due_at=e.clock.now()+3600,
+        base_interval_s=3600, eff_interval_s=3600,
+    ))
+    ctx = SimpleNamespace(get_engine=lambda: e)
+    assert commands.handle('run '+wake.id, ctx).startswith('Queued ')
+    run = inject_three(e, wake)
+    assert run.dedupe_key.startswith('r:') and run.started_at is None
+    e.clock.advance(601)
+    e.tick()
+    held = only_row(e, wake)
+    assert (held.state, held.attempt, held.held_reason) == ('pending', 3, HOLD)
+    assert held.held_since is not None
+    assert notices(e, TOPIC) == [WAIT_NOTICE]
+
+    advance_to_due(e, wake)
+    e.clock.advance(1)
+    e.tick()
+
+    assert e.store.get_occurrence(wake.id, run.dedupe_key) == held
+    assert e.store.get_occurrence(wake.id, scheduled_key(wake)) is None
+    assert e.store.get_wake(wake.id).next_due_at > e.clock.now()
+    assert len(e.ctx.calls) == 3
+    assert notices(e, TOPIC) == [WAIT_NOTICE]
+
+
 def test_untried_busy_run_still_coalesces_the_tick(engine, command):
     wake = arm(engine, 'every', next_due_at=engine.clock.now()+60)
     session(engine, busy_since=engine.clock.now(), busy_epoch=engine.epoch)
@@ -96,6 +129,7 @@ def test_in_flight_manual_run_stays_claimed_when_tick_is_due(engine, accepted_ru
     assert engine.store.get_occurrence(wake.id, run.dedupe_key) == run
     scheduled, = engine.store.list_occurrences(wake.id, state='pending')
     assert (scheduled.dedupe_key, scheduled.attempt) == (f't:{earlier_due:.17g}', 0)
+    assert scheduled.error == 'wake_spacing'
     assert len(engine.ctx.calls) == 1
 
 
