@@ -135,8 +135,12 @@ def test_spacing_precedes_quiet_adjustment_and_receipt(engine, kind):
     trigger = {'kind':kind, **({'at':'in 30m'} if kind=='at' else
                {'after':'30m'} if kind=='owner_silent' else {'deadline':'in 30m'})}
     result = create(engine, trigger, until={'expires':'in 4h'})
-    assert result.get('error') == 'invalid_request', result
-    result = create(engine, trigger)
+    if kind == 'kanban_completed':
+        assert result.get('ok'), result
+        assert result['wake']['expires_at'] == now+4*3600
+    else:
+        assert result.get('error') == 'invalid_request', result
+        result = create(engine, trigger)
     assert result.get('ok'), result
     subject = 'its messages' if kind == 'kanban_completed' else 'it'
     assert f'Quiet hours hold {subject} until {local(engine,now+11*3600)}.' in receipt(result)
@@ -193,17 +197,21 @@ def test_sweep_ignores_stray_event_key_on_non_event_kinds(engine, kind, trigger)
 
 
 @pytest.mark.parametrize('bypass', ['spacing','quiet'])
-def test_deadline_free_event_watcher_counts_holds(engine, bypass):
+def test_deadline_free_event_watcher_counts_spacing_but_not_quiet(engine, bypass):
     if bypass == 'spacing':
         engine.policy = replace(engine.policy, wake_spacing_minutes=10)
         session(engine, last_wake_turn_at=engine.clock.now()-5*60)
     else:
         night(engine, 23)
     result = create(engine, {'kind':'kanban_completed'}, until={'expires':'in 2m'})
-    assert result.get('error') == 'invalid_request', result
-    assert 'after expiry' in result['detail']
-    assert not engine.store.list_wakes(KEY)
-    assert create(engine, {'kind':'kanban_completed'}, until={'expires':'in 30m' if bypass=='spacing' else 'in 10h'}).get('ok')
+    if bypass == 'spacing':
+        assert result.get('error') == 'invalid_request', result
+        assert 'after expiry' in result['detail']
+        assert not engine.store.list_wakes(KEY)
+        assert create(engine, {'kind':'kanban_completed'}, until={'expires':'in 30m'}).get('ok')
+    else:
+        assert result.get('ok'), result
+        assert result['wake']['expires_at'] == engine.clock.now()+120
 
 
 def test_sweep_leaves_started_turn_for_restart_settlement(engine):
