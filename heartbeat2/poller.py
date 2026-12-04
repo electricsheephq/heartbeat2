@@ -4,6 +4,7 @@ Coalescing/claim/refund follows Hermes heartbeat.py; fingerprint gating follows
 cron/monitor.py; estop and busy ordering follows gateway/run_goals.py.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import fcntl
@@ -303,20 +304,43 @@ class Poller:
             pass
         return None
 
+    @contextmanager
+    def _session_parents(self):
+        """Yield parent_of(sid) -> (found, parent_session_id) over Hermes' session rows.
+
+        Hermes' storage interface comes first; hermes_state.SessionDB (removed in Hermes
+        v0.27.0) stays the fallback for hosts that predate persistence_assembly.
+        """
+        home=self.ctx._manager.home_path
+        try:
+            from persistence_assembly import open_persistence_reader
+        except ImportError:
+            from hermes_state import SessionDB
+            with SessionDB(db_path=home/'state.db',read_only=True) as db:
+                def parent_of(sid):
+                    row=db.get_session(sid)
+                    return (True,row.get('parent_session_id')) if row else (False,None)
+                yield parent_of
+            return
+        with open_persistence_reader(home) as store:
+            def parent_of(sid):
+                record=store.sessions.get(sid)
+                return (True,record.parent_session_id) if record is not None else (False,None)
+            yield parent_of
+
     def _local_ancestors(self,live):
-        from hermes_state import SessionDB
         s=self.store
         ancestors,seen=[],{live}
-        with SessionDB(db_path=self.ctx._manager.home_path/'state.db',read_only=True) as db:
-            row=db.get_session(live)
-            if not row: return None  # Hermes may not have written this new session yet.
-            while parent:=row.get('parent_session_id'):
+        with self._session_parents() as parent_of:
+            found,parent=parent_of(live)
+            if not found: return None  # Hermes may not have written this new session yet.
+            while parent:
                 if parent in seen or len(seen)>=200: raise ValueError('invalid session lineage')
                 seen.add(parent)
                 chat=s.get_session(parent)
                 if chat and chat.platform in LOCAL_SURFACES: ancestors.append(parent)
-                row=db.get_session(parent)
-                if not row: break
+                found,parent=parent_of(parent)
+                if not found: break
         return ancestors
 
     def _state_db_stamp(self):
