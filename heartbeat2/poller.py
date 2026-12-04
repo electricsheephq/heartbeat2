@@ -17,7 +17,8 @@ import random
 from threading import Lock
 import uuid
 
-from .model import Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER, agent_authored
+from .model import (Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
+                    RUN_KEY_PREFIX, agent_authored)
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
@@ -968,8 +969,14 @@ class Poller:
                 due=time_due(w,now=now,catch_up_s=10**9 if w.trigger_json.get('report_back') or owner_reminder else self.policy.catch_up_hours*3600,
                              timezone=tz,jitter_unit=self.jitter(),**self.timing(w))
                 if due:
-                    if not (w.kind in RECURRING_KINDS and due.state=='pending' and s.list_occurrences(w.id,state='pending')):
-                        s.add_occurrence(w.id,due.dedupe_key,state=due.state)
+                    pending_rows=s.list_occurrences(w.id,state='pending') if w.kind in RECURRING_KINDS and due.state=='pending' else []
+                    # Pending rows absorb the tick unless all are unheld manual runs that spent an ack attempt.
+                    if all(o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.attempt>=1 and o.held_since is None
+                           and int(s.get_meta('accepted:'+o.id) or 0)>=1 for o in pending_rows):
+                        if s.add_occurrence(w.id,due.dedupe_key,state=due.state):
+                            for o in pending_rows:
+                                s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',
+                                                 force_silent=True,error='superseded_by_tick')
                     if s.get_meta('restart_due:'+w.id):
                         for pending in s.list_occurrences(w.id,state='pending'):
                             s.set_meta('recovered:'+pending.id,'1')
