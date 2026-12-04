@@ -4,8 +4,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from heartbeat2 import commands
+from heartbeat2 import commands, policy
 from heartbeat2.model import Wake
+from test_app_sessions import bind
 from test_engine import KEY, arm, engine, session
 from test_shared_route_hold_227 import HOLD, TOPIC, WAIT_NOTICE, inject_three, notices, only_row, topic
 from test_v039 import command, snapshot
@@ -104,6 +105,32 @@ def test_due_tick_keeps_manual_run_waiting_for_topic_owner(topic):
     assert notices(e, TOPIC) == [WAIT_NOTICE]
 
 
+def test_due_tick_keeps_manual_run_waiting_for_closed_app(engine, monkeypatch):
+    monkeypatch.setattr(policy, 'local_injection_supported', lambda: True)
+    session(engine, platform='desktop')
+    bind(monkeypatch, 'desktop')
+    wake = arm(engine, 'every', platform='desktop', next_due_at=engine.clock.now()+30)
+    engine.ctx.accept = False
+    ctx = SimpleNamespace(get_engine=lambda: engine)
+    assert commands.handle('run '+wake.id, ctx).startswith('Queued ')
+    engine.tick()
+    run, = engine.store.list_occurrences(wake.id)
+    assert run.dedupe_key.startswith('r:')
+    assert (run.state, run.error, run.attempt) == ('pending', 'app_closed', 1)
+    retry_at = float(engine.store.get_meta('not_before:'+run.id))
+    assert engine.clock.now() < wake.next_due_at < retry_at == engine.clock.now()+60
+    assert len(engine.ctx.calls) == 1
+
+    advance_to_due(engine, wake)
+    engine.tick()
+
+    assert engine.store.get_occurrence(wake.id, run.dedupe_key) == run
+    assert engine.store.get_occurrence(wake.id, scheduled_key(wake)) is None
+    assert engine.store.get_wake(wake.id).next_due_at > engine.clock.now()
+    assert float(engine.store.get_meta('not_before:'+run.id)) == retry_at
+    assert len(engine.ctx.calls) == 1
+
+
 def test_untried_busy_run_still_coalesces_the_tick(engine, command):
     wake = arm(engine, 'every', next_due_at=engine.clock.now()+60)
     session(engine, busy_since=engine.clock.now(), busy_epoch=engine.epoch)
@@ -150,16 +177,18 @@ def test_superseded_run_history_desk_and_preview(engine, command, tick_during_re
     assert len(engine.ctx.calls) == 1
 
 
-@pytest.mark.parametrize('other_key, tried, add_tick', [
+@pytest.mark.parametrize('other_key, accepted, add_tick', [
     ('r:older', True, True),
     ('r:untried', False, False),
     ('t:older', True, False),
 ])
-def test_all_pending_rows_must_be_tried_manual_runs(engine, accepted_run, other_key, tried, add_tick):
+def test_all_pending_rows_must_be_accepted_manual_runs(engine, accepted_run, other_key, accepted, add_tick):
     wake, run = accepted_run
     assert engine.store.add_occurrence(wake.id, other_key)
-    if tried:
+    if accepted:
         assert engine.store.claim(wake.id, other_key, epoch=engine.epoch, pid=1)
+        other = engine.store.get_occurrence(wake.id, other_key)
+        engine.store.set_meta('accepted:'+other.id, '1')
         assert engine.store.refund(wake.id, other_key, attempt=1)
     advance_to_due(engine, wake)
     session(engine, busy_since=engine.clock.now(), busy_epoch=engine.epoch)

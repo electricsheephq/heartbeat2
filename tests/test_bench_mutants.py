@@ -20,7 +20,12 @@ MUTANTS={
     'caps_off':[('heartbeat2/poller.py',"        if cap and not is_keep_warm(w) and not (cap=='daily_message_cap' and message_held) and not (owner_class(w) and one_shot(w)):",'        if False:')],
     'mute_class_regress':[('heartbeat2/policy.py','unanswered_count >= self.max_unanswered and not owner_class(wake)', 'unanswered_count >= self.max_unanswered and not is_owner(wake)')],
     'dm_only_off':[('heartbeat2/policy.py','        if self.dm_only and chat_type != "dm":','        if False:')],
-    'replay_slots':[('heartbeat2/poller.py',"                        s.add_occurrence(w.id,due.dedupe_key,state=due.state)\n", "                        s.add_occurrence(w.id,due.dedupe_key,state=due.state)\n                    if w.kind in RECURRING_KINDS and due.state=='pending':\n                        k=due.scheduled_for+w.eff_interval_s\n                        while k<=now:\n                            s.add_occurrence(w.id,f't:{k:.17g}'); k+=w.eff_interval_s\n")],
+    'replay_slots':[('heartbeat2/poller.py',"                    if s.get_meta('restart_due:'+w.id):\n",
+                     "                    if w.kind in RECURRING_KINDS and due.state=='pending':\n"
+                     "                        k=due.scheduled_for+w.eff_interval_s\n"
+                     "                        while k<=now:\n"
+                     "                            s.add_occurrence(w.id,f't:{k:.17g}'); k+=w.eff_interval_s\n"
+                     "                    if s.get_meta('restart_due:'+w.id):\n")],
     'claim_cas_off':[CAS], 'flock_off':[FLOCK], 'flock_and_claim_off':[FLOCK,CAS],
     'fencing_off':[('heartbeat2/intake.py',"if f.invalid or not o or o.state!='started' or o.attempt!=f.attempt: return '[SILENT]'", "if f.invalid or not o or o.state!='started' or o.attempt!=f.attempt: return None")],
     'estop_off':[('heartbeat2/poller.py','if not self.policy.enabled or stopped: return','if not self.policy.enabled: return'),('heartbeat2/poller.py','if self.paused() or not self.policy.enabled: return','if not self.policy.enabled: return'),('heartbeat2/intake.py','not session.enabled or e.paused() or','not session.enabled or')],

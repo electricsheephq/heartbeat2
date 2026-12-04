@@ -970,9 +970,9 @@ class Poller:
                              timezone=tz,jitter_unit=self.jitter(),**self.timing(w))
                 if due:
                     pending_rows=s.list_occurrences(w.id,state='pending') if w.kind in RECURRING_KINDS and due.state=='pending' else []
-                    # Pending rows, including holds, absorb the tick unless all are tried, unheld manual runs.
+                    # Pending rows absorb the tick unless all are unheld manual runs that spent an ack attempt.
                     if all(o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.attempt>=1 and o.held_since is None
-                           for o in pending_rows):
+                           and int(s.get_meta('accepted:'+o.id) or 0)>=1 for o in pending_rows):
                         if s.add_occurrence(w.id,due.dedupe_key,state=due.state):
                             for o in pending_rows:
                                 s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',
