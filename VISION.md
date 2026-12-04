@@ -32,13 +32,18 @@ promised. Most of that work is silent. The agent speaks when it has something wo
 
 ## Next
 
-- Owner-authenticated per-chat grants: the owner turns on a topic and sets its time zone from chat, without the agent
-  editing config (#97).
+- Stabilization first: fixes and reliability for what already ships (#227, #260, #275).
+- Own time that keeps a thought across turns: the agent carries one chosen unfinished thread into its next own time and
+  decides by judgement whether to keep it to itself, save it for the next conversation, or say it now, inside the owner's
+  caps. Rest counts as a choice, not an empty run. It starts after review, with no fixed cadence.
+- When features resume, owner-authenticated per-chat grants come first: the owner turns on a topic and sets its time zone
+  from chat, without the agent editing config (#97).
 
 ## Later: waits on a Hermes change
 
 - Run app-session wakes with the window closed, once Hermes can revive a closed local chat for a plugin turn
-  (upstream NousResearch/hermes-agent#156894).
+  (upstream NousResearch/hermes-agent#150831). Reviving a closed window changes what can appear on screen, so the
+  design comes first.
 - API-server sessions: roles that run silent with an optional notify target, once Hermes runs plugin turns there
   (#221, upstream NousResearch/hermes-agent#156466).
 - One cache clock per chat: defer keep-warm to Hermes's own cache warmer once it can be read (#23).
