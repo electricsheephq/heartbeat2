@@ -394,10 +394,11 @@ class Intake:
         e,s=self.engine,self.engine.store
         for old in list(self.bindings):
             if e.compression_tip(old)!=sid: continue
-            key=self.bindings.pop(old)
-            self.bindings[sid]=key
-            self.turns[sid]=self.turns.pop(old,'')
-            if old in self.owner_turns: self.owner_turns[sid]=self.owner_turns.pop(old)
+            with s.thread_lock:
+                key=self.bindings.pop(old)
+                self.bindings[sid]=key
+                self.turns[sid]=self.turns.pop(old,'')
+                if old in self.owner_turns: self.owner_turns[sid]=self.owner_turns.pop(old)
             if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
             f=self.flights.pop(old,None)
             if f:
@@ -630,12 +631,15 @@ class Intake:
                     elif row.get('platform_message_id'):
                         owner_seen=True
                         self.count(key,row['platform_message_id'],platform)
-        if owner_seen: self.owner_turns[session_id]=turn_id
+        if owner_seen:
+            with s.thread_lock:
+                self.owner_turns[session_id]=turn_id
         if previous and turn_id and previous.turn_id and previous.turn_id!=turn_id:
             # Apply the new owner row before terminal cleanup of a prior flight.
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
-        self.bindings[session_id]=key
-        self.turns[session_id]=turn_id
+        with s.thread_lock:
+            self.bindings[session_id]=key
+            self.turns[session_id]=turn_id
         now=e.clock.now()
         with s.atomic():
             session=s.get_session(key)
@@ -1069,7 +1073,12 @@ class Intake:
         # worker still sends its last prepared request, so it must not drop the anchor.
         if anchor and turn_id and anchor[0]==turn_id: del self.anchors[session_id]
         f=self.flights.get(session_id)
-        if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
+        with s.thread_lock:
+            if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
+            # Keep the last-seen turn for late API accounting and settlement guards.
+            # An end without an id cannot identify which owner proof to expire.
+            if turn_id and self.owner_turns.get(session_id)==turn_id:
+                self.owner_turns.pop(session_id,None)
         if f is None and not self.bindings.get(session_id): return None
         with s.atomic():
             # Re-read under the lock: since this state is shared across plugin reloads (#262), a successor's
