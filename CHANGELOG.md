@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.8 — 2026-12-04
+
+- An agent's tool call counts as owner-asked only inside the turn the owner started. HeartBeat used to keep the record "the owner started this turn" after the turn ended, so if Hermes skipped the start hook of a later turn, a tool call in that later turn could borrow the earlier turn's proof, for example to arm a watcher that skips the unanswered mute. The record now expires when its turn ends. An end hook without a turn id clears nothing, because it can't say which turn ended (#296; PR #301).
+- Desktop and TUI chats find their earlier sessions through Hermes's storage interface. Hermes v0.23.5 marks the old session reader as deprecated, and Hermes v0.27.0 removes it. Older Hermes builds keep the old reader, and behaviour is unchanged (#294; PR #300).
+
 ## 0.5.7 — 2026-12-04
 
 - A plugin reload inside a running gateway no longer drops that gateway's own wake. Hermes rebuilds a plugin on each reload, and the fresh copy treated the reload like a restart: it handed back the wake the gateway had just delivered, so `pulse respond` answered `not_in_flight` and the wake was tried three times, then marked dead. Now a wake this same process claimed or started is kept, while a real restart still recovers as before. (#262; PR #286.) A reload inside the wake's own turn, between the turn starting and `pulse respond`, no longer costs that turn either: the gateway's per-turn state now lives once per process, so the reloaded plugin finds the turn and accepts its `respond`. On a Hermes that reloads plugins several times a turn, this was the common case (#262; PR #295).
