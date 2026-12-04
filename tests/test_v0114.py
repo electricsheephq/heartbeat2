@@ -375,7 +375,7 @@ def test_governor_slow_keeps_explicit_expiry(engine, command):
 
 
 @pytest.mark.parametrize('bypass', ['none','urgent','off','range','timed'])
-def test_watcher_deadline_accounts_for_quiet_release(engine, command, bypass):
+def test_agent_watcher_deadline_does_not_wait_for_quiet_release(engine, command, bypass):
     engine.policy = replace(engine.policy, quiet_hours='22:00-08:00', quiet_hours_urgent=True)
     if bypass == 'off': command('quiet off')
     if bypass == 'range': command('quiet 09:00-10:00')
@@ -384,12 +384,8 @@ def test_watcher_deadline_accounts_for_quiet_release(engine, command, bypass):
         timezone=engine.policy.resolved_timezone())+3600,engine.policy.resolved_timezone()).isoformat()
     result = create(engine, {'kind':'command','command':['git','status'],'deadline':'tomorrow 23:00'},
                     until={'expires':expiry}, urgent=bypass=='urgent')
-    if bypass in {'none','timed'}:
-        assert result.get('error') == 'invalid_request', result
-        assert 'deadline after expiry' in result['detail']
-        assert not engine.store.list_wakes(KEY)
-    else:
-        assert result.get('ok'), result
+    assert result.get('ok'), result
+    assert result['wake']['expires_at'] == datetime.fromisoformat(expiry).timestamp()
 
 
 @pytest.mark.parametrize('trigger', [
@@ -629,11 +625,12 @@ def test_overdue_dispatch_uses_current_quiet_hours(engine, kind):
     when = '2026-10-14T21:59:00+00:00'
     trigger = {'kind':kind, 'at':when} if kind=='at' else {
         'kind':'command','command':['git','status'],'deadline':when}
-    rejected = create(engine, trigger, until={'expires':'2026-10-14T23:00:00+00:00'})
-    assert rejected.get('error') == 'invalid_request', rejected
-    assert 'after expiry' in rejected['detail']
-    assert not engine.store.list_wakes(KEY)
-    result = create(engine, trigger)
+    result = create(engine, trigger, until={'expires':'2026-10-14T23:00:00+00:00'})
+    if kind == 'at':
+        assert result.get('error') == 'invalid_request', result
+        assert 'after expiry' in result['detail']
+        assert not engine.store.list_wakes(KEY)
+        result = create(engine, trigger)
     assert result.get('ok'), result
     release = now+(9*60+58)*60
     subject = 'its messages' if kind == 'command' else 'it'

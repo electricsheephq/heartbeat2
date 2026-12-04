@@ -560,11 +560,13 @@ class Tool:
         if p.wake_spacing_minutes>0 and session and session.last_wake_turn_at is not None:
             point=max(point,session.last_wake_turn_at+p.wake_spacing_minutes*60)
         if w.kind in {'at','owner_silent'} or watcher:
-            from .commands import QUIET_ALL_DAY, quiet_until
             point=max(point,e.clock.now())
-            point=quiet_until(e,w.session_key,urgent=w.urgent,now=point) or point
-            if point == QUIET_ALL_DAY:
-                raise Infeasible(f'{label} held by quiet hours all day')
+            # Message-holding watchers can still do their work during quiet hours.
+            if not (watcher and holds_messages(w)):
+                from .commands import QUIET_ALL_DAY, quiet_until
+                point=quiet_until(e,w.session_key,urgent=w.urgent,now=point) or point
+                if point == QUIET_ALL_DAY:
+                    raise Infeasible(f'{label} held by quiet hours all day')
         max_life=p.max_life_s(w)
         hard_end=(w.created_at or e.clock.now())+max_life
         due_bound=p.due_bound_s(w)
