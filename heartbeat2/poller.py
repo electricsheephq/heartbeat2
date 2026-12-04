@@ -17,10 +17,11 @@ import random
 from threading import Lock
 import uuid
 
-from .model import Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, agent_authored
+from .model import Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER, agent_authored
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
-from .store import BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, HEADS_UP_PREFIX, OWN_TIME_SCHEDULE_STATUSES
+from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
+                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES)
 from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
@@ -605,6 +606,43 @@ class Poller:
             cache_line=self.cache_line(w)  # Pricing may fetch metadata; never hold the write lock.
             self.evaluate(w,lambda o=o,cache_line=cache_line:self.dispatch(o,cache_line=cache_line))
 
+    def _shared_route(self, chat):
+        return (not self.store.backend and chat is not None
+                and chat.platform in MESSAGING_PLATFORMS and bool(chat.chat_type) and chat.chat_type!='dm')
+
+    def _owner_hold_since(self,o,chat):
+        if self._shared_route(chat) and o.held_since is not None:
+            stamp=self.store.get_meta('held_since:'+o.id)
+            if stamp: return float(stamp)
+
+    def awaiting_owner(self,o,chat):
+        since=self._owner_hold_since(o,chat)
+        return since is not None and (chat.last_human_at is None or chat.last_human_at<=since)
+
+    def ack_timeout_reason(self,o,chat):
+        s=self.store
+        fallback=o.attempt if o.state=='claimed' else 0
+        if s.backend or int(s.get_meta('accepted:'+o.id) or fallback)<3: return ''
+        if self._shared_route(chat):
+            # gate() checks an existing hold. A claim that passes it gets a fresh ladder.
+            if self._owner_hold_since(o,chat) is not None: return ''
+            if s.get_meta(FIRST_ACCEPTED_PREFIX+o.id) and int(s.get_meta(OWNER_HOLDS_PREFIX+o.id) or 0)<1:
+                return AWAITING_OWNER
+        return 'ack_timeout'
+
+    def _hold_awaiting_owner(self,w,o,*,since):
+        s=self.store
+        with s.atomic():
+            if o.state=='claimed' and not s.refund(w.id,o.dedupe_key,attempt=o.attempt,error=AWAITING_OWNER): return
+            unsilence={'force_silent':False} if o.force_silent and o.held_reason.startswith('message_held:') else {}
+            if not s.update_occurrence(w.id,o.dedupe_key,'pending',attempt=o.attempt,error=AWAITING_OWNER,
+                                       held_since=since,held_reason=AWAITING_OWNER,**unsilence): return
+            s.set_meta('held_since:'+o.id,str(since))
+            s.set_meta(OWNER_HOLDS_PREFIX+o.id,'1')
+            chat=s.get_session(w.session_key)
+            if chat is not None and (chat.last_human_at is None or chat.last_human_at<=since):
+                self.notice(w.session_key,'A wake is waiting for your next message in this chat; it runs right after.')
+
     def acks(self, *, own_only=False):
         s=self.store
         try: timeout=float(os.environ.get('HERMES_AGENT_TIMEOUT','1800'))
@@ -651,11 +689,16 @@ class Poller:
                 continue
             if own_only and not self._own_claim(o): continue
             if o.claimed_at is None or self.clock.now()-o.claimed_at<600: continue
-            if int(s.get_meta('accepted:'+o.id) or o.attempt)>=3:
+            w=s.get_wake(o.wake_id)
+            reason=self.ack_timeout_reason(o,s.get_session(w.session_key))
+            if reason:
                 if self.supersede_claimed(o): continue
+                if reason==AWAITING_OWNER:
+                    self._hold_awaiting_owner(w,o,since=o.claimed_at)
+                    continue
                 s.cas_occurrence(o.wake_id,o.dedupe_key,'claimed','dead',attempt=o.attempt,error='ack_timeout')
-                self.notice(s.get_wake(o.wake_id).session_key,'A wake was not acknowledged after three attempts.')
-                self.terminal_one_shot(s.get_wake(o.wake_id))
+                self.notice(w.session_key,'A wake was not acknowledged after three attempts.')
+                self.terminal_one_shot(w)
                 governor.error(self,s.get_wake(o.wake_id))
             else: self.refund_claimed(o,'ack_timeout')
 
@@ -1211,6 +1254,7 @@ class Poller:
         if s.paused_until is not None and s.paused_until>now: return 'session_paused',True,None
         if self.policy.dm_only and (s.chat_type!='dm' or w.chat_type!='dm'): return 'dm_only',False,None
         if not self.deliverable(s.platform): return 'non_gateway',False,None
+        if self.awaiting_owner(o,s): return AWAITING_OWNER,True,None
         # The owner has been away sleep_after_days: the agent's own work runs no turn until they write (#62). This comes
         # before the message holds, which still run a turn silently. A report-back passes only for agreed results.
         if sleeps(w) and self.policy.asleep(s,now):
@@ -1280,6 +1324,9 @@ class Poller:
         if reason:
             if defer:
                 first=o.error!=reason
+                if reason==AWAITING_OWNER:
+                    if first: s.update_occurrence(w.id,o.dedupe_key,'pending',error=reason,held_reason=reason)
+                    return
                 if reason.startswith('held_'):
                     existing=next((x for x in s.list_occurrences(w.id,state='pending') if x.id!=o.id and x.held_since is not None),None)
                     if existing:
@@ -1311,7 +1358,11 @@ class Poller:
             return
         # Check again at the claim barrier, not just at tick entry.
         if self.paused() or not self.policy.enabled: return
-        if not s.backend and int(s.get_meta('accepted:'+o.id) or 0)>=3:
+        timeout=self.ack_timeout_reason(o,session)
+        if timeout==AWAITING_OWNER:
+            self._hold_awaiting_owner(w,o,since=self.clock.now())
+            return
+        if timeout=='ack_timeout':
             s.cas_occurrence(w.id,o.dedupe_key,'pending','dead',error='ack_timeout')
             self.notice(w.session_key,'A wake was not acknowledged after three attempts.')
             self.terminal_one_shot(s.get_wake(w.id))
@@ -1331,6 +1382,10 @@ class Poller:
             if not s.update_occurrence(w.id,o.dedupe_key,'pending',force_silent=False,held_reason=''): return
         with s.atomic():
             if not s.claim(w.id,o.dedupe_key,epoch=self.epoch,pid=os.getpid()): return
+            if self._owner_hold_since(o,session) is not None:
+                s.set_meta('accepted:'+o.id,'0')
+                s.set_meta(FIRST_ACCEPTED_PREFIX+o.id,'')
+                s.set_meta('held_since:'+o.id,'')
             s.set_meta('spend:'+o.id, 'owner' if owner_class(w) or is_keep_warm(w) else 'agent')
         o=s.get_occurrence(w.id,o.dedupe_key)
         health=json.loads(s.get_meta('provider_health') or '{}')
@@ -1404,7 +1459,11 @@ class Poller:
                     from .notifier import end_episode
                     end_episode(self,session.session_key)
                 s.set_meta('held_since:'+o.id,'')
-                s.set_meta('accepted:'+o.id,str(int(s.get_meta('accepted:'+o.id) or 0)+1))
+                count=int(s.get_meta('accepted:'+o.id) or 0)
+                with s.atomic():
+                    if not count and self._shared_route(session):
+                        s.set_meta(FIRST_ACCEPTED_PREFIX+o.id,str(self.clock.now()))
+                    s.set_meta('accepted:'+o.id,str(count+1))
             else:
                 with s.atomic():
                     resend=s.backend_reinject_state(o.id)

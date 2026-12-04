@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import json
 import re
 
-from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD
+from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER
 from . import governor
 from . import cache
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
@@ -16,6 +16,7 @@ DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r'
 LIST_RECENT_FINISHED = 10
 FINISHED_STATUSES = FINISHED_WAKE_STATUSES
 QUIET_ALL_DAY = float('inf')
+AWAITING_OWNER_TEXT = 'waiting for your next message in this chat'
 HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h <note> | '
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
         'role every 1d [at 09:00] <charter> | role self <charter> | budget <id> <n>/day | '
@@ -181,6 +182,10 @@ def _item(engine, wake, today_budget=None):
     if is_keep_warm(wake) and wake.status == 'active' and wake.next_due_at is None: due = 'no ping due now: ' + _no_ping_reason(engine, wake)
     kind = 'keep-warm' if is_keep_warm(wake) else wake.kind
     held = app_closed_hold(engine, wake)
+    if not engine.store.backend and wake.chat_type!='dm' and wake.platform in MESSAGING_PLATFORMS:
+        chat=engine.store.get_session(wake.session_key)
+        if any(engine.awaiting_owner(o,chat) for o in engine.store.list_occurrences(wake.id,state='pending')):
+            held='held: '+AWAITING_OWNER_TEXT
     if not held and _sleeping(engine, wake): held = 'asleep until you write'
     if note := backend_reinject_note(engine.store, wake):
         held = ' · '.join(filter(None, (held, note)))
@@ -203,13 +208,14 @@ def app_closed_hold(engine, wake):
 def _occurrences(engine, wake):
     reasons={'held_unanswered':'held: waiting for your reply', 'held_daily_cap':'held: waiting for daily capacity', 'held_paused':'held: wake paused',
         'app_closed':'held: app window is closed', 'held_asleep':'held: chat asleep until you write',
+        AWAITING_OWNER:'held: '+AWAITING_OWNER_TEXT,
         'asleep':'dropped: chat asleep (no message from you for '+str(engine.policy.sleep_after_days)+'+ days)',
         'unanswered':'dropped: unanswered mute', 'daily_model_cap':f'dropped: daily model cap ({engine.policy.max_model_wakes_per_day})',
         'daily_message_cap':f'dropped: daily message cap ({engine.policy.max_messages_per_day})', 'expired_held':'expired while held'}
     def held_clause(o):
         held = o.held_reason
         if not held or held == o.error: return ''
-        if held in {'held_unanswered','held_daily_cap','held_paused','held_asleep'}:
+        if held in {'held_unanswered','held_daily_cap','held_paused','held_asleep',AWAITING_OWNER}:
             return ' · was '+reasons[held]
         if held.startswith(('message_held:', 'reported:')):
             code = held.split(':', 1)[1]
@@ -309,13 +315,18 @@ def _test(engine,w,session,cache_line,wake_cache=''):
             # When HeartBeat is off or paused for the whole profile, tick() refuses before gate() and the claim barrier after it: nothing is sent.
             off=(('plugin_off',True,None) if not engine.policy.enabled else ('paused_all',True,None) if engine.paused() else None)
             # Dispatch walks waiting occurrences in order and sends the first that passes; if none passes, the first one's reason applies.
-            # One accepted three times without an acknowledgement passes the gate but is dropped at the claim, and the walk goes on.
-            unacknowledged=lambda c:not engine.store.backend and int(engine.store.get_meta('accepted:'+c.id) or 0)>=3
+            # A capped shared-route wake can enter a hold at the claim barrier. Other capped wakes are dropped.
+            unacknowledged=lambda c:engine.ack_timeout_reason(c,session)=='ack_timeout'
             dies=lambda c:bool(waiting) and unacknowledged(c)
+            def preview_gate(wake,c,queued=True):
+                verdict=engine.gate(wake,c,session)
+                if queued and not verdict[0] and engine.ack_timeout_reason(c,session)==AWAITING_OWNER:
+                    return AWAITING_OWNER,True,None
+                return verdict
             # Each drop counts as an error, and enough in a row pause the wake before its next turn is sent; the
             # report-back is never paused (governor.error).
             pauses=lambda x,drops:bool(drops) and x.error_streak+drops>=engine.policy.error_pause_after and not x.trigger_json.get('report_back')
-            verdicts=[off or engine.gate(w,c,session) for c in candidates]
+            verdicts=[off or preview_gate(w,c,bool(waiting)) for c in candidates]
             passing=[n for n,v in enumerate(verdicts) if not v[0]]
             pick=next((n for n in passing if not dies(candidates[n])),passing[0] if passing else 0)
             o,(reason,defer,until)=candidates[pick],verdicts[pick]
@@ -335,7 +346,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                 # One accepted three times without an acknowledgement is dropped instead, and once another wake's drops pause
                 # it, its later turns are held or skipped: neither takes the turn (#167).
                 def passes(other,x):
-                    try: return engine.clock.now()>=backoff_until(other) and not engine.gate(other,x,session)[0]
+                    try: return engine.clock.now()>=backoff_until(other) and not preview_gate(other,x)[0]
                     except Exception: return False  # A tick isolates a broken wake (Poller.evaluate); so does the preview.
                 drops={}
                 for x in engine.store.list_occurrences(state='pending'):
@@ -367,6 +378,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
         'plugin_off':'HeartBeat 2.0 is off in settings','paused_all':'HeartBeat 2.0 is paused',
         'not_before':'waiting to retry a failed delivery' if retry else 'waiting out an earlier hold',
         'app_closed':'the app window is closed',
+        AWAITING_OWNER:AWAITING_OWNER_TEXT,
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
     if ahead: reasons['in_flight']=f'another wake ({ahead}) takes the turn first'
