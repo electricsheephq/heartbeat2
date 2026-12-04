@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.7 — 2026-12-04
+
+- A plugin reload inside a running gateway no longer drops that gateway's own wake. Hermes rebuilds a plugin on each reload, and the fresh copy treated the reload like a restart: it handed back the wake the gateway had just delivered, so `pulse respond` answered `not_in_flight` and the wake was tried three times, then marked dead. Now a wake this same process claimed or started is kept, while a real restart still recovers as before. (#262; PR #286.) A reload inside the wake's own turn, between the turn starting and `pulse respond`, no longer costs that turn either: the gateway's per-turn state now lives once per process, so the reloaded plugin finds the turn and accepts its `respond`. On a Hermes that reloads plugins several times a turn, this was the common case (#262; PR #295).
+- On Hermes v0.23.5, a wake whose chat moved to a new session id between arming and firing is followed to the new session again. Hermes v0.23.5 removed the old way plugins read a session's compression chain, and HeartBeat's lookup silently came back empty, so such a wake was rejected. That happens with `compression.in_place: false`, after a delegate's own compaction, or when a Desktop/TUI chat gets a new tip. Chats with the default `in_place: true` were not affected (#291; PR #293).
+- Tests and CI: the integration suite runs against Hermes v0.23.5's storage interface (PR #292), a group-chat test accepts Hermes 0.23.2's delimiter-free sender label (PR #289), CI runs the integration suite at Hermes v0.23.5 (advisory, PR #290), and the gateway test at v0.23.5 is a required check (PR #288). No behaviour change.
+
 ## 0.5.6 — 2026-12-03
 
 - During a model-provider hold (quota, billing or an outage), a one-time reminder you asked for and an urgent wake each still get one try, instead of waiting with every other wake. Roles and keep-warm wait as before. If a reminder's one try hits a provider error, it isn't retried: it is listed in the notice sent once the provider works again. An urgent recurring wake's later fires wait like the rest of the hold. (#270)
