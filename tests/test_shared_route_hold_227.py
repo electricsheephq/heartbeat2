@@ -8,13 +8,14 @@ import pytest
 from heartbeat2 import commands, notifier, tool
 from heartbeat2.model import Wake
 from test_backend_wakes import arm_backend_wake, hosts
-from test_engine import KEY, arm, end, engine, start
+from test_engine import KEY, arm, end, engine, pending, start
 
 
 TOPIC = 'agent:telegram:group:unit:topic:7'
 OTHER_TOPIC = 'agent:telegram:group:unit:topic:8'
 HOLD = 'held_awaiting_owner'
 DEAD_NOTICE = 'A wake was not acknowledged after three attempts.'
+WAIT_NOTICE = 'A wake is waiting for your next message in this chat; it runs right after.'
 
 
 @pytest.fixture
@@ -51,11 +52,11 @@ def only_row(e, w):
     return row
 
 
-def inject_three(e, w, *, human_after_first=False):
+def inject_three(e, w, *, human_after_first=False, first_attempt=1):
     e.tick()
     o = only_row(e, w)
     for attempt in range(1, 4):
-        assert (o.state, o.attempt) == ('claimed', attempt)
+        assert (o.state, o.attempt) == ('claimed', first_attempt + attempt - 1)
         assert e.store.get_meta('accepted:' + o.id) == str(attempt)
         if attempt < 3:
             e.clock.advance(601)
@@ -75,11 +76,15 @@ def test_shared_route_holds_then_starts_after_its_own_human_turn(topic, monkeypa
     e = topic
     w = topic_wake(e)
     first_accept = e.clock.now()
-    o = inject_three(e, w)
+    o = inject_three(e, w, human_after_first=True)
+    last_claim = o.claimed_at
+    assert e.store.update_occurrence(w.id, o.dedupe_key, 'claimed', attempt=o.attempt, held_matches=2)
 
     def pulse(args):
         return commands.handle(args, SimpleNamespace(get_engine=lambda: e))
 
+    if site == 'acks':
+        write(e, TOPIC, 'same-time')
     e.clock.advance(601)
     if site == 'claim_barrier':
         # Startup can refund an unstarted claim without resetting its accepted count.
@@ -95,15 +100,16 @@ def test_shared_route_holds_then_starts_after_its_own_human_turn(topic, monkeypa
         assert '(held; it would wait)' in preview
     assert e.store.get_meta('first_accepted_at:' + o.id) == str(first_accept)
     stamp = e.store.get_meta('held_since:' + o.id)
-    assert float(stamp) == e.clock.now()
+    assert float(stamp) == o.held_since == (last_claim if site == 'acks' else e.clock.now())
     assert o.claimed_at is None and o.epoch is None and o.pid is None
     note, = notices(e, TOPIC)
-    assert 'next message in this chat' in note
+    assert note == WAIT_NOTICE
     assert e.store.get_wake(w.id).error_streak == 0
     for args in ('status', 'list', 'why ' + w.id):
         assert 'held: waiting for your next message in this chat' in pulse(args)
 
-    write(e, TOPIC, 'same-time')
+    if site == 'claim_barrier':
+        write(e, TOPIC, 'same-time')
     e.tick()
     e.clock.advance(601)
     write(e, OTHER_TOPIC, 'other-topic')
@@ -133,6 +139,7 @@ def test_shared_route_holds_then_starts_after_its_own_human_turn(topic, monkeypa
     monkeypatch.setattr(e.ctx, 'inject_message', check_reset)
     e.tick()
     assert len(e.ctx.calls) == 4 and only_row(e, w).state == 'claimed'
+    assert 'waiting for a message in this chat; 2 matches merged.' in e.ctx.calls[-1][0]
     assert e.store.get_meta('accepted:' + o.id) == '1'
     assert float(e.store.get_meta('first_accepted_at:' + o.id)) == e.clock.now()
     start(e)
@@ -152,14 +159,78 @@ def test_dm_keeps_the_ack_timeout_cap(engine):
     assert engine.store.get_meta('first_accepted_at:' + o.id) is None
 
 
-def test_topic_with_human_input_after_first_accept_keeps_the_ack_timeout_cap(topic):
+def test_dm_pending_at_the_cap_dies_at_the_claim_barrier(engine):
+    w = arm(engine)
+    o = pending(engine, w)
+    engine.store.set_meta('accepted:' + o.id, '3')
+    engine.dispatch(o)
+    assert (only_row(engine, w).state, only_row(engine, w).error) == ('dead', 'ack_timeout')
+    assert notices(engine, KEY) == [DEAD_NOTICE] and not engine.ctx.calls
+
+
+def test_topic_releases_immediately_if_the_owner_wrote_after_the_last_claim(topic):
     w = topic_wake(topic)
-    o = inject_three(topic, w, human_after_first=True)
+    o = inject_three(topic, w)
+    topic.clock.advance(1)
+    write(topic, TOPIC, 'before-timeout')
+    topic.clock.advance(600)
+    topic.acks()
+    assert (only_row(topic, w).state, only_row(topic, w).error) == ('pending', HOLD)
+    assert not notices(topic, TOPIC)
+    topic.tick()
+    assert (only_row(topic, w).state, only_row(topic, w).attempt) == ('claimed', 4)
+    assert topic.store.get_meta('accepted:' + o.id) == '1'
+    assert topic.store.get_meta('owner_holds:' + o.id) == '1'
+    assert len(topic.ctx.calls) == 4 and not notices(topic, TOPIC)
+
+
+@pytest.mark.parametrize('site', ['acks', 'claim_barrier'])
+def test_topic_dies_at_the_second_cap_after_release(topic, site):
+    w = topic_wake(topic)
+    inject_three(topic, w)
+    topic.clock.advance(601)
+    topic.acks()
+    assert only_row(topic, w).error == HOLD
+    topic.clock.advance(1)
+    write(topic, TOPIC, 'release')
+    o = inject_three(topic, w, first_attempt=4)
+    topic.clock.advance(601)
+    if site == 'claim_barrier':
+        assert topic.refund_claimed(o, 'restart_refund')
+        topic.dispatch(only_row(topic, w))
+    else:
+        topic.acks()
+    assert (only_row(topic, w).state, only_row(topic, w).error) == ('dead', 'ack_timeout')
+    assert notices(topic, TOPIC) == [WAIT_NOTICE, DEAD_NOTICE]
+    assert topic.store.get_meta('owner_holds:' + o.id) == '1'
+    wake = topic.store.get_wake(w.id)
+    assert (wake.status, wake.error_streak) == ('failed', 1)
+
+
+def test_legacy_topic_accepts_without_a_first_stamp_still_end_at_the_cap(topic):
+    w = topic_wake(topic)
+    o = pending(topic, w)
+    topic.store.set_meta('accepted:' + o.id, '2')
+    topic.dispatch(o)
+    assert only_row(topic, w).state == 'claimed'
+    assert topic.store.get_meta('accepted:' + o.id) == '3'
+    assert topic.store.get_meta('first_accepted_at:' + o.id) is None
     topic.clock.advance(601)
     topic.acks()
     assert (only_row(topic, w).state, only_row(topic, w).error) == ('dead', 'ack_timeout')
     assert notices(topic, TOPIC) == [DEAD_NOTICE]
     assert not topic.store.get_meta('held_since:' + o.id)
+
+
+def test_empty_chat_type_uses_the_existing_ack_timeout_cap(topic):
+    assert topic.store.cas_session(TOPIC, {'chat_type': 'group'}, chat_type='')
+    w = topic_wake(topic)
+    o = inject_three(topic, w)
+    topic.clock.advance(601)
+    topic.acks()
+    assert (only_row(topic, w).state, only_row(topic, w).error) == ('dead', 'ack_timeout')
+    assert notices(topic, TOPIC) == [DEAD_NOTICE]
+    assert topic.store.get_meta('first_accepted_at:' + o.id) is None
 
 
 def test_backend_keeps_its_accepted_app_closed_hold(hosts, monkeypatch):

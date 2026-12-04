@@ -20,7 +20,8 @@ import uuid
 from .model import Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER, agent_authored
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
-from .store import BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, OWN_TIME_SCHEDULE_STATUSES
+from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
+                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES)
 from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
@@ -607,7 +608,7 @@ class Poller:
 
     def _shared_route(self, chat):
         return (not self.store.backend and chat is not None
-                and chat.platform in MESSAGING_PLATFORMS and chat.chat_type!='dm')
+                and chat.platform in MESSAGING_PLATFORMS and bool(chat.chat_type) and chat.chat_type!='dm')
 
     def _owner_hold_since(self,o,chat):
         if self._shared_route(chat) and o.held_since is not None:
@@ -625,23 +626,22 @@ class Poller:
         if self._shared_route(chat):
             # gate() checks an existing hold. A claim that passes it gets a fresh ladder.
             if self._owner_hold_since(o,chat) is not None: return ''
-            first=s.get_meta(FIRST_ACCEPTED_PREFIX+o.id)
-            if first and (chat.last_human_at is None or chat.last_human_at<=float(first)):
+            if s.get_meta(FIRST_ACCEPTED_PREFIX+o.id) and int(s.get_meta(OWNER_HOLDS_PREFIX+o.id) or 0)<1:
                 return AWAITING_OWNER
         return 'ack_timeout'
 
-    def _hold_awaiting_owner(self,w,o):
+    def _hold_awaiting_owner(self,w,o,*,since):
         s=self.store
         with s.atomic():
             if o.state=='claimed' and not s.refund(w.id,o.dedupe_key,attempt=o.attempt,error=AWAITING_OWNER): return
-            stamp=s.get_meta('held_since:'+o.id)
-            since=float(stamp) if stamp else self.clock.now()
             unsilence={'force_silent':False} if o.force_silent and o.held_reason.startswith('message_held:') else {}
             if not s.update_occurrence(w.id,o.dedupe_key,'pending',attempt=o.attempt,error=AWAITING_OWNER,
                                        held_since=since,held_reason=AWAITING_OWNER,**unsilence): return
-            if not stamp:
-                s.set_meta('held_since:'+o.id,str(since))
-                self.notice(w.session_key,'A wake is waiting for your next message in this chat.')
+            s.set_meta('held_since:'+o.id,str(since))
+            s.set_meta(OWNER_HOLDS_PREFIX+o.id,'1')
+            chat=s.get_session(w.session_key)
+            if chat is not None and (chat.last_human_at is None or chat.last_human_at<=since):
+                self.notice(w.session_key,'A wake is waiting for your next message in this chat; it runs right after.')
 
     def acks(self, *, own_only=False):
         s=self.store
@@ -694,7 +694,7 @@ class Poller:
             if reason:
                 if self.supersede_claimed(o): continue
                 if reason==AWAITING_OWNER:
-                    self._hold_awaiting_owner(w,o)
+                    self._hold_awaiting_owner(w,o,since=o.claimed_at)
                     continue
                 s.cas_occurrence(o.wake_id,o.dedupe_key,'claimed','dead',attempt=o.attempt,error='ack_timeout')
                 self.notice(w.session_key,'A wake was not acknowledged after three attempts.')
@@ -1360,7 +1360,7 @@ class Poller:
         if self.paused() or not self.policy.enabled: return
         timeout=self.ack_timeout_reason(o,session)
         if timeout==AWAITING_OWNER:
-            self._hold_awaiting_owner(w,o)
+            self._hold_awaiting_owner(w,o,since=self.clock.now())
             return
         if timeout=='ack_timeout':
             s.cas_occurrence(w.id,o.dedupe_key,'pending','dead',error='ack_timeout')

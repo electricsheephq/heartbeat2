@@ -112,7 +112,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         since=datetime.fromtimestamp(occurrence.held_since,zone(timezone))
         reason={'held_unanswered':"you hadn't replied",'held_daily_cap':'daily cap','held_paused':'wake was paused','held_asleep':'the chat was asleep'}.get(occurrence.held_reason,'held')
         if occurrence.held_reason==AWAITING_OWNER:
-            lines.append(f'Held since {since:%H:%M}, waiting for a message in this chat.')
+            merged = f'; {occurrence.held_matches} matches merged' if occurrence.held_matches > 0 else ''
+            lines.append(f'Held since {since:%H:%M}, waiting for a message in this chat{merged}.')
         else:
             lines.append(f'Held since {since:%H:%M} ({reason}); {occurrence.held_matches} matches merged.')
     recent = ", ".join(list(recent_outcomes)[-3:]) or "none"
