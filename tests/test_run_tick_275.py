@@ -1,0 +1,149 @@
+"""A recurring tick keeps its own retry budget after an unstarted /pulse run."""
+import json
+
+import pytest
+
+from test_engine import KEY, arm, engine, session
+from test_v039 import command, snapshot
+
+
+@pytest.fixture
+def accepted_run(engine, command):
+    wake = arm(engine, 'every', creator='user', role=True,
+               next_due_at=engine.clock.now()+600)
+    assert command('run '+wake.id).startswith('Queued ')
+    engine.tick()
+    run, = engine.store.list_occurrences(wake.id)
+    assert (run.state, run.attempt, run.started_at) == ('claimed', 1, None)
+    assert engine.store.get_meta('accepted:'+run.id) == '1'
+    return wake, run
+
+
+@pytest.fixture
+def tick_during_refund(engine, accepted_run):
+    wake, run = accepted_run
+    advance_to_due(engine, wake)
+    # Keep dispatch from spending attempt one before we can inspect the new row.
+    session(engine, busy_since=engine.clock.now(), busy_epoch=engine.epoch)
+    engine.tick()
+    return wake, run
+
+
+def advance_to_due(engine, wake):
+    engine.clock.advance(wake.next_due_at-engine.clock.now())
+
+
+def scheduled_key(wake):
+    return f't:{wake.next_due_at:.17g}'
+
+
+def test_due_tick_supersedes_run_refunded_in_the_same_poll(engine, tick_during_refund):
+    wake, run = tick_during_refund
+    retired = engine.store.get_occurrence(wake.id, run.dedupe_key)
+    assert (retired.state, retired.error, retired.force_silent, retired.attempt) == (
+        'superseded', 'superseded_by_tick', True, 1)
+    assert retired.started_at is None and retired.ended_at == engine.clock.now()
+    assert engine.store.get_meta('accepted:'+retired.id) == '1'
+
+    scheduled, = engine.store.list_occurrences(wake.id, state='pending')
+    assert (scheduled.dedupe_key, scheduled.attempt, scheduled.payload_json) == (scheduled_key(wake), 0, [])
+    assert engine.store.get_meta('accepted:'+scheduled.id) is None
+    assert engine.store.get_wake(wake.id).next_due_at > engine.clock.now()
+
+
+def test_scheduled_tick_gets_all_three_attempts(engine, tick_during_refund):
+    wake, run = tick_during_refund
+    session(engine, busy_since=None, busy_epoch=None)
+    key = scheduled_key(wake)
+    for attempt in (1, 2, 3):
+        engine.tick()
+        scheduled = engine.store.get_occurrence(wake.id, key)
+        assert scheduled is not None, 'scheduled occurrence was swallowed by the manual run'
+        assert (scheduled.state, scheduled.attempt) == ('claimed', attempt)
+        assert engine.store.get_meta('accepted:'+scheduled.id) == str(attempt)
+        assert f'⟦pulse o:{scheduled.id} a:{attempt}⟧' in engine.ctx.calls[-1][0]
+        engine.clock.advance(600)
+    engine.tick()
+    scheduled = engine.store.get_occurrence(wake.id, key)
+    assert (scheduled.state, scheduled.error, scheduled.attempt) == ('dead', 'ack_timeout', 3)
+    assert engine.store.get_occurrence(wake.id, run.dedupe_key).state == 'superseded'
+    assert len(engine.ctx.calls) == 4  # One manual accept, then three scheduled accepts.
+    assert 'A wake was not acknowledged after three attempts.' in json.loads(engine.store.get_meta('notice:'+KEY))
+
+
+def test_untried_busy_run_still_coalesces_the_tick(engine, command):
+    wake = arm(engine, 'every', next_due_at=engine.clock.now()+60)
+    session(engine, busy_since=engine.clock.now(), busy_epoch=engine.epoch)
+    assert command('run '+wake.id).startswith('Queued ')
+    engine.tick()
+    run, = engine.store.list_occurrences(wake.id)
+    assert run.dedupe_key.startswith('r:')
+    assert (run.state, run.error, run.attempt) == ('pending', 'busy', 0)
+    advance_to_due(engine, wake)
+    engine.tick()
+    assert engine.store.list_occurrences(wake.id) == [run]
+    assert engine.store.get_wake(wake.id).next_due_at > engine.clock.now()
+    assert not engine.ctx.calls
+
+
+def test_in_flight_manual_run_stays_claimed_when_tick_is_due(engine, accepted_run):
+    wake, run = accepted_run
+    # The manual claim is only five minutes old when the scheduled tick arrives.
+    earlier_due = engine.clock.now()+300
+    assert engine.store.cas_wake(wake.id, 'active', next_due_at=earlier_due)
+    engine.clock.advance(300)
+    engine.tick()
+    assert engine.store.get_occurrence(wake.id, run.dedupe_key) == run
+    scheduled, = engine.store.list_occurrences(wake.id, state='pending')
+    assert (scheduled.dedupe_key, scheduled.attempt) == (f't:{earlier_due:.17g}', 0)
+    assert len(engine.ctx.calls) == 1
+
+
+def test_superseded_run_history_desk_and_preview(engine, command, tick_during_refund):
+    wake, run = tick_during_refund
+    before = snapshot(engine)
+    history = command('why '+wake.id)
+    assert f'{run.dedupe_key} · superseded · superseded by tick ·' in history
+    assert f'{scheduled_key(wake)} · pending · busy ·' in history
+    desk = command('desk')
+    role_line, = [line for line in desk.splitlines() if line.startswith(f'- role {wake.id} ')]
+    assert '· last: none · next ' in role_line and '· today 0/' in role_line
+    preview = command('test '+wake.id)
+    assert 'Would run now: no — chat is busy' in preview
+    assert f'⟦pulse o:{wake.id}/{scheduled_key(wake)} a:1⟧' in preview
+    assert '/pulse run).' not in preview
+    assert snapshot(engine) == before
+    assert len(engine.ctx.calls) == 1
+
+
+@pytest.mark.parametrize('other_key, tried, add_tick', [
+    ('r:older', True, True),
+    ('r:untried', False, False),
+    ('t:older', True, False),
+])
+def test_all_pending_rows_must_be_tried_manual_runs(engine, accepted_run, other_key, tried, add_tick):
+    wake, run = accepted_run
+    assert engine.store.add_occurrence(wake.id, other_key)
+    if tried:
+        assert engine.store.claim(wake.id, other_key, epoch=engine.epoch, pid=1)
+        assert engine.store.refund(wake.id, other_key, attempt=1)
+    advance_to_due(engine, wake)
+    session(engine, busy_since=engine.clock.now(), busy_epoch=engine.epoch)
+    engine.tick()
+    scheduled = engine.store.get_occurrence(wake.id, scheduled_key(wake))
+    assert (scheduled is not None) == add_tick
+    for key in (run.dedupe_key, other_key):
+        row = engine.store.get_occurrence(wake.id, key)
+        assert row.state == ('superseded' if add_tick else 'pending')
+
+
+def test_existing_tick_key_does_not_retire_a_refunded_run(engine, accepted_run):
+    wake, run = accepted_run
+    assert engine.store.add_occurrence(wake.id, scheduled_key(wake), state='skipped')
+    advance_to_due(engine, wake)
+    session(engine, busy_since=engine.clock.now(), busy_epoch=engine.epoch)
+    engine.tick()
+    run = engine.store.get_occurrence(wake.id, run.dedupe_key)
+    assert (run.state, run.error, run.attempt) == ('pending', 'busy', 1)
+    assert engine.store.get_occurrence(wake.id, scheduled_key(wake)).state == 'skipped'
+    assert engine.store.get_wake(wake.id).next_due_at > engine.clock.now()
