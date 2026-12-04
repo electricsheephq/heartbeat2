@@ -103,7 +103,7 @@ import uuid
 from datetime import datetime, timedelta
 from .policy import LOCAL_SURFACES, agreed_watcher, is_keep_warm, owner_class
 from .schedule import local_day
-from .store import FAILURE_NOTICE_PREFIX, HEADS_UP_PREFIX
+from .store import FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX
 from .model import Wake
 
 NOTIFY_AFTER_S = 600
@@ -200,12 +200,18 @@ def stamped(engine, key):
     """
     for w in engine.store.list_wakes(key):
         if w.status not in {'active', 'paused'} or is_keep_warm(w): continue
-        if any(engine.store.get_meta('held_since:'+o.id) for o in engine.store.list_occurrences(w.id, state='pending')):
+        if any(engine.store.get_meta('held_since:'+o.id) for o in engine.store.list_occurrences(w.id, state='pending')
+               if not _messaging_hold(engine.store,o)):
             return True
         if engine.store.backend and any(engine.store.get_meta('held_since:'+o.id)
                for o in engine.store.list_occurrences(w.id, state='claimed')):
             return True
     return False
+
+
+def _messaging_hold(store,o):
+    # Only shared-route gateway accepts have this stamp. They have no closed-window episode.
+    return not store.backend and bool(store.get_meta(FIRST_ACCEPTED_PREFIX+o.id))
 
 
 def episode_over(engine, key, now=None):
@@ -239,7 +245,8 @@ def end_episode(engine, key):
         for w in engine.store.list_wakes(key):
             if is_keep_warm(w): continue
             for o in engine.store.list_occurrences(w.id, state='pending'):
-                engine.store.set_meta('held_since:'+o.id, '')
+                if not _messaging_hold(engine.store,o):
+                    engine.store.set_meta('held_since:'+o.id, '')
 
 
 def _unfinished_noticed(store, key, noticed):

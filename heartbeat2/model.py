@@ -17,6 +17,7 @@ TERMINAL_OCCURRENCE_STATES = frozenset({"done", "skipped", "missed", "dead",
                                       "interrupted", "orphaned", "superseded"})
 RUN_KEY_PREFIX = "r:"
 RUN_PAYLOAD = {'message': 'The owner asked to run this now (/pulse run).'}
+AWAITING_OWNER = 'held_awaiting_owner'
 
 
 def agent_authored(wake) -> bool:
