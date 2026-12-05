@@ -4,6 +4,7 @@ import re
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 from .model import agent_authored
+from .store import hermes_call
 
 
 def route_key(provider='', model='', base_url=''):
@@ -36,6 +37,7 @@ def _gaps(row, route):
     return row.get('max_warm_gap'), (cold if cold is not None and cold >= _floor(route) else None)
 
 
+@hermes_call('cache_config')
 def cache_ttl_for(route, *, store=None, platform='', api_mode=''):
     provider, model, part = (route or '||').split('|', 2)
     base = _base(part) if part else ''

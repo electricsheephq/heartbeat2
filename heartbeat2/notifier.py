@@ -103,7 +103,7 @@ import uuid
 from datetime import datetime, timedelta
 from .policy import LOCAL_SURFACES, agreed_watcher, is_keep_warm, owner_class
 from .schedule import local_day
-from .store import FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX
+from .store import FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, hermes_call
 from .model import Wake
 
 NOTIFY_AFTER_S = 600
@@ -359,7 +359,7 @@ def notice_text(engine, chat, rows, since):
         return f"{title} is due but its {surface} chat isn't ready; it'll run on your next message there."
     try:
         from hermes_constants import profile_name_for_home
-        profile=profile_name_for_home(engine.ctx._manager.home_path) or 'default'
+        profile=hermes_call('profile')(profile_name_for_home)(engine.ctx._manager.home_path) or 'default'
     except (ImportError, AttributeError): profile='default'
     # Profile names are local metadata, never wake-provided text. Bound even malformed host metadata.
     profile=' '.join(str(profile).split())[:64]

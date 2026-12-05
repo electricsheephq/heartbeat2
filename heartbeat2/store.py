@@ -8,12 +8,14 @@ No operation starts threads, reads a Hermes profile, or calls a network service.
 from contextlib import contextmanager
 from dataclasses import fields, replace, asdict
 from datetime import datetime, timedelta
+from functools import wraps
 import hashlib
 import json
 import logging
 from pathlib import Path
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
@@ -145,6 +147,58 @@ def _validate_wake(wake: Wake):
     _json(wake.probe_state_json, 16384)
 
 
+def _write_caller():
+    # Up to three frames outside this module, outermost first ('Poller.tick:596>Poller.evaluate:534'): names and
+    # line numbers only, never data, and no spaces, so log readers can take the label as one token.
+    chain = []
+    frame = sys._getframe(1)
+    while frame is not None and len(chain) < 3:
+        if frame.f_globals.get('__name__') not in (__name__, 'contextlib'):
+            code = frame.f_code
+            chain.append(f"{getattr(code, 'co_qualname', code.co_name)}:{frame.f_lineno}")
+        frame = frame.f_back
+    return '>'.join(reversed(chain)) or '<unknown>'
+
+
+_write_depth = threading.local()  # Outermost atomic() transactions open on this thread.
+
+
+def in_write():
+    """Whether this thread is inside a write transaction (an outermost atomic() and anything nested in it)."""
+    return getattr(_write_depth, 'n', 0) > 0
+
+
+def hermes_call(name):
+    """Time a HeartBeat-to-Hermes call. One that starts inside a write and runs past the slow-write threshold logs
+    'heartbeat2 slow hermes <name> <s>s': a fixed name, never data. The call's own result or exception is untouched.
+    Every timed call inside a write, slow or not, also adds to that write's Hermes time, which its slow-write line shows."""
+    def wrap(fn):
+        if isinstance(getattr(fn, '_hermes_call', None), str): return fn  # Already timed: never log one call twice.
+        @wraps(fn)
+        def timed(*args, **kwargs):
+            if not in_write(): return fn(*args, **kwargs)
+            started = time.monotonic()
+            # Only the outermost timed span adds to the write's Hermes time, so a nested one is never counted twice.
+            outermost = not getattr(_write_depth, 'timing', 0)
+            _write_depth.timing = getattr(_write_depth, 'timing', 0) + 1
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                _write_depth.timing -= 1
+                try:
+                    took = time.monotonic() - started
+                    if outermost:
+                        spent = _write_depth.spent
+                        spent[name] = spent.get(name, 0.0) + took
+                    if took > Store.slow_write_threshold_s:
+                        logging.getLogger('heartbeat2').info('heartbeat2 slow hermes %s %.3fs', name, took)
+                except Exception:
+                    pass
+        timed._hermes_call = name
+        return timed
+    return wrap
+
+
 # Meta keys of the form '<prefix><occurrence id>' that gc removes with their occurrence (#54). Each is read only while its row
 # exists, except spend:, which a replayed turn's usage falls back from to the wake's class (gc already removed it before #54).
 # Keys that guard owner input against replay (human:, nonhuman:), and keys per wake, session or day, are never pruned here.
@@ -166,6 +220,8 @@ POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_
 
 
 class Store:
+    slow_write_threshold_s = 1.0
+
     def __init__(self, path: str | Path, clock: Clock, *, backend=False):
         self.path, self.clock = Path(path), clock
         self.backend = backend
@@ -256,33 +312,64 @@ class Store:
     def atomic(self):
         """Compose table writes atomically; nested calls use rollback savepoints."""
         callbacks = []
-        with self._lock:
-            nested = self.connection.in_transaction
-            checkpoint = len(self._after_commit)
-            self._savepoint += 1
-            name = f"pulse_{self._savepoint}"
-            self.connection.execute(f"SAVEPOINT {name}" if nested else "BEGIN IMMEDIATE")
-            try:
-                yield self
-            except BaseException:
-                del self._after_commit[checkpoint:]
-                if nested:
-                    self.connection.execute(f"ROLLBACK TO {name}")
-                    self.connection.execute(f"RELEASE {name}")
+        acquired_at = hold_s = None
+        try:
+            with self._lock:
+                nested = self.connection.in_transaction
+                checkpoint = len(self._after_commit)
+                self._savepoint += 1
+                name = f"pulse_{self._savepoint}"
+                if not nested:
+                    begin_at = time.monotonic()
+                self.connection.execute(f"SAVEPOINT {name}" if nested else "BEGIN IMMEDIATE")
+                if not nested:
+                    acquired_at = time.monotonic()
+                    _write_depth.n = getattr(_write_depth, 'n', 0) + 1
+                    if _write_depth.n == 1:
+                        _write_depth.spent = {}  # Hermes seconds by name, summed for this write.
+                try:
+                    yield self
+                except BaseException:
+                    del self._after_commit[checkpoint:]
+                    if nested:
+                        self.connection.execute(f"ROLLBACK TO {name}")
+                        self.connection.execute(f"RELEASE {name}")
+                    else:
+                        self.connection.rollback()
+                        hold_s = time.monotonic() - acquired_at
+                    raise
                 else:
-                    self.connection.rollback()
-                raise
-            else:
-                if nested:
-                    self.connection.execute(f"RELEASE {name}")
-                else:
-                    try:
-                        self.connection.commit()
-                    except BaseException:
-                        # A failed commit leaves nothing committed: its after-commit work must never run later.
-                        del self._after_commit[checkpoint:]
-                        raise
-                    callbacks, self._after_commit = self._after_commit, []
+                    if nested:
+                        self.connection.execute(f"RELEASE {name}")
+                    else:
+                        try:
+                            self.connection.commit()
+                        except BaseException:
+                            # A failed commit leaves nothing committed: its after-commit work must never run later.
+                            del self._after_commit[checkpoint:]
+                            raise
+                        hold_s = time.monotonic() - acquired_at
+                        callbacks, self._after_commit = self._after_commit, []
+        finally:
+            if acquired_at is not None:
+                _write_depth.n -= 1
+                try:
+                    threshold = self.slow_write_threshold_s
+                    wait_s = acquired_at - begin_at
+                    slow_write = hold_s is not None and hold_s > threshold
+                    if wait_s > threshold or slow_write:
+                        caller = _write_caller()
+                        log = logging.getLogger('heartbeat2')
+                        if wait_s > threshold:
+                            log.info('heartbeat2 write wait %s %.3fs', caller, wait_s)
+                        if slow_write:
+                            spent = getattr(_write_depth, 'spent', {})
+                            top = sorted(spent.items(), key=lambda item: (-item[1], item[0]))[:3]
+                            hermes = ''.join(f' {key}={seconds:.3f}s' for key, seconds in top)
+                            log.info('heartbeat2 slow write %s %.3fs hermes=%.3fs%s', caller, hold_s,
+                                     sum(spent.values()), hermes)
+                except Exception:  # Timing and logging must never change what the caller sees.
+                    pass
         for callback in callbacks:
             try: callback()
             except Exception:  # Display-only work after a commit must never fail the committed caller.

@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import random
+import sqlite3
 from threading import Lock
 import uuid
 
@@ -22,7 +23,7 @@ from .model import (Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS,
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
-                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES)
+                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, hermes_call)
 from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
@@ -78,8 +79,9 @@ class Poller:
                  compression_tip=None,session_key_fn=None,probe_runner=None,boot_at=None):
         self.ctx,self.store,self.policy,self.clock=ctx,store,policy,clock
         self.boot_at=clock.now() if boot_at is None else boot_at
-        self.paused,self.jitter=paused,jitter or (lambda: random.uniform(-1,1))
-        self.compression_tip=compression_tip or self._compression_tip
+        # Hermes reads are timed where they are bound, so every caller, in any module, is covered.
+        self.paused,self.jitter=hermes_call('estop')(paused),jitter or (lambda: random.uniform(-1,1))
+        self.compression_tip=hermes_call('compression_tip')(compression_tip or self._compression_tip)
         self._chat_keys={}
         self._missing_chat_keys={}
         from .intake import Intake
@@ -136,6 +138,7 @@ class Poller:
     def deliverable(self, platform):
         return deliverable_platform(platform, backend=self.store.backend)
 
+    @hermes_call('config')
     def injection_allowed(self):
         try:
             fn=getattr(self.ctx,'_gateway_injection_allowed',None)
@@ -145,6 +148,7 @@ class Poller:
         except Exception:
             return False
 
+    @hermes_call('serving')
     def eligible(self):
         from .serving import state,SERVED,BACKEND
         return state(getattr(self.ctx,'_manager',None))==(BACKEND if self.store.backend else SERVED)
@@ -330,6 +334,7 @@ class Poller:
                 return (True,record.parent_session_id) if record is not None else (False,None)
             yield parent_of
 
+    @hermes_call('lineage')
     def _local_ancestors(self,live):
         s=self.store
         ancestors,seen=[],{live}
@@ -345,6 +350,7 @@ class Poller:
                 if not found: break
         return ancestors
 
+    @hermes_call('state_stamp')
     def _state_db_stamp(self):
         # A missing session can appear later, including in the WAL before a checkpoint.
         path=self.ctx._manager.home_path/'state.db'
@@ -540,14 +546,17 @@ class Poller:
 
     def tick(self):
         if self.closed or not self.eligible(): return
+        first_transaction=False
         try:
             self.refresh()
             if not self.acquire():
                 if self.store.backend and self.eligible() and self.policy.enabled and not self.paused():
+                    first_transaction=True  # The non-holder's only transaction.
                     with self.store.atomic(): self.acks(own_only=True)
                 return
             s,now=self.store,self.clock.now()
             self._tick_started_wall=now
+            first_transaction=True
             with s.atomic():
                 previous=float(s.get_meta('last_tick_at') or now)
                 s.set_meta('last_tick_at',str(now))
@@ -569,6 +578,7 @@ class Poller:
                 from .commands import resume_timed
                 resume_timed(self)
                 self.events()
+            first_transaction=False
             self._probing=True
             s.set_meta('probing_since',str(self.clock.now()))
             s.set_meta('probing_epoch',self.epoch)
@@ -592,6 +602,10 @@ class Poller:
             self.dispatch_pending()
             self.notifications.tick(self)
         except Exception as exc:
+            if (first_transaction and isinstance(exc,sqlite3.OperationalError)
+                    and (getattr(exc,'sqlite_errorcode',0)&0xff) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):
+                self.log.info('heartbeat2 tick deferred: database busy')
+                return
             self.log.warning('heartbeat2 tick failed',exc_info=True)
             try: self.store.set_meta('last_error',type(exc).__name__)
             except Exception: pass
@@ -729,7 +743,7 @@ class Poller:
     def _backend_prompt_missing(self,w,o):
         # tui_probe loads up front with every module (#207); it resolves Hermes' TUI server only here.
         key=self.deliver_key(w,self.store.get_session(w.session_key))
-        return tui_probe.queued_or_inflight(key,f'⟦pulse o:{o.id} a:{o.attempt}') is False
+        return hermes_call('queue_probe')(tui_probe.queued_or_inflight)(key,f'⟦pulse o:{o.id} a:{o.attempt}') is False
 
     def _resend_backend_claim(self,o,error):
         s=self.store
@@ -1455,7 +1469,7 @@ class Poller:
             resend.update(prompt_attempt=o.attempt,prompt_size=len(text),prompt_digest=digest)
             s.set_meta(BACKEND_REINJECT_PREFIX+o.id,json.dumps(resend))
         inject_raised=False
-        try: accepted=self.ctx.inject_message(text,session_key=self.deliver_key(w,session))
+        try: accepted=hermes_call('inject')(self.ctx.inject_message)(text,session_key=self.deliver_key(w,session))
         except Exception as exc:
             inject_raised=True
             accepted=False
@@ -1521,7 +1535,7 @@ class Poller:
             middle=None
             if note_file := self.policy.own_time_note_file:
                 try:
-                    middle,reason=read_note_file(note_file,self.ctx._manager)
+                    middle,reason=hermes_call('note_file')(read_note_file)(note_file,self.ctx._manager)
                 except (Exception, SystemExit) as exc:
                     if is_config_refusal(exc):
                         middle,reason=None,'Hermes config unavailable'
