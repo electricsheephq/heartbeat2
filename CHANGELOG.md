@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.9 — 2026-12-05
+
+- In a group chat or topic, a wake that Hermes accepts three times but never starts now waits for the owner's next message in that chat instead of being dropped. HeartBeat sends one notice ("A wake is waiting for your next message in this chat; it runs right after."), and the wake runs right after the owner next writes there. Each wake is held at most once; if it stalls again after the release, it ends as before. DMs and app chats are unchanged (#227; PR #304).
+- Arming a watcher that only holds messages is no longer refused or pushed back for quiet hours. Quiet hours still hold its messages until they end (#260; PR #305).
+- A `/pulse run` that Hermes accepts but never starts no longer swallows the wake's next scheduled run. The scheduled run gets its own fresh attempts, and the stalled manual run shows as "superseded by tick". Only a run that already spent an acknowledgement is replaced: a run waiting for the owner (the group-chat hold above), for a closed app window or for a retry after a failed injection keeps its place and its retry timing (#275; PR #306).
+- CI gives the unit suite 20 minutes instead of 10 (PR #307).
+- Docs: VISION Next/Later after the 2026-12-04 roadmap review, the README fallback-notice limit now names Hermes before v0.23.5, and the closed-window wake reference points to upstream #150831 (PR #303).
+
 ## 0.5.8 — 2026-12-04
 
 - An agent's tool call counts as owner-asked only inside the turn the owner started. HeartBeat used to keep the record "the owner started this turn" after the turn ended, so if Hermes skipped the start hook of a later turn, a tool call in that later turn could borrow the earlier turn's proof, for example to arm a watcher that skips the unanswered mute. The record now expires when its turn ends. An end hook without a turn id clears nothing, because it can't say which turn ended (#296; PR #301).
