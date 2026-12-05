@@ -8,6 +8,8 @@ import re
 from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER
 from . import governor
 from . import cache
+from .grants import (UNGRANTED, TELEGRAM_GROUP_TYPES, armed_thread, authorize, dm_only_refuses,
+                     event_route_refuses, grant_scope, observed_thread, requested_action, thread_unknown)
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
 from .schedule import parse_duration, quiet_end, local_day, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice
@@ -90,8 +92,10 @@ def _activation(engine, session, wake):
     gate = engine.policy.creation_gate(session_key=session.session_key, platform=session.platform,
         chat_type=session.chat_type, allow_gateway_injection=engine.injection_allowed(),
         creator='user', kind=wake.kind,
-        active_count=active_count, global_active_count=global_active_count, backend=engine.store.backend)
+        active_count=active_count, global_active_count=global_active_count, backend=engine.store.backend,
+        store=engine.store, session=session)
     if not gate.allowed: raise ValueError(gate.reason + ('\n'+gate.detail if gate.detail else ''))
+    if event_route_refuses(wake.kind, session): raise ValueError('This watcher needs an unthreaded shared Telegram session.')
 
 
 def _reschedule(engine,wake):
@@ -286,8 +290,9 @@ def _add(engine, session, text, *, role=False):
         raise ValueError('role_needs_recurring')
     with engine.store.atomic():
         session=engine.store.get_session(session.session_key)
+        if dm_only_refuses(engine.store,engine.policy,session): return _off_hint(session)
         wake = Wake(session.session_key, note, trigger['kind'], creator='user', created_in='command', role=role,
-            platform=session.platform, chat_type=session.chat_type, chat_id=session.chat_id,
+            platform=session.platform, chat_type=session.chat_type, chat_id=session.chat_id, thread_id=armed_thread(session),
             armed_session_id=session.current_session_id, title=_clip(note,80))
         _activation(engine,session,wake)
         result = engine.tool.prepare(wake, {'trigger':trigger})
@@ -398,7 +403,70 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                       *([cache_line] if cache_line else []),'Wake text:',_clip(text,1500)])
 
 
-def handle(raw_args, runtime):
+def _grant_command(runtime, action, proof, source):
+    refusal, admitted = authorize(action, proof, source, session_env)
+    if admitted is None: return refusal
+    source, mid = admitted
+    scope = grant_scope(source)
+    engine = runtime.get_engine()
+    engine.refresh()
+    store = engine.store
+    key, revoked = 'grant:' + scope, 'grant_revoked:' + scope
+    with store.atomic():
+        existing = store.get_meta(key)
+        receipt = json.loads(store.get_meta(revoked) or '{}')
+        if mid <= receipt.get('message_id', 0):
+            return 'This command predates the last revoke. Send a new /pulse command.'
+        if action == 'allow':
+            if existing is not None: return 'HeartBeat is already allowed here.'
+            grant = {'at': engine.clock.now(), 'by': 'group_admin'}
+            if source.chat_name: grant['title'] = source.chat_name
+            if source.chat_topic: grant['topic'] = source.chat_topic
+            store.set_meta(key, json.dumps(grant))
+            session_key = engine.chat_key(session_env('HERMES_SESSION_KEY'), engine.tool.chat_platform())
+            thread_id = observed_thread(source.platform.value, source.chat_type, source.thread_id)
+            store.backfill_grant_threads(scope, session_key, thread_id)
+        else:
+            store.set_meta(revoked, json.dumps({'at': engine.clock.now(), 'message_id': mid}))
+            store.connection.execute('DELETE FROM meta WHERE key=?', (key,))
+            def in_revoked_scope(route):
+                return (grant_scope(route) == scope or
+                        (route.platform == 'telegram' and route.chat_type in TELEGRAM_GROUP_TYPES
+                         and route.chat_id == source.chat_id and thread_unknown(route.thread_id)))
+
+            sessions = {s.session_key for s in store.list_sessions() if in_revoked_scope(s)}
+            for session_key in sessions:
+                store.set_meta('own_time_on:' + session_key, '')
+                store.set_meta('own_time_off:' + session_key, '')
+            pending = claimed = 0
+            for wake in store.list_wakes():
+                if not in_revoked_scope(wake): continue
+                builtin = wake.trigger_json.get('own_time') or is_keep_warm(wake)
+                if builtin and wake.status in {'active','proposed','paused'}:
+                    store.cas_wake(wake.id,wake.status,expected_version=wake.version,
+                                   status='cancelled',status_reason='chat_off')
+                if is_keep_warm(wake):
+                    store.set_meta('keep_warm_blocked:'+wake.id, '')
+                counts = engine.cancel_occurrences(wake.id, 'grant_revoked', preserve_started=True)
+                pending += counts['pending']
+                claimed += counts['claimed']
+    engine.signal()
+    if action == 'revoke':
+        status = 'HeartBeat is already off in this chat.' if existing is None else 'HeartBeat grant revoked here.'
+        return (f'{status} Cancelled {pending} pending occurrences and fenced {claimed} queued turns. '
+                f'Cleared own time and keep-warm opt-ins for {len(sessions)} sessions. An already-started reply may finish.')
+    return ('HeartBeat is now on in this chat (only here). People here can arm wakes and watchers through the agent. '
+            'Hermes limits /pulse commands, including turning on own time and paid keep-warm, to group admins unless '
+            'the operator allows pulse for users. HeartBeat treats them as the owner here.\n'
+            "In a group without topics, /pulse off stops only the sender's own items with the default per-person sessions. "
+            "The owner's /pulse revoke here stops the whole chat.\n"
+            'If Telegram rejects this topic when a wake is sent, Hermes may post it in the main chat.'
+            + ('' if engine.injection_allowed() else '\nWakes stay off until gateway injection is turned on.'))
+
+
+def handle(raw_args, runtime, *, proof=None, source=None):
+    action = requested_action(raw_args)
+    if action: return _grant_command(runtime, action, proof, source)
     key = session_env('HERMES_SESSION_KEY')
     if not key or key == 'default': return 'Error: /pulse needs the invoking gateway session.'
     gateway_view = None
@@ -432,14 +500,13 @@ def handle(raw_args, runtime):
             elif session is None or not engine.deliverable(session.platform):
                 return 'Error: /pulse needs a known app session.'
             key = session.session_key
-        preview=engine.store.get_wake(rest) if action=='test' else None
-        cache_line=engine.tool.cache_result(preview) if preview and preview.session_key==key else ''
-        wake_cache=engine.cache_line(preview) if preview and preview.session_key==key else ''
         if not engine.store.backend and gateway_view is None:
             with engine.store.atomic():
                 session=engine.store.get_session(key)
                 bound={name:session_env('HERMES_SESSION_'+name.upper()) for name in ('platform','chat_type','chat_id')}
                 if bound['platform']: bound['platform']=session_platform(bound['platform'],engine.ctx)
+                if bound['platform'] and bound['chat_id']:
+                    bound['thread_id']=observed_thread(bound['platform'],bound['chat_type'],session_env('HERMES_SESSION_THREAD_ID'))
                 # Hermes commands bind platform=local outside the model turn's surface scope. Only a known
                 # app surface in this same chat is a valid fallback; local itself never establishes delivery.
                 if bound['platform']=='local':
@@ -453,19 +520,27 @@ def handle(raw_args, runtime):
                 if action not in {'run','test'} and not app_off and bound['platform'] and not deliverable_platform(bound['platform']):
                     return platform_refusal(bound['platform']) or 'Error: /pulse needs a known messaging-gateway or app session.'
                 if action not in {'run','test'} and deliverable_platform(bound['platform']):
-                    engine.store.upsert_session(Session(key,**bound,current_session_id=session_env('HERMES_SESSION_ID')))
+                    engine.store.upsert_session(Session(key,**bound,current_session_id=session_env('HERMES_SESSION_ID')),
+                                                backfill_wake_threads=engine.policy.dm_only)
                     session=engine.store.get_session(key)
                     if session is not None:
-                        engine.store.cas_session(key,{'platform':session.platform,'chat_type':session.chat_type,'chat_id':session.chat_id},**bound)
+                        engine.store.cas_session(key,{'platform':session.platform,'chat_type':session.chat_type,'chat_id':session.chat_id},
+                                                 backfill_wake_threads=engine.policy.dm_only,**bound)
                         session=engine.store.get_session(key)
+                if session is None and bound['platform']=='telegram' and bound['chat_type'] in TELEGRAM_GROUP_TYPES:
+                    if dm_only_refuses(engine.store,engine.policy,Session(key,**bound)): return UNGRANTED
                 if session is None or not (app_off or deliverable_platform(session.platform)):
                     return platform_refusal(session.platform if session else bound['platform']) or 'Error: /pulse needs a known messaging-gateway or app session.'
-        if engine.policy.dm_only and session.chat_type != 'dm': return 'Error: /pulse requires a DM.'
+        if dm_only_refuses(engine.store, engine.policy, session): return _off_hint(session)
+        preview=engine.store.get_wake(rest) if action=='test' else None
+        cache_line=engine.tool.cache_result(preview) if preview and preview.session_key==key else ''
+        wake_cache=engine.cache_line(preview) if preview and preview.session_key==key else ''
         if action in {'add','role'}: return _add(engine,session,rest,role=action=='role')
         if action == 'warm' and rest in {'','on','off'}: return _warm(engine,key,rest)
         if action == 'owntime' and rest in {'','on','off'}: return _owntime(engine,key,rest)
         with engine.store.atomic():
             session=engine.store.get_session(key)
+            if dm_only_refuses(engine.store, engine.policy, session): return _off_hint(session)
             if action in {'run','test'}:
                 if not re.fullmatch(r'\S+',rest) or rest=='all': raise ValueError(action+' expects one item id')
                 wake=engine.store.get_wake(rest)
@@ -564,6 +639,9 @@ def handle(raw_args, runtime):
                     lines.append(f'Provider gate: provider_unavailable ({health["class"]}) · next recovery attempt: {_time(engine,health["until"])}; one-time reminders you asked for and urgent wakes (not roles) still get one try each; any successful model call clears it.')
                 if status.get('state')=='stalled': lines.append('Stalled since '+_time(engine,status.get('since')))
                 if not engine.injection_allowed(): lines.append(INJECTION_CONFIG)
+                if session.chat_type=='dm' and session.platform not in LOCAL_SURFACES:
+                    grants = engine.store.grant_count()
+                    if grants: lines.append(f'Telegram group grants: {grants}')
                 lines.extend(_item(engine,w,role_today.get(w.id)) for w in active)
                 lines.extend(f'{w.id}: keep / slow / stop / watch' for w in active if w.status_reason.startswith('governor:') and not is_keep_warm(w))
                 return '\n'.join(lines)
@@ -733,6 +811,23 @@ def own_time_label(engine, key):
     return f'on in this chat, about every {hours:g}h (/pulse owntime off turns it off here)'
 
 
+def _off_hint(session):
+    if session.platform=='telegram' and session.chat_type in TELEGRAM_GROUP_TYPES: return UNGRANTED
+    return 'Error: /pulse requires a DM.'
+
+
+def _armed_destination(session):
+    return dict(platform=session.platform, chat_type=session.chat_type, chat_id=session.chat_id,
+                thread_id=armed_thread(session))
+
+
+def _bind_builtin_destination(engine, wake, session):
+    destination = _armed_destination(session)
+    if any(getattr(wake, field) != value for field, value in destination.items()):
+        if not engine.store.cas_wake(wake.id,wake.status,expected_version=wake.version,**destination):
+            raise ValueError('concurrent item change')
+
+
 def _owntime(engine, key, rest):
     """/pulse owntime on|off: own time in this one chat or topic (#175). Each topic of a group is its own chat.
 
@@ -740,15 +835,18 @@ def _owntime(engine, key, rest):
     if engine.store.backend: return BACKEND_SCHEDULE_ONLY
     import hashlib
     with engine.store.atomic():
+        chat=engine.store.get_session(key)
+        if dm_only_refuses(engine.store,engine.policy,chat): return _off_hint(chat)
         if rest:
             engine.store.set_meta('own_time_off:'+key, '1' if rest == 'off' else '')
             engine.store.set_meta('own_time_on:'+key, '1' if rest == 'on' else '')
+        wid = 'owntime_'+hashlib.sha256(key.encode()).hexdigest()[:16]
+        if rest == 'on' and (wake := engine.store.get_wake(wid)) is not None:
+            _bind_builtin_destination(engine,wake,chat)
         if rest == 'off':
             # Off takes effect now, not at the next check: a turn queued or handed to the gateway but not yet started never
             # starts (its turn arrives stale and stays silent). A turn already running finishes. A paused wake stays paused,
             # so a governor pause survives off and on; its queued turns end here too.
-            wid = 'owntime_'+hashlib.sha256(key.encode()).hexdigest()[:16]
-            chat = engine.store.get_session(key)
             if chat and chat.platform in LOCAL_SURFACES:
                 wakes = [w for w in engine.store.list_wakes(key) if w.trigger_json.get('own_time')]
             else:
@@ -770,6 +868,7 @@ def _warm(engine, key, rest):
     wid = keep_warm_id(key)
     with engine.store.atomic():
         session, now = engine.store.get_session(key), engine.clock.now()
+        if dm_only_refuses(engine.store,engine.policy,session): return _off_hint(session)
         wake = engine.store.get_wake(wid)
         if rest == '':
             if wake is None or wake.status not in {'active','paused'}: return 'Keep-warm is off for this chat. /pulse warm on turns it on.'
@@ -787,21 +886,24 @@ def _warm(engine, key, rest):
             raise ValueError('Keep-warm needs a messaging chat: a closed app window makes it pointless.')
         if not session.enabled: raise ValueError('this chat is off; use /pulse on')
         gate = engine.policy.creation_gate(session_key=key, platform=session.platform, chat_type=session.chat_type,
-            allow_gateway_injection=engine.injection_allowed(), creator='user', kind='self')
+            allow_gateway_injection=engine.injection_allowed(), creator='user', kind='self', store=engine.store, session=session)
         # Keep-warm takes no active-wake slot: only the consent and destination checks apply.
         if not gate.allowed and gate.reason not in {'max_active','global_max_active'}:
             raise ValueError(gate.reason + ('\n'+gate.detail if gate.detail else ''))
         if wake is None:
-            engine.store.create_wake(Wake(key, 'Keep the prompt cache warm.', 'self', id=wid, platform=session.platform,
-                chat_type=session.chat_type, chat_id=session.chat_id, armed_session_id=session.current_session_id,
+            engine.store.create_wake(Wake(key, 'Keep the prompt cache warm.', 'self', id=wid,
+                armed_session_id=session.current_session_id,
                 creator='user', created_in='command', title='Keep-warm', reason='You turned on keep-warm (/pulse warm on).',
-                trigger_json={'builtin':True,'keep_warm':True}))
+                trigger_json={'builtin':True,'keep_warm':True}, **_armed_destination(session)))
         elif wake.status != 'active':
             if not engine.store.cas_wake(wid,wake.status,expected_version=wake.version,status='active',status_reason='',
-                                         armed_session_id=session.current_session_id,error_streak=0,next_due_at=None):
+                                         armed_session_id=session.current_session_id,error_streak=0,next_due_at=None,
+                                         **_armed_destination(session)):
                 raise ValueError('concurrent item change')
             engine.store.set_meta('card:'+wid,'')
             engine.store.set_meta('keep_warm_blocked:'+wid,'')
+        else:
+            _bind_builtin_destination(engine,wake,session)
         cache.clear_cold_pings(engine.store, key)  # The owner asked again: earlier cold pings don't hold it off (#228).
         plan = cache.keep_warm_plan(engine.store, session, engine.policy, now)
     engine.signal()

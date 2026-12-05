@@ -1961,7 +1961,9 @@ def gateway_trace(package, home, clock, monkeypatch):
                 engine.tick()
                 assert engine.notifications.idle.wait(2)
                 trace.append((engine.status(), ctx.calls[:], sends[:], {
-                    table: sorted(tuple(row) for row in db.connection.execute(f'SELECT * FROM {table}'))
+                    # The older schema has no destination thread column.
+                    table: sorted(tuple(row[name] for name in row.keys() if name!='thread_id')
+                                  for row in db.connection.execute(f'SELECT * FROM {table}'))
                     for table in ('meta', 'sessions', 'wakes', 'occurrences', 'ledger', 'events')}))
             assert len(sends) == 1 and 'window is closed' in sends[0][1]
 

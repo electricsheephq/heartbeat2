@@ -20,6 +20,7 @@ import uuid
 
 from .model import (Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
                     RUN_KEY_PREFIX, agent_authored)
+from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
@@ -37,7 +38,7 @@ OUTAGES_KEPT = 50
 KEEP_WARM_NOTICE_AFTER = 7200  # keep-warm unable to ping this long is worth one line to the owner (#234)
 BACKEND_RESEND_MIN_AGE_S = 30
 BACKEND_RESEND_SAMPLE_GAP_S = 5  # One default Runtime tick, measured on the monotonic clock.
-FINAL_SKIP_REASONS = frozenset({'unanswered','asleep','daily_model_cap','daily_cost_cap','daily_message_cap','dm_only',
+FINAL_SKIP_REASONS = frozenset({'unanswered','asleep','daily_model_cap','daily_cost_cap','daily_message_cap','dm_only','destination_changed',
     'non_gateway','session_off','source_disabled','cancel_on_reply','expired','max_fires','nothing_to_report'})
 # Every claim records its poller's epoch; an epoch outside this set was minted
 # by another (for a startup replay: the crashed) process.
@@ -133,7 +134,7 @@ class Poller:
         now=self.clock.now()
         return bool(self.policy.enabled and not self.paused() and self.injection_allowed() and s is not None and s.enabled
                     and not (s.paused_until is not None and s.paused_until>now)
-                    and not (self.policy.dm_only and s.chat_type!='dm') and self.deliverable(s.platform))
+                    and not dm_only_refuses(self.store,self.policy,s) and self.deliverable(s.platform))
 
     def deliverable(self, platform):
         return deliverable_platform(platform, backend=self.store.backend)
@@ -461,6 +462,7 @@ class Poller:
         return self.store.daily_counts(key,self.policy.resolved_timezone())
 
     def cancel_occurrences(self,wid,reason,*,preserve_started=False):
+        counts={'pending':0,'claimed':0,'started':0}
         for o in self.store.list_occurrences(wid):
             if reason=='paused' and o.state=='pending' and o.held_since is not None:
                 # The pause replaces a message hold's reason, so drop its silence with it, as a held_ deferral does
@@ -471,14 +473,16 @@ class Poller:
                 continue
             if o.state=='started' and (preserve_started or reason=='owner_replied'): continue
             if o.state in {'pending','claimed','started'}:
-                self.store.cas_occurrence(wid,o.dedupe_key,o.state,'superseded',
+                changed=self.store.cas_occurrence(wid,o.dedupe_key,o.state,'superseded',
                     attempt=o.attempt if o.state!='pending' else None,force_silent=True,
                     error='expired_held' if o.state=='pending' and o.held_since is not None and reason in {'expired','max_fires','max_lifetime_changed'} else reason)
+                counts[o.state]+=changed
 
         wake=self.store.get_wake(wid)
         if wake is not None and wake.platform in LOCAL_SURFACES:
             from .notifier import episode_over, end_episode
             if episode_over(self,wake.session_key): end_episode(self,wake.session_key)
+        return counts
 
     def recheck_pending(self,old,new):
         target_changed=any(old.trigger_json.get(k)!=new.trigger_json.get(k)
@@ -798,6 +802,7 @@ class Poller:
 
     def _event(self,w,event):
         s=self.store
+        if self._watcher_refused(w,s.get_session(w.session_key)): return
         if self.end_max_fires(w): return
         if not self.family_enabled(w): return
         if event['session_key'] and event['session_key']!=w.session_key: return
@@ -824,13 +829,14 @@ class Poller:
                 if w.kind not in PROBE_KINDS or not self.family_enabled(w): continue
                 session=s.get_session(w.session_key)
                 if session is None or not session.enabled or session.paused_until is not None and session.paused_until>now: continue
+                if self._watcher_refused(w,session): continue
                 if self.end_max_fires(w): continue
                 if w.expires_at is not None and w.expires_at<=now: continue
                 if w.next_due_at is not None and w.next_due_at<=now:
                     def prepare_probe(w=w):
                         interval=max(self.policy.probe_floor_seconds,parse_duration(w.trigger_json.get('check_every',self.policy.probe_floor_seconds)))
                         if s.cas_wake(w.id,'active',expected_version=w.version,next_due_at=now+interval):
-                            due.append(s.get_wake(w.id))
+                            due.append((s.get_wake(w.id), self.clock.now()))
                     self.evaluate(w,prepare_probe)
         # U3 implements per-kind timeouts. Fixed four-worker pool never exceeds
         # four probe jobs; it does not hold SQLite across probe I/O.
@@ -839,10 +845,28 @@ class Poller:
             waves=math.ceil(len(due)/4)
             s.set_meta('probing_until',str(self.clock.now()+waves*max(COMMAND_DEADLINE_S,URL_DEADLINE_S)+10))
             with ThreadPoolExecutor(max_workers=4,thread_name_prefix='pulse-probe') as pool:
-                results=list(pool.map(self._safe_probe,due))
+                results=list(pool.map(self._start_probe,due))
             with s.atomic():
-                for original,result in zip(due,results):
+                for (original,selected_at),result in zip(due,results):
+                    if self._watcher_revocation(s.get_session(original.session_key),selected_at): continue
                     self.evaluate(original,lambda original=original,result=result:self._probe_result(original,result))
+
+    def _watcher_refused(self,w,session):
+        return (session is None or destination_changed(self.policy,w,session)
+                or dm_only_refuses(self.store,self.policy,session) or dm_only_refuses(self.store,self.policy,w))
+
+    def _watcher_revocation(self,session,selected_at):
+        scope=grant_scope(session) if session else None
+        receipt=self.store.get_meta('grant_revoked:'+scope) if scope else None
+        return bool(receipt) and json.loads(receipt)['at']>=selected_at
+
+    def _start_probe(self,job):
+        w,selected_at=job
+        with self.store.atomic():
+            session=self.store.get_session(w.session_key)
+            if self._watcher_refused(w,session) or self._watcher_revocation(session,selected_at):
+                return {'unavailable':True}
+        return self._safe_probe(w)
 
     def _probe_result(self,original,result):
         s=self.store
@@ -850,6 +874,7 @@ class Poller:
         if w.status!='active' or result.get('unavailable'): return
         session=s.get_session(w.session_key)
         if session is None or not session.enabled or session.paused_until is not None and session.paused_until>self.clock.now(): return
+        if self._watcher_refused(w,session): return
         # The prepared wake version is the probe generation. Any concurrent
         # mutation discards the result, including A -> B -> A retargets.
         if w.version!=original.version or w.kind!=original.kind or w.trigger_json!=original.trigger_json: return
@@ -1005,6 +1030,7 @@ class Poller:
                         name=escape_text(' '.join((w.title or w.note).split())[:60])
                         self.notice(w.session_key,f'A wake ({w.id}'+(f': {name}' if name else '')+f', due {when:%a %d %b %H:%M}) was too late after downtime and was missed.')
             elif w.kind in PROBE_KINDS|EVENT_KINDS and w.deadline_at is not None and w.deadline_at<=now:
+                if self._watcher_refused(w,s.get_session(w.session_key)): return
                 # Deadline fallback is one fire only, and only when no trigger
                 # occurrence has already been produced (including pending).
                 # Marked occurrences belong to an old trigger, in any state.
@@ -1059,7 +1085,7 @@ class Poller:
         meta=self.store.get_meta
         if meta('own_time_off:'+key)=='1': return 'chat_off'
         if is_direct_chat(chat.platform,chat.chat_type,chat.chat_id): return ''
-        if self.policy.dm_only and chat.chat_type!='dm': return 'dm_only'
+        if dm_only_refuses(self.store,self.policy,chat): return 'dm_only'
         return '' if meta('own_time_on:'+key)=='1' else 'not_opted_in'
 
     def own_time_note(self, middle=None):
@@ -1105,7 +1131,7 @@ class Poller:
                 w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
             if w is None:
                 s.create_wake(Wake(session.session_key,note,'self',id=wid,
-                    platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,
+                    platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
                     armed_session_id=session.current_session_id,creator='user',title='Own time',reason='Own time.',
                     trigger_json={'builtin':True,'own_time':True,'hours':hours,'floor':floor},base_interval_s=interval,eff_interval_s=interval,
                     pacing_min_s=floor,pacing_max_s=maximum,next_due_at=now+interval))
@@ -1136,7 +1162,7 @@ class Poller:
             if w is None:
                 s.create_wake(Wake(session_key,
                     'Messages were held while you worked. Pass on what still matters from the list below in one short message, or end silently if nothing does.',
-                    'at',id=wid,platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,
+                    'at',id=wid,platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
                     armed_session_id=session.current_session_id,creator='agent',created_in='command',title='Report back',
                     reason="An agent watcher's turn left a report while messages were held.",
                     trigger_json=trigger,next_due_at=now))
@@ -1207,7 +1233,7 @@ class Poller:
                 w=s.get_wake(wid)
                 if w is None:
                     s.create_wake(Wake(session.session_key,'Check in gently if there is something helpful to offer. Silence is fine.',
-                        'owner_silent',id=wid,platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,
+                        'owner_silent',id=wid,platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
                         armed_session_id=session.current_session_id,creator='user',reason='The owner has been quiet.',
                         trigger_json={'after':self.policy.checkin_after_hours*3600,'builtin':True}))
                 elif w.status in {'done','orphaned'} or w.status=='cancelled' and w.status_reason=='non_gateway':
@@ -1273,7 +1299,8 @@ class Poller:
         if s is None: return 'missing_session',False,None
         if not s.enabled: return 'session_off',False,None
         if s.paused_until is not None and s.paused_until>now: return 'session_paused',True,None
-        if self.policy.dm_only and (s.chat_type!='dm' or w.chat_type!='dm'): return 'dm_only',False,None
+        if destination_changed(self.policy,w,s): return 'destination_changed',False,None
+        if dm_only_refuses(self.store,self.policy,s) or dm_only_refuses(self.store,self.policy,w): return 'dm_only',False,None
         if not self.deliverable(s.platform): return 'non_gateway',False,None
         if self.awaiting_owner(o,s): return AWAITING_OWNER,True,None
         # The owner has been away sleep_after_days: the agent's own work runs no turn until they write (#62). This comes

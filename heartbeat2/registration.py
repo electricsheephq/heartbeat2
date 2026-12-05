@@ -16,7 +16,7 @@ LOG=logging.getLogger('heartbeat2')
 PLUGIN_ROOT=Path(__file__).resolve().parents[1]
 # Every module of the plugin. A runtime imports them all up front, so plugin files replaced under a running process (an
 # upgrade without a reload) stay inert until the restart instead of mixing old and new modules (#207).
-MODULES=('cache','clock','commands','desk','governor','intake','model','notifier','own_time_file','policy','poller',
+MODULES=('cache','clock','commands','desk','governor','grants','intake','model','notifier','own_time_file','policy','poller',
          'probes','schedule','serving','store','tool','tui_probe','voice_bridge','wake_text')
 
 
@@ -244,6 +244,10 @@ class Runtime:
     def hook(self,name,**kwargs):
         try:
             if self.inactive(): return None
+            if name=='pre_gateway_dispatch':
+                from .grants import capture_invocation
+                rewrite=capture_invocation(self.scope,kwargs.get('event'),kwargs.get('gateway'))
+                if rewrite is not None: return rewrite
             with home_scope(self.home):
                 if name=='pre_llm_call':
                     from .intake import delegated_child
@@ -266,12 +270,26 @@ class Runtime:
             LOG.warning('heartbeat2 tool adapter failed',exc_info=True)
             return json.dumps({'error':'engine_unavailable'})
 
-    def command(self,raw_args):
+    def command(self,raw_args,*,source=None):
+        from .grants import requested_action
+        action=requested_action(raw_args)
+        if action: return self._grant_command(raw_args,action,source)
+        return self._command(raw_args)
+
+    async def _grant_command(self, raw_args, action, source):
+        # Hermes awaits a handler's coroutine on the dispatch task on all pins.
+        # Consume the ingress proof there before moving SQLite work off-loop.
+        import asyncio
+        from .grants import take_invocation
+        proof=take_invocation(self.scope,raw_args)
+        return await asyncio.to_thread(self._command,f'{action} here',proof=proof,source=source)
+
+    def _command(self,raw_args,*,proof=None,source=None):
         reason=self.inactive()
         if reason: return f'HeartBeat 2.0 is inactive here: {reason}.'
         with home_scope(self.home):
             from .commands import handle
-            return handle(raw_args,self)
+            return handle(raw_args,self,proof=proof,source=source)
 
     def start(self):
         with self._engine_lock:
@@ -406,7 +424,9 @@ def _register_surfaces(ctx,runtime):
         def callback(_name=name,**kwargs):
             return runtime.hook(_name,**kwargs) if runtime else None
         ctx.register_hook(name,callback)
-    ctx.register_command(name='pulse',handler=lambda args:runtime.command(args) if runtime else 'Error: no profile runtime.',
+    def command(args, *, source=None):
+        return runtime.command(args,source=source) if runtime else 'Error: no profile runtime.'
+    ctx.register_command(name='pulse',handler=command,
                          description='HeartBeat 2.0 wakes and watchers',args_hint='<action>')
     skill=getattr(ctx,'register_skill',None)
     if skill:

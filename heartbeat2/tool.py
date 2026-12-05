@@ -11,6 +11,7 @@ from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVEN
 from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, holds_messages, cap_counts, is_keep_warm, agreed_watcher
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires
 from . import serving
+from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
 
 
 def obj(properties):
@@ -196,8 +197,11 @@ class Tool:
                 s = store.get_session(key)
                 if s is None:
                     if store.backend and store.get_meta('host:' + key) != 'backend': return None
+                    chat_id = session_env('HERMES_SESSION_CHAT_ID')
                     store.upsert_session(Session(key, platform=platform, chat_type=chat_type,
-                        chat_id=session_env('HERMES_SESSION_CHAT_ID'), current_session_id=session_env('HERMES_SESSION_ID')))
+                        chat_id=chat_id, current_session_id=session_env('HERMES_SESSION_ID'),
+                        thread_id=observed_thread(platform,chat_type,session_env('HERMES_SESSION_THREAD_ID')) if chat_id else None),
+                        backfill_wake_threads=self.engine.policy.dm_only)
                 else:
                     updates = {}
                     if bound_platform == 'local' and s.platform != platform and not (platform == 'local' and s.platform in LOCAL_SURFACES):
@@ -312,6 +316,10 @@ class Tool:
                         if error: return error
                     if not s.enabled:
                         return {'error':'session_off'}
+                    if retained:
+                        occurrence=e.store.get_occurrence(retained.wake_id,retained.dedupe_key)
+                        if occurrence and occurrence.error=='grant_revoked':
+                            return {'error':'dm_only','detail':TOOL_HINT}
                     if args.get('role') and args.get('babysit'):
                         return {'error':'role_not_babysit'}
                     # Every wake-turn rule holds for the whole turn, also after the owner stops its occurrence (#144).
@@ -328,16 +336,20 @@ class Tool:
                         kind=(args.get('trigger') or {}).get('kind',''), created_in=created_in,
                         depth=depth, parent_role=parent_role, children_created=children,
                         untrusted_payload=bool(retained and retained.untrusted),
-                        active_count=active_count, global_active_count=global_active_count, backend=e.store.backend)
+                        active_count=active_count, global_active_count=global_active_count, backend=e.store.backend,
+                        store=e.store, session=s)
                     if not gate.allowed:
                         if gate.reason in {'max_active', 'global_max_active'}:
                             logging.getLogger('heartbeat2').warning('pulse create refused: %s session=%s',
                                 gate.reason, hashlib.sha256(s.session_key.encode()).hexdigest()[:16])
-                        return {'error':gate.reason,'detail':refusal_detail(gate.detail, s.platform) if gate.reason=='non_gateway' else gate.detail}
+                        detail = refusal_detail(gate.detail, s.platform) if gate.reason=='non_gateway' else gate.detail
+                        if gate.reason=='dm_only' and s.platform=='telegram' and s.chat_type in TELEGRAM_GROUP_TYPES:
+                            detail = TOOL_HINT
+                        return {'error':gate.reason,'detail':detail}
                     kind = (args.get('trigger') or {})['kind']
                     requested = args.get('owner_asked') is True and evidence and (kind == 'at' or kind in PROBE_KINDS|EVENT_KINDS)
                     w = Wake(s.session_key, args.get('note',''), (args.get('trigger') or {})['kind'],
-                             platform=s.platform, chat_type=s.chat_type, chat_id=s.chat_id,
+                             platform=s.platform, chat_type=s.chat_type, chat_id=s.chat_id, thread_id=armed_thread(s),
                              armed_session_id=session_id or s.current_session_id, created_in=created_in,
                              depth=depth, parent_wake_id=parent.id if parent else None,
                              status=gate.status, owner_requested=requested, role=args.get('role',False))
@@ -400,8 +412,9 @@ class Tool:
                             return {'error':'non_gateway', 'detail':APP_BACKEND_REFUSAL}
                         if not e.deliverable(s.platform):
                             return {'error':'non_gateway', 'detail':refusal_detail(platform_refusal(s.platform), s.platform)}
-                        if e.policy.dm_only and s.chat_type != 'dm':
-                            return {'error':'dm_only'}
+                        if dm_only_refuses(e.store,e.policy,s):
+                            detail = {'detail':TOOL_HINT} if s.platform=='telegram' and s.chat_type in TELEGRAM_GROUP_TYPES else {}
+                            return {'error':'dm_only', **detail}
                         if not e.injection_allowed():
                             from .policy import INJECTION_CONFIG
                             return {'error':'injection_disabled','detail':INJECTION_CONFIG}
@@ -415,6 +428,8 @@ class Tool:
                         fresh = 'trigger' in args
                         trig = args.get('trigger')
                         new_kind = trig.get('kind',w.kind) if isinstance(trig,dict) else w.kind
+                        if event_route_refuses(new_kind,s):
+                            return {'error':'watcher_route','detail':'This watcher needs an unthreaded shared Telegram session.'}
                         if e.store.backend and (w.kind not in TIME_KINDS or new_kind not in TIME_KINDS
                                                 or is_keep_warm(w) or w.trigger_json.get('own_time')):
                             return {'error':'backend_schedule_only', 'detail':BACKEND_SCHEDULE_ONLY}
@@ -689,6 +704,10 @@ class Tool:
         if w.trigger_json.get('builtin'):
             trigger['builtin'] = True
         kind=trigger.get('kind',w.kind)
+        if w.platform=='telegram' and kind in {'message_edited','reaction'}:
+            session=e.store.get_session(w.session_key)
+            if session and event_route_refuses(kind,session):
+                raise ValueError('This watcher needs an unthreaded shared Telegram session.')
         if any(k in trigger for k in ('task_id','board')):
             if kind not in {'kanban_completed','kanban_blocked','kanban_worker_exited'}:
                 raise ValueError('task_id and board apply to kanban triggers')
