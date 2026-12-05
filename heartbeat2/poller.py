@@ -852,7 +852,7 @@ class Poller:
                     self.evaluate(original,lambda original=original,result=result:self._probe_result(original,result))
 
     def _watcher_refused(self,w,session):
-        return (session is None or destination_changed(w,session)
+        return (session is None or destination_changed(self.policy,w,session)
                 or dm_only_refuses(self.store,self.policy,session) or dm_only_refuses(self.store,self.policy,w))
 
     def _watcher_revocation(self,session):
@@ -1029,6 +1029,7 @@ class Poller:
                         name=escape_text(' '.join((w.title or w.note).split())[:60])
                         self.notice(w.session_key,f'A wake ({w.id}'+(f': {name}' if name else '')+f', due {when:%a %d %b %H:%M}) was too late after downtime and was missed.')
             elif w.kind in PROBE_KINDS|EVENT_KINDS and w.deadline_at is not None and w.deadline_at<=now:
+                if self._watcher_refused(w,s.get_session(w.session_key)): return
                 # Deadline fallback is one fire only, and only when no trigger
                 # occurrence has already been produced (including pending).
                 # Marked occurrences belong to an old trigger, in any state.
@@ -1297,7 +1298,7 @@ class Poller:
         if s is None: return 'missing_session',False,None
         if not s.enabled: return 'session_off',False,None
         if s.paused_until is not None and s.paused_until>now: return 'session_paused',True,None
-        if destination_changed(w,s): return 'destination_changed',False,None
+        if destination_changed(self.policy,w,s): return 'destination_changed',False,None
         if dm_only_refuses(self.store,self.policy,s) or dm_only_refuses(self.store,self.policy,w): return 'dm_only',False,None
         if not self.deliverable(s.platform): return 'non_gateway',False,None
         if self.awaiting_owner(o,s): return AWAITING_OWNER,True,None

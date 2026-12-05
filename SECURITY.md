@@ -49,12 +49,16 @@ These same disclosure and exception paragraphs appear in README and the manifest
   `/pulse revoke here` through slash dispatch in that chat. Grant commands
   are refused from bots, injected events, agents, DMs and app sessions.
   Telegram's slash admission treats an admin's forwarded command as their own.
-  The grant records the admin role without retaining the sender's ID. A revoked
-  grant records the Telegram message ID to reject earlier commands and edits.
-- In a granted chat, people Hermes admits count as the owner for HeartBeat,
-  including when arming watchers or turning on own time and paid keep-warm
-  ([#312](https://github.com/electricsheephq/heartbeat2/issues/312)). Revocation
-  cancels pending and queued work and clears both opt-ins. An already-started
+  The grant records the admin role without retaining the sender's ID. An
+  authorized revoke records the Telegram message ID to reject earlier commands
+  and edits, even if the chat is already off.
+- In a granted chat, people Hermes admits can arm wakes and watchers through
+  the agent and count as the owner for HeartBeat
+  ([#312](https://github.com/electricsheephq/heartbeat2/issues/312)). With the
+  group admin list set, Hermes limits `/pulse` commands, including turning on
+  own time and paid keep-warm, to group admins unless the operator allows
+  `pulse` for users. Revocation cancels pending and queued work and clears
+  both opt-ins. An already-started
   reply may finish. Telegram may reject a topic at delivery, in which case
   Hermes can retry in the main chat. Turning `dm_only=false` permits recognized
   gateway groups globally. CLI, API server and cron arming are refused.

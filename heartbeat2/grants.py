@@ -30,6 +30,10 @@ def grant_scope(route):
     return f'telegram:{route.chat_id}:{thread or "-"}'
 
 
+def thread_unknown(thread_id):
+    return thread_id in (None, UNKNOWN_THREAD)
+
+
 def dm_only_refuses(store, policy, session):
     if not policy.dm_only or session.chat_type == 'dm':
         return False
@@ -49,13 +53,13 @@ def observed_thread(platform, chat_type, thread):
     return None
 
 
-def destination_changed(wake, session):
-    from .policy import LOCAL_SURFACES
-    # App lineage can fold two local keys for the same delivery conversation.
-    if wake.platform in LOCAL_SURFACES and session.platform in LOCAL_SURFACES:
+def destination_changed(policy, wake, session):
+    """Compare known destinations when the session needs a grant to deliver."""
+    if not policy.dm_only or session.chat_type == 'dm':
         return False
-    return wake.thread_id is not None and (wake.platform, wake.chat_id, wake.thread_id) != (
-        session.platform, session.chat_id, armed_thread(session))
+    if thread_unknown(wake.thread_id) or thread_unknown(session.thread_id):
+        return False
+    return (wake.platform, wake.chat_id, wake.thread_id) != (session.platform, session.chat_id, session.thread_id)
 
 
 def event_route_refuses(kind, session):
@@ -95,7 +99,10 @@ def capture_invocation(profile, event, gateway):
     match = _COMMAND.fullmatch(getattr(raw, 'text', None) or '')
     if not match or getattr(getattr(event, 'message_type', None), 'value', None) != 'command':
         return None
-    if getattr(event, 'internal', False) or not event.allow_gateway_control or getattr(source, 'internal', False):
+    if getattr(event, 'internal', False) or not event.allow_gateway_control:
+        return None
+    # Defense in depth: Hermes puts the internal flag on MessageEvent, not SessionSource.
+    if getattr(source, 'internal', False):
         return None
     try:
         task = asyncio.current_task()
@@ -140,6 +147,7 @@ def authorize(action, proof, live_source, env):
     if proof is None or proof.action != action:
         return OWNER_ONLY, None
     source = proof.source
+    # Defense in depth for sources that might carry an event-level flag.
     if getattr(live_source, 'internal', False):
         return OWNER_ONLY, None
     sender = env('HERMES_SESSION_ACTOR_ID') or env('HERMES_SESSION_USER_ID')

@@ -1,4 +1,5 @@
 """Per-topic consent, dispatch and revoke boundaries without gateway I/O."""
+import ast
 import asyncio
 from dataclasses import replace
 import json
@@ -51,7 +52,7 @@ class GrantRig:
         self.env.update(bound or {})
         return self.env['KEY']
 
-    async def dispatch(self, args='allow here', *, bot=False, internal=False, source_internal=False,
+    async def dispatch(self, args='allow here', *, bot=False, internal=False, use_rewrite=True,
                        text=None, raw=None, control=True, ingress=True, kind='command', other_task=False,
                        source_values=None, live_source_values=None, **route):
         self.bind(**route)
@@ -59,7 +60,7 @@ class GrantRig:
         source = NS(platform=NS(value=self.env['PLATFORM']), chat_id=self.env['CHAT_ID'],
                     chat_type=self.env['CHAT_TYPE'], thread_id=self.env['THREAD_ID'] or None,
                     user_id=user, message_id=self.env['MESSAGE_ID'], is_bot=bot,
-                    internal=source_internal, chat_name='Fixture', chat_topic='Fixture topic')
+                    chat_name='Fixture', chat_topic='Fixture topic')
         vars(source).update(source_values or {})
         raw = raw if raw is not None else f'/pulse {args}'
         event = NS(source=source, text=text or raw, raw_message=NS(text=raw), internal=internal,
@@ -71,7 +72,8 @@ class GrantRig:
             if rewrite['action']=='skip':
                 return ''
             assert rewrite['text'].startswith(f'/pulse {args}')
-            dispatched_args = rewrite['text'].partition(' ')[2]
+            if use_rewrite:
+                dispatched_args = rewrite['text'].partition(' ')[2]
         if live_source_values is None:
             reply = self.handler(dispatched_args)
         else:
@@ -117,8 +119,8 @@ def rig(engine, monkeypatch):
     ({'sender':'62','actor':'63'}, OWNER),
     ({'bot':True}, OWNER),
     ({'internal':True}, OWNER),
-    ({'source_internal':True}, OWNER),
     ({'ingress':False}, OWNER),
+    ({'use_rewrite':False}, OWNER),
     ({'control':False}, OWNER),
     ({'kind':'text'}, OWNER),
     ({'other_task':True}, OWNER),
@@ -132,7 +134,6 @@ def rig(engine, monkeypatch):
     ({'source_values':{'thread_id':'12'}}, OWNER),
     ({'source_values':{'message_id':'999'}}, OWNER),
     ({'live_source_values':{'chat_id':'different'}}, OWNER),
-    ({'live_source_values':{'internal':True}}, OWNER),
 ])
 def test_owner_proof_refuses_without_writing(rig, overrides, answer):
     assert rig.send(**overrides) == answer
@@ -211,11 +212,99 @@ def test_armed_destination_survives_reopen_and_refuses_other_granted_topic(rig):
         assert e.gate(wake,reopened.get_occurrence(wake.id,'due'),current)[0] == 'destination_changed'
 
 
+@pytest.mark.parametrize('observe_with', ['message', 'command'])
+def test_first_thread_observation_backfills_only_unknown_wakes_in_session(rig, observe_with):
+    e = rig.engine
+    assert 'now on' in rig.send()
+    key = rig.env['KEY']
+    e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    legacy = rig.wake(thread_id=None)
+    builtin = rig.wake(id='owntime_fixture', kind='self', thread_id='none-observed',
+                       trigger_json={'builtin':True, 'own_time':True})
+    known = rig.wake(thread_id='12')
+    sibling = replace(legacy, id='sibling_fixture', session_key=key+'2')
+    e.store.create_wake(sibling)
+    if observe_with == 'message':
+        e.intake.human(key, 'telegram', {'chat_type':'group', 'chat_id':CHAT, 'thread_id':'11'})
+    else:
+        rig.status()
+    assert e.store.get_session(key).thread_id == '11'
+    assert e.store.get_wake(legacy.id).thread_id == '11'
+    assert e.store.get_wake(builtin.id).thread_id == '11'
+    assert e.store.get_wake(known.id).thread_id == '12'
+    assert e.store.get_wake(sibling.id).thread_id is None
+
+
+@pytest.mark.parametrize('chat_type,dm_only', [('dm', True), ('group', False)])
+@pytest.mark.parametrize('thread_id', ['none-observed', '12'])
+def test_dispatch_ignores_armed_destination_without_a_grant(rig, chat_type, dm_only, thread_id):
+    e = rig.engine
+    e.policy = replace(e.policy, dm_only=dm_only)
+    rig.status(chat_type=chat_type)
+    wake = rig.wake(thread_id=thread_id)
+    e.store.add_occurrence(wake.id, 'due')
+    session = e.store.get_session(wake.session_key)
+    assert e.gate(wake, e.store.get_occurrence(wake.id,'due'), session)[0] == ''
+
+
+@pytest.mark.parametrize('thread_id', [None, 'none-observed'])
+def test_topic_grant_refuses_legacy_wake_route(rig, thread_id):
+    e = rig.engine
+    assert 'now on' in rig.send()
+    rig.status()
+    wake = rig.wake(thread_id=thread_id)
+    e.store.add_occurrence(wake.id, 'due')
+    session = e.store.get_session(wake.session_key)
+    assert e.session_can_receive(session)
+    assert e.gate(wake, e.store.get_occurrence(wake.id,'due'), session)[0] == 'dm_only'
+
+
+@pytest.mark.parametrize('feature', ['owntime', 'warm'])
+@pytest.mark.parametrize('old_thread', [None, '12'])
+@pytest.mark.parametrize('status', ['cancelled', 'active'])
+def test_rearming_builtin_binds_authorized_route(rig, feature, old_thread, status):
+    e = rig.engine
+    e.policy = replace(e.policy, own_time_hours=4)
+    assert 'now on' in rig.send()
+    rig.status()
+    key = rig.env['KEY']
+    e.intake.human(key, 'telegram', {'chat_type':'group', 'chat_id':CHAT, 'thread_id':'11'})
+    rig.handler(f'{feature} on')
+    e.own_time()
+    builtin, = e.store.list_wakes(key)
+    if status == 'cancelled':
+        rig.handler(f'{feature} off')
+    assert e.store.cas_wake(builtin.id, status, thread_id=old_thread)
+    assert 'on' in rig.handler(f'{feature} on')
+    assert e.store.get_wake(builtin.id).thread_id == '11'
+    e.own_time()
+    wake, = e.store.list_wakes(key)
+    assert (wake.id, wake.status) == (builtin.id, 'active')
+    assert (wake.platform, wake.chat_type, wake.chat_id, wake.thread_id) == ('telegram', 'group', CHAT, '11')
+
+
+def test_revoke_when_already_off_records_only_newest_receipt(rig):
+    key = f'grant_revoked:telegram:{CHAT}:11'
+    assert 'off in this chat' in rig.send('revoke here', mid=110)
+    receipt = json.loads(rig.metadata()[key])
+    assert receipt == {'at':rig.engine.clock.now(), 'message_id':110}
+    rig.engine.clock.advance(1)
+    assert 'off in this chat' in rig.send('revoke here', mid=112)
+    newest = rig.metadata()
+    assert json.loads(newest[key]) == {'at':rig.engine.clock.now(), 'message_id':112}
+    rig.engine.clock.advance(1)
+    assert 'predates' in rig.send('revoke here', mid=111)
+    assert 'predates' in rig.send(mid=110)
+    assert rig.metadata() == newest
+    assert 'now on' in rig.send(mid=113)
+
+
 def test_receipt_and_redelivery_after_revoke(rig):
     rig.engine.ctx.allowed = False
     receipt = rig.send(mid=100)
     for text in ('only here', 'arm wakes and watchers', 'paid keep-warm', 'owner here', '/pulse off',
-                 'sender\'s own items', 'main chat', 'Wakes stay off until gateway injection is turned on'):
+                 'sender\'s own items', 'main chat', 'Wakes stay off until gateway injection is turned on',
+                 'through the agent', 'admins', 'allows pulse for users'):
         assert text in receipt
     grant = rig.metadata()
     rig.engine.clock.advance(1)
@@ -247,7 +336,8 @@ def test_shared_unthreaded_event_watcher_can_arm(rig):
     assert rig.arm({'kind':'reaction'})['ok']
 
 
-def test_revoke_clears_opt_ins_pending_work_and_event_watcher(rig):
+@pytest.mark.parametrize('legacy_thread', [None, 'none-observed'])
+def test_revoke_clears_opt_ins_pending_work_and_event_watcher(rig, legacy_thread):
     e = rig.engine
     e.policy = replace(e.policy, own_time_hours=4)
     assert 'now on' in rig.send()
@@ -259,14 +349,41 @@ def test_revoke_clears_opt_ins_pending_work_and_event_watcher(rig):
     e.own_time()
     watch = rig.wake(kind='kanban_completed')
     e.store.add_occurrence(watch.id,'before')
-    assert 'Cancelled 1 pending' in rig.send('revoke here', mid=20)
+    matched_warm = e.store.get_wake(commands.keep_warm_id(key))
+    legacy = replace(e.store.get_session(key), session_key='legacy-topic', thread_id=legacy_thread)
+    sibling = replace(legacy, session_key='sibling-topic', thread_id='12')
+    other_chat = replace(legacy, session_key='other-chat', chat_id='other')
+    for session in (legacy, sibling, other_chat):
+        assert e.store.upsert_session(session)
+        e.store.set_meta('own_time_on:'+session.session_key, '1')
+    legacy_warm = e.store.create_wake(replace(matched_warm, id=commands.keep_warm_id(legacy.session_key),
+                                              session_key=legacy.session_key, thread_id=legacy_thread))
+    receipt = rig.send('revoke here', mid=20)
+    assert 'Cancelled 1 pending' in receipt
+    assert 'opt-ins for 2 sessions' in receipt
     assert e.store.get_occurrence(watch.id,'before').state == 'superseded'
     e.store.add_event('kanban_completed','after',{},session_key=key)
     e.events()
     assert len(e.store.list_occurrences(watch.id)) == 1
     assert 'now on' in rig.send(mid=21)
-    assert 'off' in rig.handler('owntime')
-    assert 'off' in rig.handler('warm')
+    assert e.store.get_meta('own_time_on:'+key) == ''
+    assert e.store.get_meta('own_time_on:'+legacy.session_key) == ''
+    assert e.store.get_meta('own_time_on:'+sibling.session_key) == '1'
+    assert e.store.get_meta('own_time_on:'+other_chat.session_key) == '1'
+    assert e.store.get_wake(matched_warm.id).status == 'cancelled'
+    assert e.store.get_wake(legacy_warm.id).status == 'cancelled'
+    assert rig.handler('owntime').startswith('Own time: off')
+    assert rig.handler('warm').startswith('Keep-warm is off')
+    e.intake.human(legacy.session_key, 'telegram', {'chat_type':'group','chat_id':CHAT,'thread_id':'11'})
+    e.own_time()
+    e.clock.advance(4*3600+1)
+    own_time_wakes = [w for revoked_key in (key, legacy.session_key)
+                      for w in e.store.list_wakes(revoked_key) if w.trigger_json.get('own_time')]
+    for wake in own_time_wakes:
+        e._time(wake)
+    e.dispatch_pending()
+    assert not any(called_key in (key, legacy.session_key) for _, called_key in e.ctx.calls)
+    assert all(w.status == 'cancelled' and not e.store.list_occurrences(w.id) for w in own_time_wakes)
     assert all(w.status=='cancelled' for w in e.store.list_wakes(key) if w.trigger_json.get('builtin'))
 
 
@@ -287,7 +404,27 @@ def test_idle_probes_stop_under_dm_only(rig, revoke):
     e.probe_runner = lambda wake: calls.append(wake.id) or {'fire':True}
     e.probes()
     assert calls == []
+    assert e.store.get_wake(wake.id).next_due_at == wake.next_due_at
     assert e.store.list_occurrences(wake.id) == []
+
+
+@pytest.mark.parametrize('kind', ['file', 'kanban_completed'])
+def test_watcher_deadline_is_preserved_until_regrant(rig, kind):
+    e = rig.engine
+    assert 'now on' in rig.send()
+    rig.status()
+    deadline = e.clock.now()+60
+    wake = rig.wake(kind=kind, deadline_at=deadline, trigger_json={'check_every':60})
+    assert 'revoked here' in rig.send('revoke here', mid=20)
+    e.clock.advance(61)
+    e._time(e.store.get_wake(wake.id))
+    assert e.store.get_wake(wake.id).deadline_at == deadline
+    assert not e.store.list_occurrences(wake.id)
+    assert 'now on' in rig.send(mid=21)
+    e._time(e.store.get_wake(wake.id))
+    occurrence, = e.store.list_occurrences(wake.id)
+    assert occurrence.payload_json == [{'message':'deadline passed — nothing happened'}]
+    assert e.store.get_wake(wake.id).deadline_at is None
 
 
 def test_probe_result_rechecks_dm_only_without_a_revoke_receipt(rig):
@@ -376,10 +513,93 @@ def test_revoke_turn_cutoffs_and_child_arm(rig, already_started):
     assert len(e.store.list_wakes(key))==1
 
 
+@pytest.mark.parametrize('chat_type,dm_only,expected', [
+    ('group', True, 'superseded'),
+    ('group', False, 'started'),
+    ('dm', True, 'started'),
+])
+def test_claimed_marker_rechecks_destination_at_model_entry(rig, chat_type, dm_only, expected):
+    e = rig.engine
+    e.policy = replace(e.policy, dm_only=dm_only)
+    if chat_type == 'group' and dm_only:
+        assert 'now on' in rig.send()
+        assert 'now on' in rig.send(thread='12')
+    rig.status(chat_type=chat_type)
+    wake = rig.wake()
+    e.store.add_occurrence(wake.id, 'due')
+    e.dispatch_pending()
+    assert e.store.get_occurrence(wake.id, 'due').state == 'claimed'
+    message, key = e.ctx.calls[-1]
+    assert e.store.cas_session(key, {'thread_id':'11'}, thread_id='12')
+    e.intake.pre_llm_call(session_id='sid', turn_id='turn', user_message=message, platform='telegram')
+    occurrence = e.store.get_occurrence(wake.id, 'due')
+    assert occurrence.state == expected
+    if expected == 'superseded':
+        assert occurrence.force_silent
+        assert e.intake.transform_llm_output(response_text='Fixture output', session_id='sid',
+                                             turn_id='turn') == '[SILENT]'
+
+
+@pytest.mark.parametrize('command', ['test', 'run'])
+def test_first_time_group_participant_gets_off_hint_for_item_command(rig, command):
+    key = rig.bind()
+    assert rig.handler(f'{command} fixture-id') == OFF
+    assert rig.engine.store.get_session(key) is None
+
+
+def test_dm_status_only_shows_positive_grant_count(rig):
+    assert 'Telegram group grants' not in rig.status(None, chat_type='dm', chat='direct')
+    assert 'now on' in rig.send()
+    assert 'Telegram group grants: 1' in rig.status(None, chat_type='dm', chat='direct')
+
+
+def test_grant_keys_and_command_writer_are_confined_to_known_paths():
+    # Keep grant key handling in the slash-command writer and the three readers.
+    # Scan every module so moving a tool write into a helper cannot hide it.
+    allowed = {
+        ('commands.py', '_grant_command'): ['grant:', 'grant_revoked:'],
+        ('grants.py', 'dm_only_refuses'): ['grant:'],
+        ('poller.py', '_watcher_revocation'): ['grant_revoked:'],
+        ('store.py', 'grant_count'): ["SELECT COUNT(*) FROM meta WHERE key LIKE 'grant:telegram:%'"],
+    }
+    found = {}
+    writers = []
+
+    class GrantReferences(ast.NodeVisitor):
+        function = None
+
+        def visit_FunctionDef(self, node):
+            previous, self.function = self.function, node.name
+            self.generic_visit(node)
+            self.function = previous
+
+        visit_AsyncFunctionDef = visit_FunctionDef
+
+        def visit_Constant(self, node):
+            if isinstance(node.value, str) and ('grant:' in node.value or 'grant_revoked:' in node.value):
+                found.setdefault((path.name, self.function), []).append(node.value)
+
+        def visit_Name(self, node):
+            if node.id == '_grant_command':
+                writers.append((path.name, self.function))
+
+        def visit_Attribute(self, node):
+            if node.attr == '_grant_command':
+                writers.append((path.name, self.function))
+            self.generic_visit(node)
+
+        def visit_alias(self, node):
+            if node.name == '_grant_command':
+                writers.append((path.name, self.function))
+
+    for path in sorted(Path(tool.__file__).parent.rglob('*.py')):
+        GrantReferences().visit(ast.parse(path.read_text()))
+    assert found == allowed
+    assert writers == [('commands.py', 'handle'), ('registration.py', 'command')]
+
+
 def test_tool_has_no_grant_action(rig):
     assert not {'allow', 'grant', 'revoke'} & set(tool.PARAMETERS['properties']['action']['enum'])
-    source = Path(tool.__file__).read_text()
-    assert 'grant:' not in source and 'grant_revoked:' not in source
     for action in ('allow','grant','revoke'):
         rig.bind()
         assert rig.engine.tool.handle({'action':action})['error']=='unknown_action'

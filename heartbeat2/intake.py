@@ -696,7 +696,7 @@ class Intake:
                 # A marker is authoritative only for its original session.
                 if w is None or w.session_key!=key or o is None: return None
                 invalid=o.attempt!=attempt or o.state not in {'claimed','started'}
-                if o.state=='claimed' and destination_changed(w,session):
+                if o.state=='claimed' and destination_changed(e.policy,w,session):
                     invalid=True
                 if not invalid and w.armed_session_id and w.armed_session_id!=session_id:
                     tip=e.compression_tip(w.armed_session_id)

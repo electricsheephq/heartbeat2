@@ -21,6 +21,7 @@ import time
 from typing import Any
 
 from .clock import Clock
+from .grants import UNKNOWN_THREAD, thread_unknown
 from .model import (Wake, Occurrence, Session, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
                     TERMINAL_OCCURRENCE_STATES)
 from .schedule import local_day
@@ -873,10 +874,20 @@ class Store:
         """Create if absent; all updates go through cas_session."""
         data = asdict(session)
         with self.atomic():
-            return self.connection.execute(
+            inserted = self.connection.execute(
                 f"INSERT INTO sessions ({','.join(data)}) VALUES ({','.join('?' for _ in data)}) "
                 "ON CONFLICT(session_key) DO NOTHING",
                 [_encode(k, v) for k, v in data.items()]).rowcount == 1
+            if inserted and not thread_unknown(session.thread_id):
+                self._backfill_wake_threads(session.session_key, session.thread_id)
+            return inserted
+
+    def _backfill_wake_threads(self, session_key: str, thread_id: str):
+        # A session key already identifies its Telegram topic. Leave known armed routes intact.
+        self.connection.execute(
+            "UPDATE wakes SET thread_id=?,updated_at=?,version=version+1 "
+            "WHERE session_key=? AND (thread_id IS NULL OR thread_id=?)",
+            (thread_id, self.clock.now(), session_key, UNKNOWN_THREAD))
 
     def cas_session(self, session_key: str, expected: dict, **updates) -> bool:
         if not expected or not updates:
@@ -884,11 +895,18 @@ class Store:
         _updates(Session, expected, {"session_key"})
         _updates(Session, updates, {"session_key"})
         with self.atomic():
-            return self.connection.execute(
+            thread_id = updates.get("thread_id")
+            backfill = not thread_unknown(thread_id) and self.connection.execute(
+                "SELECT 1 FROM sessions WHERE session_key=? AND (thread_id IS NULL OR thread_id=?)",
+                (session_key, UNKNOWN_THREAD)).fetchone()
+            updated = self.connection.execute(
                 "UPDATE sessions SET " + ",".join(f"{k}=?" for k in updates) +
                 " WHERE session_key=? AND " + " AND ".join(f"{k} IS ?" for k in expected),
                 [_encode(k, v) for k, v in updates.items()] + [session_key] +
                 [_encode(k, v) for k, v in expected.items()]).rowcount == 1
+            if updated and backfill:
+                self._backfill_wake_threads(session_key, thread_id)
+            return updated
 
     def list_sessions(self) -> list[Session]:
         with self._lock:
