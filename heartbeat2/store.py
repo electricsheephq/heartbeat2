@@ -267,13 +267,13 @@ class Store:
                     self.connection.execute("ALTER TABLE ledger ADD COLUMN provider_deferrals INTEGER NOT NULL DEFAULT 0")
                 additions = {'wakes': {'checks':'INTEGER NOT NULL DEFAULT 0', 'no_verdict':'INTEGER NOT NULL DEFAULT 0',
                                       'agent_edited':'INTEGER NOT NULL DEFAULT 0', 'owner_requested':'INTEGER NOT NULL DEFAULT 0',
-                                      'role':'INTEGER NOT NULL DEFAULT 0', 'budget_turns_per_day':'INTEGER'},
+                                      'role':'INTEGER NOT NULL DEFAULT 0', 'budget_turns_per_day':'INTEGER','thread_id':'TEXT'},
                     'ledger': {'checks':'INTEGER NOT NULL DEFAULT 0', 'no_verdict':'INTEGER NOT NULL DEFAULT 0'},
                     'occurrences': {'created_at':'REAL NOT NULL DEFAULT 0', 'matched_at':'REAL', 'held_since':'REAL',
                         'held_reason':"TEXT NOT NULL DEFAULT ''", 'held_matches':'INTEGER NOT NULL DEFAULT 0', 'api_calls':'INTEGER NOT NULL DEFAULT 0'}}
                 for table in ('wakes','occurrences','ledger'):
                     additions[table].update({k:'INTEGER NOT NULL DEFAULT 0' for k in CACHE_FIELDS})
-                additions['sessions'] = {'busy_epoch':'TEXT','last_cache_touch_at':'REAL','last_route':"TEXT NOT NULL DEFAULT ''",
+                additions['sessions'] = {'busy_epoch':'TEXT','thread_id':'TEXT','last_cache_touch_at':'REAL','last_route':"TEXT NOT NULL DEFAULT ''",
                     'last_prompt_tokens':'INTEGER NOT NULL DEFAULT 0','last_cache_hit_ratio':'REAL NOT NULL DEFAULT 0','last_cache_api_mode':"TEXT NOT NULL DEFAULT ''"}
                 for table, new_columns in additions.items():
                     existing = {row[1] for row in self.connection.execute(f'PRAGMA table_info({table})')}
@@ -402,6 +402,10 @@ class Store:
         with self.atomic():
             self.connection.execute("INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                                     (key, str(value)))
+
+    def grant_count(self):
+        with self._lock:
+            return self.connection.execute("SELECT COUNT(*) FROM meta WHERE key LIKE 'grant:telegram:%'").fetchone()[0]
 
     def backend_reinject_state(self, occurrence_id):
         if not self.backend: return {}

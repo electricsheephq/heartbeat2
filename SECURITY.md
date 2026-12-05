@@ -43,10 +43,21 @@ These same disclosure and exception paragraphs appear in README and the manifest
 - The immutable session key comes from the invoking gateway, never from tool
   parameters. `/pulse` reads and changes only that session's items. Unknown IDs
   in another session do not reveal the note or permit mutation.
-- HeartBeat 2.0 is intended for messaging-gateway DMs. With default `dm_only=true`,
-  groups and unknown chat types are refused. Turning `dm_only=false` permits
-  recognized gateway groups; this is an opt-in exception, not tested live here.
-  CLI, TUI, Desktop, API server and cron arming are refused.
+- With the default `dm_only=true`, a Telegram grant covers one group or forum
+  topic, including General as a separate topic. A human sender on Hermes's
+  Telegram `group_allow_admin_from` list must send `/pulse allow here` or
+  `/pulse revoke here` through slash dispatch in that chat. Grant commands
+  are refused from bots, injected events, agents, DMs and app sessions.
+  Telegram's slash admission treats an admin's forwarded command as their own.
+  The grant records the admin role without retaining the sender's ID. A revoked
+  grant records the Telegram message ID to reject earlier commands and edits.
+- In a granted chat, people Hermes admits count as the owner for HeartBeat,
+  including when arming watchers or turning on own time and paid keep-warm
+  ([#312](https://github.com/electricsheephq/heartbeat2/issues/312)). Revocation
+  cancels pending and queued work and clears both opt-ins. An already-started
+  reply may finish. Telegram may reject a topic at delivery, in which case
+  Hermes can retry in the main chat. Turning `dm_only=false` permits recognized
+  gateway groups globally. CLI, API server and cron arming are refused.
 - Core consent is `plugins.entries.heartbeat2.allow_gateway_injection: true`,
   outside `settings`. Agent tools cannot write settings or specify destinations.
 - File probes may read configured local files; relative paths resolve against

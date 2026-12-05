@@ -87,6 +87,7 @@ class Wake:
     created_at: float = 0
     updated_at: float = 0
     version: int = 0
+    thread_id: str | None = None  # NULL for pre-grant wakes, "" for a known unthreaded route.
 
 
 @dataclass(frozen=True)
@@ -157,3 +158,4 @@ class Session:
     last_prompt_tokens: int = 0
     last_cache_hit_ratio: float = 0
     last_cache_api_mode: str = ""
+    thread_id: str | None = None  # NULL means unobserved, distinct from "".

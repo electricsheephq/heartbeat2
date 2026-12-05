@@ -11,7 +11,8 @@ from typing import Mapping, Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .clock import Clock, SystemClock
-from .model import Wake, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, KINDS, agent_authored
+from .model import Session, Wake, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, KINDS, agent_authored
+from .grants import dm_only_refuses
 from .schedule import parse_duration, quiet_end
 
 
@@ -426,14 +427,15 @@ class Policy:
                       active_count: int = 0, global_active_count: int = 0,
                       created_in: str = "human_turn", depth: int = 0,
                       children_created: int = 0, untrusted_payload: bool = False,
-                      registered_gateway: bool = False, parent_role: bool = False, backend: bool = False) -> Gate:
+                      registered_gateway: bool = False, parent_role: bool = False, backend: bool = False,
+                      store=None, session: Session | None = None) -> Gate:
         if not session_key or session_key == "default":
             return Gate(False, "missing_session")
         if (not platform or platform in NON_GATEWAY_PLATFORMS
                 or platform in LOCAL_SURFACES and not deliverable_platform(platform, backend=backend)
                 or not deliverable_platform(platform, backend=backend) and not registered_gateway):
             return Gate(False, "non_gateway", platform_refusal(platform))
-        if self.dm_only and chat_type != "dm":
+        if dm_only_refuses(store, self, session or Session(session_key, platform, chat_type)):
             return Gate(False, "dm_only")
         if not self.enabled:
             return Gate(False, "disabled")

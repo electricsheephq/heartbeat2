@@ -9,6 +9,7 @@ import re
 import uuid
 
 from .model import Session, reads_outside_text
+from .grants import destination_changed, observed_thread
 from . import governor, serving
 from .policy import LOCAL_SURFACES, is_keep_warm
 
@@ -448,13 +449,15 @@ class Intake:
         with s.atomic():
             identities=[dedupe] if isinstance(dedupe,str) else dedupe or []
             if any(s.get_meta('human:'+d) or s.get_meta('nonhuman:'+d) for d in identities): return
-            s.upsert_session(Session(key,platform=platform,chat_type=source.get('chat_type',''),chat_id=str(source.get('chat_id') or '')))
+            s.upsert_session(Session(key,platform=platform,chat_type=source.get('chat_type',''),
+                                     chat_id=str(source.get('chat_id') or ''),thread_id=source.get('thread_id')))
             old=s.get_session(key)
             now=e.clock.now()
             updates={'last_human_at':now,'last_activity_at':now,'episode_id':uuid.uuid4().hex,'unanswered_count':0}
             if platform: updates['platform']=platform
             if 'chat_type' in source: updates['chat_type']=source['chat_type'] or ''
             if 'chat_id' in source: updates['chat_id']=str(source['chat_id'] or '')
+            if 'thread_id' in source: updates['thread_id']=source['thread_id']
             s.cas_session(key,{f.name:getattr(old,f.name) for f in fields(Session) if f.name!='session_key'},**updates)
             for d in identities: s.set_meta('human:'+d,'1')
             s.set_meta('human_context:'+key,'1')
@@ -545,12 +548,16 @@ class Intake:
         # A busy-session /steer becomes an ORIGIN row that C counts; an idle one
         # becomes a plain turn with no ORIGIN, so A must count it.
         if STEER_COMMAND.match(text) and session and session.busy_since: return None
+        route={'chat_type':getattr(source,'chat_type',''),'chat_id':chat_id}
+        if hasattr(source,'thread_id'):
+            thread=observed_thread(platform,route['chat_type'],source.thread_id)
+            if thread is not None: route['thread_id']=thread
         if not session:
             stamp=f'pending_human:key:{key}' if resolved else f'pending_human:{platform}:{chat_id}'
-            self.engine.store.set_meta(stamp,
-                                       json.dumps({'mid':mid or None,'at':self.engine.clock.now()}))
+            pending={'mid':mid or None,'at':self.engine.clock.now()}
+            if 'thread_id' in route: pending['thread_id']=route['thread_id']
+            self.engine.store.set_meta(stamp,json.dumps(pending))
             return None
-        route={'chat_type':getattr(source,'chat_type',''),'chat_id':chat_id}
         self.count(key,mid,platform,route)
         return None
 
@@ -593,7 +600,8 @@ class Intake:
                 owner_seen=True
                 pending=json.loads(pending)
                 if 0<=e.clock.now()-pending['at']<=3600:
-                    self.count(key,pending.get('mid'),identity.platform)
+                    route={'thread_id':pending['thread_id']} if 'thread_id' in pending else None
+                    self.count(key,pending.get('mid'),identity.platform,route)
                 s.set_meta(stamp,'')
         secret=s.get_meta('marker_secret')
         require_tag=identity.chat_type!='dm'
@@ -688,6 +696,8 @@ class Intake:
                 # A marker is authoritative only for its original session.
                 if w is None or w.session_key!=key or o is None: return None
                 invalid=o.attempt!=attempt or o.state not in {'claimed','started'}
+                if o.state=='claimed' and destination_changed(w,session):
+                    invalid=True
                 if not invalid and w.armed_session_id and w.armed_session_id!=session_id:
                     tip=e.compression_tip(w.armed_session_id)
                     if self._continues(tip,session_id,session):

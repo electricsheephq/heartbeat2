@@ -233,6 +233,8 @@ def test_R3_R6_first_command_bound_identity(runtime,monkeypatch,ctype):
     if ctype=='dm':
         assert INJECTION_CONFIG in out
         assert e.store.get_session(bound['HERMES_SESSION_KEY']).last_human_at is None
+    elif ctype=='group':
+        assert out=='HeartBeat is off in this chat. The owner can allow it here with /pulse allow here.'
     else:assert 'DM' in out
 
 
