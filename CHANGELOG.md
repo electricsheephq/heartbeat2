@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.5.10 — 2026-12-05
+
+- **Telegram groups and topics can be allowed one at a time.** With `dm_only` on, an owner on Hermes's `group_allow_admin_from` list can send `/pulse allow here` in a group or topic. That turns `dm_only` off for that one chat or topic only.
+  - Members of an allowed chat can arm wakes and watchers through the agent. `/pulse` commands there follow Hermes's own slash-command access.
+  - `/pulse revoke here` stops the chat: pending work is cancelled, queued turns are fenced, and own time and keep-warm are turned off. A reply that has already started may finish.
+  - An edited or redelivered old `allow` cannot undo a newer `revoke`.
+  - Known limits:
+    - a forwarded `/pulse allow here` from an admin counts as theirs;
+    - app chats can't be allowed;
+    - after turning `dm_only` on, an older one-time wake in a group with per-person sessions waits for someone to write in that chat, and is skipped if it comes due first (#314).
+
+  (#97; PR #313)
+- **Lock diagnostics.** HeartBeat now logs which pulse.db writer holds the lock when a write is slow, and how long writes waited. A busy first tick after start is retried quietly instead of logged as a failure (#310; PR #311).
+
 ## 0.5.9 — 2026-12-05
 
 - In a group chat or topic, a wake that Hermes accepts three times but never starts now waits for the owner's next message in that chat instead of being dropped. HeartBeat sends one notice ("A wake is waiting for your next message in this chat; it runs right after."), and the wake runs right after the owner next writes there. Each wake is held at most once; if it stalls again after the release, it ends as before. DMs and app chats are unchanged (#227; PR #304).

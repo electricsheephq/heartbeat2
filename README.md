@@ -396,7 +396,7 @@ Keep `dm_only` on to permit one Telegram group or forum topic at a time. Add the
 
 A grant lets people admitted there arm wakes and watchers through the agent. HeartBeat treats them as the owner in that chat ([#312](https://github.com/electricsheephq/heartbeat2/issues/312)). With the group admin list set, Hermes limits `/pulse` commands, including turning on own time and paid keep-warm, to group admins unless the operator allows `pulse` for users. In a group without topics, `/pulse off` stops the sender's own items with the default per-person sessions. In a shared session it stops that shared session. `/pulse revoke here` takes the grant away for the whole chat, cancels pending work, fences queued turns and clears own time and keep-warm. An already-started reply may finish.
 
-Hermes treats an admin's forwarded command as typed by that admin. DMs and app chats can't grant. If the agent is busy, send the command again when it is idle. If Telegram rejects the topic when a wake is sent, Hermes may post it in the main chat. Telegram edit and reaction watchers require an unthreaded shared session.
+Hermes treats an admin's forwarded command as typed by that admin. After you turn `dm_only` on, an older one-time wake in a group with per-person sessions waits for someone to write in that chat, and is skipped if it comes due first; send any message there after allowing it (#314). DMs and app chats can't grant. If the agent is busy, send the command again when it is idle. If Telegram rejects the topic when a wake is sent, Hermes may post it in the main chat. Telegram edit and reaction watchers require an unthreaded shared session.
 
 ### Closed-window notices
 
