@@ -170,18 +170,26 @@ def in_write():
 
 def hermes_call(name):
     """Time a HeartBeat-to-Hermes call. One that starts inside a write and runs past the slow-write threshold logs
-    'heartbeat2 slow hermes <name> <s>s': a fixed name, never data. The call's own result or exception is untouched."""
+    'heartbeat2 slow hermes <name> <s>s': a fixed name, never data. The call's own result or exception is untouched.
+    Every timed call inside a write, slow or not, also adds to that write's Hermes time, which its slow-write line shows."""
     def wrap(fn):
         if isinstance(getattr(fn, '_hermes_call', None), str): return fn  # Already timed: never log one call twice.
         @wraps(fn)
         def timed(*args, **kwargs):
             if not in_write(): return fn(*args, **kwargs)
             started = time.monotonic()
+            # Only the outermost timed span adds to the write's Hermes time, so a nested one is never counted twice.
+            outermost = not getattr(_write_depth, 'timing', 0)
+            _write_depth.timing = getattr(_write_depth, 'timing', 0) + 1
             try:
                 return fn(*args, **kwargs)
             finally:
+                _write_depth.timing -= 1
                 try:
                     took = time.monotonic() - started
+                    if outermost:
+                        spent = _write_depth.spent
+                        spent[name] = spent.get(name, 0.0) + took
                     if took > Store.slow_write_threshold_s:
                         logging.getLogger('heartbeat2').info('heartbeat2 slow hermes %s %.3fs', name, took)
                 except Exception:
@@ -317,6 +325,8 @@ class Store:
                 if not nested:
                     acquired_at = time.monotonic()
                     _write_depth.n = getattr(_write_depth, 'n', 0) + 1
+                    if _write_depth.n == 1:
+                        _write_depth.spent = {}  # Hermes seconds by name, summed for this write.
                 try:
                     yield self
                 except BaseException:
@@ -353,7 +363,11 @@ class Store:
                         if wait_s > threshold:
                             log.info('heartbeat2 write wait %s %.3fs', caller, wait_s)
                         if slow_write:
-                            log.info('heartbeat2 slow write %s %.3fs', caller, hold_s)
+                            spent = getattr(_write_depth, 'spent', {})
+                            top = sorted(spent.items(), key=lambda item: (-item[1], item[0]))[:3]
+                            hermes = ''.join(f' {key}={seconds:.3f}s' for key, seconds in top)
+                            log.info('heartbeat2 slow write %s %.3fs hermes=%.3fs%s', caller, hold_s,
+                                     sum(spent.values()), hermes)
                 except Exception:  # Timing and logging must never change what the caller sees.
                     pass
         for callback in callbacks:

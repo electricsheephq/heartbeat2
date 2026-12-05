@@ -15,7 +15,9 @@ from test_engine import arm, engine, pending
 
 def write_log(message, kind):
     # Each part is <qualname>:<line>; '>' inside a qualname (<locals>, <lambda>) never follows a digit.
-    match = re.fullmatch(rf'heartbeat2 {kind} (\S+) (\d+\.\d{{3}})s', message)
+    # A slow write then sums its Hermes time and names at most the three largest parts.
+    hermes = r' hermes=\d+\.\d{3}s(?: [a-z_]+=\d+\.\d{3}s){0,3}' if kind == 'slow write' else ''
+    match = re.fullmatch(rf'heartbeat2 {kind} (\S+) (\d+\.\d{{3}})s{hermes}', message)
     assert match, message
     parts = re.split(r'(?<=\d)>', match.group(1))
     assert 1 <= len(parts) <= 3, parts
@@ -471,3 +473,96 @@ def test_busy_outside_first_tick_transaction_still_warns(engine, monkeypatch, ca
     assert caplog.records[0].exc_info[1] is error
     assert caplog.records[0].exc_info[2] is not None
     assert engine.store.get_meta('last_error') == 'OperationalError'
+
+
+def hermes_breakdown(caplog):
+    lines = [message for name, level, message in caplog.record_tuples
+             if name == 'heartbeat2' and level == logging.INFO and message.startswith('heartbeat2 slow write ')]
+    return [message.split(' hermes=', 1)[1] for message in lines]
+
+
+def test_slow_write_sums_hermes_time_below_the_threshold(engine, write_clock, caplog, monkeypatch):
+    monkeypatch.setattr(store_module.Store, 'slow_write_threshold_s', 1.0, raising=False)
+    store = engine.store
+
+    def slow(seconds):
+        def call():
+            write_clock.advance(seconds)
+        return call
+
+    config, estop = store_module.hermes_call('config')(slow(0.4)), store_module.hermes_call('estop')(slow(0.4))
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        with store.atomic():
+            config(); estop(); config()
+    assert hermes_lines(caplog) == []  # Each call is under the threshold: no per-call line.
+    assert hermes_breakdown(caplog) == ['1.200s config=0.800s estop=0.400s']
+    names, _, seconds = slow_writes(caplog)[0]
+    assert names[-1] == 'test_slow_write_sums_hermes_time_below_the_threshold'
+    assert seconds == '1.200'
+
+    caplog.clear()
+    calls = [store_module.hermes_call(name)(slow(0.3 + index / 10)) for index, name in
+             enumerate(['inject', 'lineage', 'note_file', 'queue_probe'])]
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        with store.atomic():
+            for call in calls: call()
+    # The sum keeps every name; the line shows only the three largest.
+    assert hermes_breakdown(caplog) == ['1.800s queue_probe=0.600s note_file=0.500s lineage=0.400s']
+
+
+def test_nested_hermes_time_is_counted_once(engine, write_clock, caplog):
+    store = engine.store
+    hooks = store_module.hermes_call('hooks')(lambda: write_clock.advance(0.3))
+
+    def inject():
+        write_clock.advance(0.2)
+        hooks()
+
+    inject = store_module.hermes_call('inject')(inject)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        with store.atomic():
+            inject()
+    assert hermes_breakdown(caplog) == ['0.500s inject=0.500s']
+    assert [message for _, message in hermes_lines(caplog)] == [
+        'heartbeat2 slow hermes hooks 0.300s', 'heartbeat2 slow hermes inject 0.500s']
+
+
+def test_hermes_time_outside_a_write_adds_nothing(engine, write_clock, caplog):
+    store = engine.store
+    config = store_module.hermes_call('config')(lambda: write_clock.advance(0.5))
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        with store.atomic():
+            config()  # Positive control: counted inside a write.
+        config()  # Outside any write.
+        with store.atomic():
+            write_clock.advance(0.5)  # A new write starts from zero.
+    assert hermes_breakdown(caplog) == ['0.500s config=0.500s', '0.000s']
+    assert [message for _, message in hermes_lines(caplog)] == ['heartbeat2 slow hermes config 0.500s']
+
+
+def test_raising_log_never_changes_a_timed_hermes_call(engine, write_clock, raising_log, caplog):
+    store = engine.store
+    result, error = object(), ValueError('hermes failed')
+    tried = []
+
+    def slow(value):
+        write_clock.advance(0.5)
+        if value is error: raise error
+        return value
+
+    timed = store_module.hermes_call('inject')(slow)
+    log = logging.getLogger('heartbeat2')
+    original = log.handle
+    log.handle = lambda record: (tried.append(record.getMessage()), original(record))[1]
+    try:
+        with store.atomic():
+            assert timed(result) is result
+            with pytest.raises(ValueError) as raised:
+                timed(error)
+            assert raised.value is error
+            store.set_meta('timed_write', 'value')
+    finally:
+        del log.handle
+
+    assert tried[:2] == ['heartbeat2 slow hermes inject 0.500s'] * 2  # The broken filter was reached.
+    assert store.get_meta('timed_write') == 'value'
