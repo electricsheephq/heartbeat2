@@ -882,14 +882,25 @@ class Store:
                 self._backfill_wake_threads(session)
             return inserted
 
+    def backfill_grant_threads(self, scope: str, session_key: str, thread_id: str):
+        """Record the proven invocation thread and repair legacy wakes in the granted scope."""
+        with self.atomic():
+            session = self.get_session(session_key) if session_key and session_key != 'default' else None
+            if session is not None and thread_unknown(session.thread_id):
+                if grant_scope(replace(session, thread_id=thread_id)) == scope:
+                    self.cas_session(session_key, {'thread_id': session.thread_id}, thread_id=thread_id)
+            for session in self.list_sessions():
+                if grant_scope(session) == scope:
+                    self._backfill_wake_threads(session)
+
     def _backfill_wake_threads(self, session: Session):
         if grant_scope(session) is None:
             return
         # A session key already identifies its Telegram topic. Leave known armed routes intact.
         self.connection.execute(
             "UPDATE wakes SET thread_id=?,updated_at=?,version=version+1 "
-            "WHERE session_key=? AND (thread_id IS NULL OR thread_id=?)",
-            (session.thread_id, self.clock.now(), session.session_key, UNKNOWN_THREAD))
+            "WHERE session_key=? AND chat_id=? AND (thread_id IS NULL OR thread_id=?)",
+            (session.thread_id, self.clock.now(), session.session_key, session.chat_id, UNKNOWN_THREAD))
 
     def cas_session(self, session_key: str, expected: dict, *, backfill_wake_threads: bool = False, **updates) -> bool:
         if not expected or not updates:

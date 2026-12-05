@@ -235,9 +235,13 @@ def test_first_thread_observation_backfills_only_unknown_wakes_in_session(rig, o
     assert e.store.get_wake(sibling.id).thread_id is None
 
 
-def test_dm_only_off_first_status_preserves_in_flight_file_probe(rig, tmp_path):
+@pytest.mark.parametrize('old_revoke', [False, True])
+def test_dm_only_off_first_status_preserves_in_flight_file_probe(rig, tmp_path, old_revoke):
     e = rig.engine
     e.policy = replace(e.policy, dm_only=False)
+    if old_revoke:
+        assert 'already off' in rig.send('revoke here')
+        e.clock.advance(1)
     key = rig.bind()
     e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
     path = tmp_path / 'watched.txt'
@@ -275,6 +279,104 @@ def test_dm_only_off_first_status_preserves_in_flight_file_probe(rig, tmp_path):
     assert current.thread_id is None
 
 
+def test_old_revoke_does_not_skip_probe_when_thread_observed_before_worker_start(rig, monkeypatch):
+    e = rig.engine
+    e.policy = replace(e.policy, dm_only=False)
+    assert 'already off' in rig.send('revoke here')
+    e.clock.advance(1)
+    key = rig.env['KEY']
+    assert e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    wake = rig.wake(kind='file', trigger_json={'check_every':60})
+    start_probe = e._start_probe
+
+    def observe_then_start(job):
+        assert 'HeartBeat 2.0:' in rig.status()
+        assert e.store.get_session(key).thread_id == '11'
+        return start_probe(job)
+
+    monkeypatch.setattr(e, '_start_probe', observe_then_start)
+    e.probe_runner = lambda _: {'fire':True}
+    e.probes()
+    assert (e.store.get_wake(wake.id).checks, len(e.store.list_occurrences(wake.id))) == (1, 1)
+
+
+def test_dm_only_off_human_intake_leaves_legacy_wake_unchanged(rig):
+    e = rig.engine
+    e.policy = replace(e.policy, dm_only=False)
+    key = rig.bind()
+    assert e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    wake = rig.wake(thread_id=None)
+
+    e.intake.human(key, 'telegram', {'chat_type':'group', 'chat_id':CHAT, 'thread_id':'11'})
+
+    assert e.store.get_session(key).thread_id == '11'
+    current = e.store.get_wake(wake.id)
+    assert (current.version, current.thread_id) == (wake.version, None)
+
+
+def test_thread_backfill_leaves_same_key_wake_in_another_chat_unchanged(rig):
+    e = rig.engine
+    key = rig.bind()
+    assert e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    local = rig.wake(thread_id=None)
+    foreign = rig.wake(chat_id='other', thread_id='none-observed')
+
+    e.intake.human(key, 'telegram', {'chat_type':'group', 'chat_id':CHAT, 'thread_id':'11'})
+
+    assert e.store.get_wake(local.id).thread_id == '11'
+    assert e.store.get_wake(foreign.id) == foreign
+
+
+@pytest.mark.parametrize('thread', [None, '11'], ids=['unthreaded', 'topic'])
+@pytest.mark.parametrize('grant_while_off', [False, True], ids=['grant-while-on', 'grant-while-off'])
+def test_grant_backfills_observed_scope_before_one_shot_dispatch(rig, thread, grant_while_off):
+    e = rig.engine
+    e.policy = replace(e.policy, dm_only=False)
+    route = {'thread':thread}
+    if thread is None:
+        route['key'] = f'agent:main:telegram:group:{CHAT}:62'
+    key = rig.bind(**route)
+    assert e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    wake = rig.wake(thread_id=None, next_due_at=e.clock.now()+60)
+    rig.status(**route)
+    assert e.store.get_session(key).thread_id == (thread or '')
+    assert e.store.get_wake(wake.id) == wake
+
+    other_wakes = []
+    for other in ({'thread':'12'}, {'thread':thread, 'chat':'other'}):
+        rig.status(**other)
+        other_wakes.append(rig.wake(thread_id=None, next_due_at=wake.next_due_at))
+    if not grant_while_off:
+        e.policy = replace(e.policy, dm_only=True)
+    assert 'now on' in rig.send(thread=thread)
+    e.policy = replace(e.policy, dm_only=True)
+
+    for other in other_wakes:
+        assert e.store.get_wake(other.id) == other
+    e.clock.advance(60)
+    e._time(e.store.get_wake(wake.id))
+    e.dispatch_pending()
+    assert [called_key for _, called_key in e.ctx.calls] == [key]
+    assert e.store.get_wake(wake.id).thread_id == (thread or '')
+
+
+def test_grant_observes_invoking_legacy_session_before_one_shot_dispatch(rig):
+    e = rig.engine
+    key = rig.bind()
+    assert e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    wake = rig.wake(thread_id='none-observed', next_due_at=e.clock.now()+60)
+    assert 'already off' in rig.send('revoke here')
+    assert e.store.get_session(key).thread_id is None
+    assert e.store.get_wake(wake.id) == wake
+
+    assert 'now on' in rig.send(mid=11)
+    e.clock.advance(60)
+    e._time(e.store.get_wake(wake.id))
+    e.dispatch_pending()
+    assert [called_key for _, called_key in e.ctx.calls] == [key]
+    assert (e.store.get_session(key).thread_id, e.store.get_wake(wake.id).thread_id) == ('11', '11')
+
+
 @pytest.mark.parametrize('observe_with', ['message', 'command'])
 def test_turning_dm_only_on_backfills_at_next_observation(rig, observe_with):
     e = rig.engine
@@ -287,7 +389,6 @@ def test_turning_dm_only_on_backfills_at_next_observation(rig, observe_with):
     armed_while_off = rig.arm()['wake']
     assert e.store.get_wake(wake.id) == wake
     assert armed_while_off['thread_id'] == '11'
-    assert 'now on' in rig.send()
     e.policy = replace(e.policy, dm_only=True)
     assert e.store.get_wake(wake.id) == wake
     if observe_with == 'message':
@@ -530,8 +631,10 @@ def test_probe_result_rechecks_dm_only_without_a_revoke_receipt(rig):
 
 
 @pytest.mark.parametrize('regrant', [False, True])
-def test_revoke_skips_waiting_probes_and_drops_started_results(rig, regrant):
+@pytest.mark.parametrize('dm_only', [True, False])
+def test_revoke_skips_waiting_probes_and_drops_started_results(rig, regrant, dm_only):
     e = rig.engine
+    e.policy = replace(e.policy, dm_only=dm_only)
     assert 'now on' in rig.send()
     rig.status()
     wakes = [rig.wake(kind='file', trigger_json={'check_every':60},

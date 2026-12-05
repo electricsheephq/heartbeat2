@@ -423,6 +423,9 @@ def _grant_command(runtime, action, proof, source):
             if source.chat_name: grant['title'] = source.chat_name
             if source.chat_topic: grant['topic'] = source.chat_topic
             store.set_meta(key, json.dumps(grant))
+            session_key = engine.chat_key(session_env('HERMES_SESSION_KEY'), engine.tool.chat_platform())
+            thread_id = observed_thread(source.platform.value, source.chat_type, source.thread_id)
+            store.backfill_grant_threads(scope, session_key, thread_id)
         else:
             store.set_meta(revoked, json.dumps({'at': engine.clock.now(), 'message_id': mid}))
             store.connection.execute('DELETE FROM meta WHERE key=?', (key,))

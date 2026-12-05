@@ -836,7 +836,7 @@ class Poller:
                     def prepare_probe(w=w):
                         interval=max(self.policy.probe_floor_seconds,parse_duration(w.trigger_json.get('check_every',self.policy.probe_floor_seconds)))
                         if s.cas_wake(w.id,'active',expected_version=w.version,next_due_at=now+interval):
-                            due.append((s.get_wake(w.id), self._watcher_revocation(session)))
+                            due.append((s.get_wake(w.id), self.clock.now()))
                     self.evaluate(w,prepare_probe)
         # U3 implements per-kind timeouts. Fixed four-worker pool never exceeds
         # four probe jobs; it does not hold SQLite across probe I/O.
@@ -847,23 +847,24 @@ class Poller:
             with ThreadPoolExecutor(max_workers=4,thread_name_prefix='pulse-probe') as pool:
                 results=list(pool.map(self._start_probe,due))
             with s.atomic():
-                for (original,revocation),result in zip(due,results):
-                    if self._watcher_revocation(s.get_session(original.session_key))!=revocation: continue
+                for (original,selected_at),result in zip(due,results):
+                    if self._watcher_revocation(s.get_session(original.session_key),selected_at): continue
                     self.evaluate(original,lambda original=original,result=result:self._probe_result(original,result))
 
     def _watcher_refused(self,w,session):
         return (session is None or destination_changed(self.policy,w,session)
                 or dm_only_refuses(self.store,self.policy,session) or dm_only_refuses(self.store,self.policy,w))
 
-    def _watcher_revocation(self,session):
+    def _watcher_revocation(self,session,selected_at):
         scope=grant_scope(session) if session else None
-        return self.store.get_meta('grant_revoked:'+scope) if scope else None
+        receipt=self.store.get_meta('grant_revoked:'+scope) if scope else None
+        return bool(receipt) and json.loads(receipt)['at']>=selected_at
 
     def _start_probe(self,job):
-        w,revocation=job
+        w,selected_at=job
         with self.store.atomic():
             session=self.store.get_session(w.session_key)
-            if self._watcher_refused(w,session) or self._watcher_revocation(session)!=revocation:
+            if self._watcher_refused(w,session) or self._watcher_revocation(session,selected_at):
                 return {'unavailable':True}
         return self._safe_probe(w)
 
