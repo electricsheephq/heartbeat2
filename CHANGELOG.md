@@ -9,10 +9,10 @@
   - Known limits:
     - a forwarded `/pulse allow here` from an admin counts as theirs;
     - app chats can't be allowed;
-    - after turning `dm_only` on, an older one-time wake in a group with per-person sessions waits for someone to write in that chat, and is skipped if it comes due first (#314).
+    - after turning `dm_only` on, an older one-time wake in a group with per-person sessions waits until the person whose session armed it writes in that chat again, and is skipped if it comes due first (#314).
 
   (#97; PR #313)
-- **Lock diagnostics.** HeartBeat now logs which pulse.db writer holds the lock when a write is slow, and how long writes waited. A busy first tick after start is retried quietly instead of logged as a failure (#310; PR #311).
+- **Lock diagnostics.** HeartBeat now logs which pulse.db writer holds the lock when a write is slow, and how long writes waited. A tick whose first write meets a busy database is deferred quietly instead of being logged as a failure (#310; PR #311).
 
 ## 0.5.9 — 2026-12-05
 
