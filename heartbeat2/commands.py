@@ -426,18 +426,19 @@ def _grant_command(runtime, action, proof, source):
         else:
             store.set_meta(revoked, json.dumps({'at': engine.clock.now(), 'message_id': mid}))
             store.connection.execute('DELETE FROM meta WHERE key=?', (key,))
-            sessions = {s.session_key for s in store.list_sessions()
-                        if grant_scope(s) == scope or
-                        (s.platform == 'telegram' and s.chat_type in TELEGRAM_GROUP_TYPES
-                         and s.chat_id == source.chat_id and thread_unknown(s.thread_id))}
+            def in_revoked_scope(route):
+                return (grant_scope(route) == scope or
+                        (route.platform == 'telegram' and route.chat_type in TELEGRAM_GROUP_TYPES
+                         and route.chat_id == source.chat_id and thread_unknown(route.thread_id)))
+
+            sessions = {s.session_key for s in store.list_sessions() if in_revoked_scope(s)}
             for session_key in sessions:
                 store.set_meta('own_time_on:' + session_key, '')
                 store.set_meta('own_time_off:' + session_key, '')
             pending = claimed = 0
             for wake in store.list_wakes():
+                if not in_revoked_scope(wake): continue
                 builtin = wake.trigger_json.get('own_time') or is_keep_warm(wake)
-                legacy_opt_in = builtin and thread_unknown(wake.thread_id) and wake.session_key in sessions
-                if grant_scope(wake) != scope and not legacy_opt_in: continue
                 if builtin and wake.status in {'active','proposed','paused'}:
                     store.cas_wake(wake.id,wake.status,expected_version=wake.version,
                                    status='cancelled',status_reason='chat_off')
@@ -516,10 +517,12 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if action not in {'run','test'} and not app_off and bound['platform'] and not deliverable_platform(bound['platform']):
                     return platform_refusal(bound['platform']) or 'Error: /pulse needs a known messaging-gateway or app session.'
                 if action not in {'run','test'} and deliverable_platform(bound['platform']):
-                    engine.store.upsert_session(Session(key,**bound,current_session_id=session_env('HERMES_SESSION_ID')))
+                    engine.store.upsert_session(Session(key,**bound,current_session_id=session_env('HERMES_SESSION_ID')),
+                                                backfill_wake_threads=engine.policy.dm_only)
                     session=engine.store.get_session(key)
                     if session is not None:
-                        engine.store.cas_session(key,{'platform':session.platform,'chat_type':session.chat_type,'chat_id':session.chat_id},**bound)
+                        engine.store.cas_session(key,{'platform':session.platform,'chat_type':session.chat_type,'chat_id':session.chat_id},
+                                                 backfill_wake_threads=engine.policy.dm_only,**bound)
                         session=engine.store.get_session(key)
                 if session is None and bound['platform']=='telegram' and bound['chat_type'] in TELEGRAM_GROUP_TYPES:
                     if dm_only_refuses(engine.store,engine.policy,Session(key,**bound)): return UNGRANTED

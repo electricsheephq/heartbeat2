@@ -235,6 +235,69 @@ def test_first_thread_observation_backfills_only_unknown_wakes_in_session(rig, o
     assert e.store.get_wake(sibling.id).thread_id is None
 
 
+def test_dm_only_off_first_status_preserves_in_flight_file_probe(rig, tmp_path):
+    e = rig.engine
+    e.policy = replace(e.policy, dm_only=False)
+    key = rig.bind()
+    e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    path = tmp_path / 'watched.txt'
+    path.write_text('before\n')
+    wake = rig.wake(kind='file', trigger_json={'path':str(path), 'check_every':60})
+    baseline = e.probe_runner(wake)['state']
+    assert e.store.cas_wake(wake.id, 'active', expected_version=wake.version, probe_state_json=baseline)
+    path.write_text('after\n')
+    started, release = threading.Event(), threading.Event()
+    probe_runner = e.probe_runner
+
+    def check(wake):
+        started.set()
+        if not release.wait(5):
+            return {'error':'fixture timed out'}
+        return probe_runner(wake)
+
+    e.probe_runner = check
+    worker = threading.Thread(target=e.probes)
+    worker.start()
+    try:
+        assert started.wait(5)
+        before_status = e.store.get_wake(wake.id)
+        assert 'HeartBeat 2.0:' in rig.status()
+        after_status = e.store.get_wake(wake.id)
+        assert e.store.get_session(key).thread_id == '11'
+    finally:
+        release.set()
+        worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    current = e.store.get_wake(wake.id)
+    assert (current.checks, len(e.store.list_occurrences(wake.id))) == (1, 1)
+    assert after_status == before_status
+    assert current.thread_id is None
+
+
+@pytest.mark.parametrize('observe_with', ['message', 'command'])
+def test_turning_dm_only_on_backfills_at_next_observation(rig, observe_with):
+    e = rig.engine
+    e.policy = replace(e.policy, dm_only=False)
+    key = rig.bind()
+    e.store.upsert_session(Session(key, 'telegram', 'group', CHAT, 'sid'))
+    wake = rig.wake(thread_id='none-observed')
+    rig.status()
+    assert e.store.get_session(key).thread_id == '11'
+    armed_while_off = rig.arm()['wake']
+    assert e.store.get_wake(wake.id) == wake
+    assert armed_while_off['thread_id'] == '11'
+    assert 'now on' in rig.send()
+    e.policy = replace(e.policy, dm_only=True)
+    assert e.store.get_wake(wake.id) == wake
+    if observe_with == 'message':
+        e.intake.human(key, 'telegram', {'chat_type':'group', 'chat_id':CHAT, 'thread_id':'11'})
+    else:
+        rig.status()
+    assert e.store.get_wake(wake.id).thread_id == '11'
+    assert e.store.get_wake(armed_while_off['id']).version == armed_while_off['version']
+
+
 @pytest.mark.parametrize('chat_type,dm_only', [('dm', True), ('group', False)])
 @pytest.mark.parametrize('thread_id', ['none-observed', '12'])
 def test_dispatch_ignores_armed_destination_without_a_grant(rig, chat_type, dm_only, thread_id):
@@ -385,6 +448,30 @@ def test_revoke_clears_opt_ins_pending_work_and_event_watcher(rig, legacy_thread
     assert not any(called_key in (key, legacy.session_key) for _, called_key in e.ctx.calls)
     assert all(w.status == 'cancelled' and not e.store.list_occurrences(w.id) for w in own_time_wakes)
     assert all(w.status=='cancelled' for w in e.store.list_wakes(key) if w.trigger_json.get('builtin'))
+
+
+@pytest.mark.parametrize('legacy_thread', [None, 'none-observed'])
+def test_revoke_cancels_pending_and_fences_queued_legacy_recurring_wake(rig, legacy_thread):
+    e = rig.engine
+    assert 'now on' in rig.send()
+    rig.status()
+    legacy = rig.wake(kind='every', thread_id=legacy_thread)
+    sibling = rig.wake(kind='every', thread_id='12')
+    other_chat = rig.wake(kind='every', chat_id='other', thread_id=legacy_thread)
+    for wake in (legacy, sibling, other_chat):
+        assert e.store.add_occurrence(wake.id, 'pending')
+    assert e.store.add_occurrence(legacy.id, 'queued')
+    assert e.store.claim(legacy.id, 'queued', epoch=e.epoch, pid=1)
+
+    receipt = rig.send('revoke here', mid=20)
+
+    assert 'Cancelled 1 pending occurrences and fenced 1 queued turns.' in receipt
+    for key in ('pending', 'queued'):
+        occurrence = e.store.get_occurrence(legacy.id, key)
+        assert (occurrence.state, occurrence.error, occurrence.force_silent) == ('superseded', 'grant_revoked', True)
+    assert e.store.get_wake(legacy.id).status == 'active'
+    for wake in (sibling, other_chat):
+        assert e.store.get_occurrence(wake.id, 'pending').state == 'pending'
 
 
 @pytest.mark.parametrize('revoke', [False, True])

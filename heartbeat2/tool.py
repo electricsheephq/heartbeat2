@@ -200,7 +200,8 @@ class Tool:
                     chat_id = session_env('HERMES_SESSION_CHAT_ID')
                     store.upsert_session(Session(key, platform=platform, chat_type=chat_type,
                         chat_id=chat_id, current_session_id=session_env('HERMES_SESSION_ID'),
-                        thread_id=observed_thread(platform,chat_type,session_env('HERMES_SESSION_THREAD_ID')) if chat_id else None))
+                        thread_id=observed_thread(platform,chat_type,session_env('HERMES_SESSION_THREAD_ID')) if chat_id else None),
+                        backfill_wake_threads=self.engine.policy.dm_only)
                 else:
                     updates = {}
                     if bound_platform == 'local' and s.platform != platform and not (platform == 'local' and s.platform in LOCAL_SURFACES):

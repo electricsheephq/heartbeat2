@@ -450,7 +450,8 @@ class Intake:
             identities=[dedupe] if isinstance(dedupe,str) else dedupe or []
             if any(s.get_meta('human:'+d) or s.get_meta('nonhuman:'+d) for d in identities): return
             s.upsert_session(Session(key,platform=platform,chat_type=source.get('chat_type',''),
-                                     chat_id=str(source.get('chat_id') or ''),thread_id=source.get('thread_id')))
+                                     chat_id=str(source.get('chat_id') or ''),thread_id=source.get('thread_id')),
+                             backfill_wake_threads=e.policy.dm_only)
             old=s.get_session(key)
             now=e.clock.now()
             updates={'last_human_at':now,'last_activity_at':now,'episode_id':uuid.uuid4().hex,'unanswered_count':0}
@@ -458,7 +459,8 @@ class Intake:
             if 'chat_type' in source: updates['chat_type']=source['chat_type'] or ''
             if 'chat_id' in source: updates['chat_id']=str(source['chat_id'] or '')
             if 'thread_id' in source: updates['thread_id']=source['thread_id']
-            s.cas_session(key,{f.name:getattr(old,f.name) for f in fields(Session) if f.name!='session_key'},**updates)
+            s.cas_session(key,{f.name:getattr(old,f.name) for f in fields(Session) if f.name!='session_key'},
+                          backfill_wake_threads=e.policy.dm_only,**updates)
             for d in identities: s.set_meta('human:'+d,'1')
             s.set_meta('human_context:'+key,'1')
             for o in s.list_occurrences(session_key=key,state='done'):
