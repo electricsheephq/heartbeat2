@@ -32,7 +32,8 @@ promised. Most of that work is silent. The agent speaks when it has something wo
 
 ## Next
 
-- Stabilization first: fixes and reliability for what already ships (#227, #260, #275).
+- Stabilization first: fixes and reliability for what already ships. The owned bugs #227 (HeartBeat side), #260 and #275
+  shipped in v0.5.9; #227 stays open for its Hermes half (upstream NousResearch/hermes-agent#157810).
 - Own time that keeps a thought across turns: the agent carries one chosen unfinished thread into its next own time and
   decides by judgement whether to keep it to itself, save it for the next conversation, or say it now, inside the owner's
   caps. Rest counts as a choice, not an empty run. It starts after review, with no fixed cadence.
