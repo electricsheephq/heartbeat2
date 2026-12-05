@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import random
+import sqlite3
 from threading import Lock
 import uuid
 
@@ -540,6 +541,7 @@ class Poller:
 
     def tick(self):
         if self.closed or not self.eligible(): return
+        first_transaction=False
         try:
             self.refresh()
             if not self.acquire():
@@ -548,6 +550,7 @@ class Poller:
                 return
             s,now=self.store,self.clock.now()
             self._tick_started_wall=now
+            first_transaction=True
             with s.atomic():
                 previous=float(s.get_meta('last_tick_at') or now)
                 s.set_meta('last_tick_at',str(now))
@@ -569,6 +572,7 @@ class Poller:
                 from .commands import resume_timed
                 resume_timed(self)
                 self.events()
+            first_transaction=False
             self._probing=True
             s.set_meta('probing_since',str(self.clock.now()))
             s.set_meta('probing_epoch',self.epoch)
@@ -592,6 +596,9 @@ class Poller:
             self.dispatch_pending()
             self.notifications.tick(self)
         except Exception as exc:
+            if first_transaction and isinstance(exc,sqlite3.OperationalError) and 'locked' in str(exc).lower():
+                self.log.info('heartbeat2 tick deferred: database busy')
+                return
             self.log.warning('heartbeat2 tick failed',exc_info=True)
             try: self.store.set_meta('last_error',type(exc).__name__)
             except Exception: pass

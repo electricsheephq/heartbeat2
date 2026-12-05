@@ -14,6 +14,7 @@ import logging
 from pathlib import Path
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from typing import Any
@@ -145,6 +146,15 @@ def _validate_wake(wake: Wake):
     _json(wake.probe_state_json, 16384)
 
 
+def _write_caller():
+    frame = sys._getframe(1)
+    while frame is not None:
+        if frame.f_globals.get('__name__') not in (__name__, 'contextlib'):
+            return frame.f_code.co_name
+        frame = frame.f_back
+    return '<unknown>'
+
+
 # Meta keys of the form '<prefix><occurrence id>' that gc removes with their occurrence (#54). Each is read only while its row
 # exists, except spend:, which a replayed turn's usage falls back from to the wake's class (gc already removed it before #54).
 # Keys that guard owner input against replay (human:, nonhuman:), and keys per wake, session or day, are never pruned here.
@@ -166,6 +176,8 @@ POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_
 
 
 class Store:
+    slow_write_threshold_s = 1.0
+
     def __init__(self, path: str | Path, clock: Clock, *, backend=False):
         self.path, self.clock = Path(path), clock
         self.backend = backend
@@ -256,33 +268,53 @@ class Store:
     def atomic(self):
         """Compose table writes atomically; nested calls use rollback savepoints."""
         callbacks = []
-        with self._lock:
-            nested = self.connection.in_transaction
-            checkpoint = len(self._after_commit)
-            self._savepoint += 1
-            name = f"pulse_{self._savepoint}"
-            self.connection.execute(f"SAVEPOINT {name}" if nested else "BEGIN IMMEDIATE")
-            try:
-                yield self
-            except BaseException:
-                del self._after_commit[checkpoint:]
-                if nested:
-                    self.connection.execute(f"ROLLBACK TO {name}")
-                    self.connection.execute(f"RELEASE {name}")
+        acquired_at = hold_s = None
+        try:
+            with self._lock:
+                nested = self.connection.in_transaction
+                checkpoint = len(self._after_commit)
+                self._savepoint += 1
+                name = f"pulse_{self._savepoint}"
+                if not nested:
+                    begin_at = time.monotonic()
+                self.connection.execute(f"SAVEPOINT {name}" if nested else "BEGIN IMMEDIATE")
+                if not nested:
+                    acquired_at = time.monotonic()
+                try:
+                    yield self
+                except BaseException:
+                    del self._after_commit[checkpoint:]
+                    if nested:
+                        self.connection.execute(f"ROLLBACK TO {name}")
+                        self.connection.execute(f"RELEASE {name}")
+                    else:
+                        self.connection.rollback()
+                        hold_s = time.monotonic() - acquired_at
+                    raise
                 else:
-                    self.connection.rollback()
-                raise
-            else:
-                if nested:
-                    self.connection.execute(f"RELEASE {name}")
-                else:
-                    try:
-                        self.connection.commit()
-                    except BaseException:
-                        # A failed commit leaves nothing committed: its after-commit work must never run later.
-                        del self._after_commit[checkpoint:]
-                        raise
-                    callbacks, self._after_commit = self._after_commit, []
+                    if nested:
+                        self.connection.execute(f"RELEASE {name}")
+                    else:
+                        try:
+                            self.connection.commit()
+                        except BaseException:
+                            # A failed commit leaves nothing committed: its after-commit work must never run later.
+                            del self._after_commit[checkpoint:]
+                            raise
+                        hold_s = time.monotonic() - acquired_at
+                        callbacks, self._after_commit = self._after_commit, []
+        finally:
+            if acquired_at is not None:
+                threshold = self.slow_write_threshold_s
+                wait_s = acquired_at - begin_at
+                slow_write = hold_s is not None and hold_s > threshold
+                if wait_s > threshold or slow_write:
+                    caller = _write_caller()
+                    log = logging.getLogger('heartbeat2')
+                    if wait_s > threshold:
+                        log.info('heartbeat2 write wait %s %.3fs', caller, wait_s)
+                    if slow_write:
+                        log.info('heartbeat2 slow write %s %.3fs', caller, hold_s)
         for callback in callbacks:
             try: callback()
             except Exception:  # Display-only work after a commit must never fail the committed caller.
