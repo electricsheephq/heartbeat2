@@ -8,6 +8,7 @@ No operation starts threads, reads a Hermes profile, or calls a network service.
 from contextlib import contextmanager
 from dataclasses import fields, replace, asdict
 from datetime import datetime, timedelta
+from functools import wraps
 import hashlib
 import json
 import logging
@@ -159,6 +160,37 @@ def _write_caller():
     return '>'.join(reversed(chain)) or '<unknown>'
 
 
+_write_depth = threading.local()  # Outermost atomic() transactions open on this thread.
+
+
+def in_write():
+    """Whether this thread is inside a write transaction (an outermost atomic() and anything nested in it)."""
+    return getattr(_write_depth, 'n', 0) > 0
+
+
+def hermes_call(name):
+    """Time a HeartBeat-to-Hermes call. One that starts inside a write and runs past the slow-write threshold logs
+    'heartbeat2 slow hermes <name> <s>s': a fixed name, never data. The call's own result or exception is untouched."""
+    def wrap(fn):
+        if isinstance(getattr(fn, '_hermes_call', None), str): return fn  # Already timed: never log one call twice.
+        @wraps(fn)
+        def timed(*args, **kwargs):
+            if not in_write(): return fn(*args, **kwargs)
+            started = time.monotonic()
+            try:
+                return fn(*args, **kwargs)
+            finally:
+                try:
+                    took = time.monotonic() - started
+                    if took > Store.slow_write_threshold_s:
+                        logging.getLogger('heartbeat2').info('heartbeat2 slow hermes %s %.3fs', name, took)
+                except Exception:
+                    pass
+        timed._hermes_call = name
+        return timed
+    return wrap
+
+
 # Meta keys of the form '<prefix><occurrence id>' that gc removes with their occurrence (#54). Each is read only while its row
 # exists, except spend:, which a replayed turn's usage falls back from to the wake's class (gc already removed it before #54).
 # Keys that guard owner input against replay (human:, nonhuman:), and keys per wake, session or day, are never pruned here.
@@ -284,6 +316,7 @@ class Store:
                 self.connection.execute(f"SAVEPOINT {name}" if nested else "BEGIN IMMEDIATE")
                 if not nested:
                     acquired_at = time.monotonic()
+                    _write_depth.n = getattr(_write_depth, 'n', 0) + 1
                 try:
                     yield self
                 except BaseException:
@@ -309,16 +342,20 @@ class Store:
                         callbacks, self._after_commit = self._after_commit, []
         finally:
             if acquired_at is not None:
-                threshold = self.slow_write_threshold_s
-                wait_s = acquired_at - begin_at
-                slow_write = hold_s is not None and hold_s > threshold
-                if wait_s > threshold or slow_write:
-                    caller = _write_caller()
-                    log = logging.getLogger('heartbeat2')
-                    if wait_s > threshold:
-                        log.info('heartbeat2 write wait %s %.3fs', caller, wait_s)
-                    if slow_write:
-                        log.info('heartbeat2 slow write %s %.3fs', caller, hold_s)
+                _write_depth.n -= 1
+                try:
+                    threshold = self.slow_write_threshold_s
+                    wait_s = acquired_at - begin_at
+                    slow_write = hold_s is not None and hold_s > threshold
+                    if wait_s > threshold or slow_write:
+                        caller = _write_caller()
+                        log = logging.getLogger('heartbeat2')
+                        if wait_s > threshold:
+                            log.info('heartbeat2 write wait %s %.3fs', caller, wait_s)
+                        if slow_write:
+                            log.info('heartbeat2 slow write %s %.3fs', caller, hold_s)
+                except Exception:  # Timing and logging must never change what the caller sees.
+                    pass
         for callback in callbacks:
             try: callback()
             except Exception:  # Display-only work after a commit must never fail the committed caller.

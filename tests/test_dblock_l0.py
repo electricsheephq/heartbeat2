@@ -267,3 +267,207 @@ def test_backend_non_holder_busy_logs_info(engine, monkeypatch, caplog):
     assert acks == [True]
     assert caplog.record_tuples == [('heartbeat2', logging.INFO, 'heartbeat2 tick deferred: database busy')]
     assert caplog.records[0].exc_info is None
+
+
+class RaisingFilter(logging.Filter):
+    def __init__(self, error):
+        super().__init__()
+        self.error = error
+
+    def filter(self, record):
+        raise self.error('broken log filter')
+
+
+@pytest.fixture(params=[LookupError, RecursionError], ids=['filter_error', 'recursion_error'])
+def raising_log(request, caplog):
+    log = logging.getLogger('heartbeat2')
+    raising = RaisingFilter(request.param)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        log.addFilter(raising)
+        try:
+            yield
+        finally:
+            log.removeFilter(raising)
+
+
+def test_raising_log_never_reaches_a_committed_caller(engine, write_clock, raising_log):
+    store = engine.store
+    ran = []
+    with store.atomic():
+        store.set_meta('timed_write', 'value')
+        store.after_commit(lambda: ran.append('after commit'))
+        write_clock.advance(0.5)
+
+    assert ran == ['after commit']
+    assert store.get_meta('timed_write') == 'value'
+
+
+def test_raising_log_keeps_the_body_exception(engine, write_clock, raising_log):
+    store = engine.store
+    with pytest.raises(ValueError, match='body'):
+        with store.atomic():
+            store.set_meta('timed_write', 'value')
+            write_clock.advance(0.5)
+            raise ValueError('body')
+
+    assert store.get_meta('timed_write') is None
+
+
+def hermes_lines(caplog):
+    return [(index, message) for index, (name, level, message) in enumerate(caplog.record_tuples)
+            if name == 'heartbeat2' and level == logging.INFO and message.startswith('heartbeat2 slow hermes ')]
+
+
+def slow_write_index(caplog):
+    indexes = [index for index, (name, level, message) in enumerate(caplog.record_tuples)
+               if name == 'heartbeat2' and level == logging.INFO and message.startswith('heartbeat2 slow write ')]
+    assert len(indexes) == 1, caplog.record_tuples
+    return indexes[0]
+
+
+def test_slow_inject_inside_dispatch_is_named(engine, write_clock, caplog, monkeypatch):
+    w = arm(engine)
+    pending(engine, w)
+    inject = engine.ctx.inject_message
+
+    def slow_inject(content, *, session_key):
+        write_clock.advance(0.5)
+        return inject(content, session_key=session_key)
+
+    monkeypatch.setattr(engine.ctx, 'inject_message', slow_inject)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        engine.tick()
+
+    assert len(engine.ctx.calls) == 1
+    lines = hermes_lines(caplog)
+    assert [message for _, message in lines] == ['heartbeat2 slow hermes inject 0.500s']
+    write = slow_write_index(caplog)
+    assert lines[0][0] < write
+    names, _, seconds = slow_writes(caplog)[0]
+    assert names == ['Poller.tick', 'Poller.dispatch_pending', 'Poller.evaluate']
+    assert seconds == '0.500'
+
+
+def test_slow_config_read_inside_dispatch_is_named(engine, write_clock, caplog, monkeypatch):
+    w = arm(engine)
+    pending(engine, w)
+
+    def slow_allowed():
+        write_clock.advance(0.5)
+        return True
+
+    monkeypatch.setattr(engine.ctx, '_gateway_injection_allowed', slow_allowed)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        engine.tick()
+
+    assert len(engine.ctx.calls) == 1
+    lines = hermes_lines(caplog)
+    assert lines and {message for _, message in lines} == {'heartbeat2 slow hermes config 0.500s'}
+    names = [names for names, _, _ in slow_writes(caplog)]
+    assert ['Poller.tick', 'Poller.dispatch_pending', 'Poller.evaluate'] in names
+
+
+def test_slow_estop_inside_tick_is_named(engine, write_clock, caplog):
+    from heartbeat2.poller import Poller
+
+    def slow_paused():
+        write_clock.advance(0.5)
+        return False
+
+    with closing(Poller(engine.ctx, engine.store, engine.policy, engine.clock, paused=slow_paused,
+                        jitter=lambda: 0, compression_tip=lambda sid: sid)) as poller:
+        with caplog.at_level(logging.INFO, logger='heartbeat2'):
+            poller.tick()
+
+    lines = hermes_lines(caplog)
+    assert [message for _, message in lines] == ['heartbeat2 slow hermes estop 0.500s']
+    write = slow_write_index(caplog)
+    assert lines[0][0] < write
+    names, _, seconds = slow_writes(caplog)[0]
+    assert names[-1] == 'Poller.tick'
+    assert seconds == '0.500'
+
+
+def test_hermes_timing_needs_a_write_and_a_slow_call(engine, write_clock, caplog, monkeypatch):
+    store = engine.store
+    delay = [0.5]
+
+    def allowed():
+        write_clock.advance(delay[0])
+        return True
+
+    monkeypatch.setattr(engine.ctx, '_gateway_injection_allowed', allowed)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        with store.atomic():
+            assert engine.injection_allowed() is True  # Positive control: slow, inside a write.
+        assert [message for _, message in hermes_lines(caplog)] == ['heartbeat2 slow hermes config 0.500s']
+        caplog.clear()
+
+        assert engine.injection_allowed() is True  # The same slow call outside any transaction.
+        delay[0] = 0.0
+        with store.atomic():
+            assert engine.injection_allowed() is True  # A fast call inside a write.
+    assert caplog.record_tuples == []
+
+
+def test_hermes_call_keeps_result_and_exception(engine, write_clock, caplog):
+    store = engine.store
+    result, error = object(), LookupError('hermes failed')
+
+    def slow(value):
+        write_clock.advance(0.5)
+        if value is error: raise error
+        return value
+
+    timed = store_module.hermes_call('inject')(slow)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        with pytest.raises(LookupError) as raised:
+            with store.atomic():
+                assert timed(result) is result
+                timed(error)
+    assert raised.value is error
+    assert [message for _, message in hermes_lines(caplog)] == ['heartbeat2 slow hermes inject 0.500s'] * 2
+
+
+def test_nested_atomic_counts_as_inside_a_write(engine, write_clock, caplog):
+    from heartbeat2.poller import Poller
+    store = engine.store
+
+    def slow_paused():
+        write_clock.advance(0.5)
+        return False
+
+    with closing(Poller(engine.ctx, store, engine.policy, engine.clock, paused=slow_paused,
+                        jitter=lambda: 0, compression_tip=lambda sid: sid)) as poller:
+        again = Poller(engine.ctx, store, engine.policy, engine.clock, paused=poller.paused)
+        with closing(again):
+            assert again.paused is poller.paused  # Already timed: one call logs once.
+        assert not store_module.in_write()
+        with caplog.at_level(logging.INFO, logger='heartbeat2'):
+            with store.atomic():
+                with store.atomic():
+                    assert store_module.in_write()
+                    assert poller.paused() is False
+                assert store_module.in_write()
+        assert not store_module.in_write()
+
+    assert [message for _, message in hermes_lines(caplog)] == ['heartbeat2 slow hermes estop 0.500s']
+
+
+@pytest.mark.parametrize('method', ['keep_warm', 'dispatch_pending', 'refresh'])
+@pytest.mark.parametrize('code', [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED], ids=['busy', 'locked'])
+def test_busy_outside_first_tick_transaction_still_warns(engine, monkeypatch, caplog, method, code):
+    error = busy_error(code)
+
+    def fail():
+        raise error
+
+    assert engine.acquire()
+    monkeypatch.setattr(engine, method, fail)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        engine.tick()
+
+    assert caplog.record_tuples == [('heartbeat2', logging.WARNING, 'heartbeat2 tick failed')]
+    assert caplog.records[0].exc_info[1] is error
+    assert caplog.records[0].exc_info[2] is not None
+    assert engine.store.get_meta('last_error') == 'OperationalError'
