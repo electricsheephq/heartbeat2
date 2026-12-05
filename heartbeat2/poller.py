@@ -546,6 +546,7 @@ class Poller:
             self.refresh()
             if not self.acquire():
                 if self.store.backend and self.eligible() and self.policy.enabled and not self.paused():
+                    first_transaction=True  # The non-holder's only transaction.
                     with self.store.atomic(): self.acks(own_only=True)
                 return
             s,now=self.store,self.clock.now()
@@ -596,7 +597,8 @@ class Poller:
             self.dispatch_pending()
             self.notifications.tick(self)
         except Exception as exc:
-            if first_transaction and isinstance(exc,sqlite3.OperationalError) and 'locked' in str(exc).lower():
+            if (first_transaction and isinstance(exc,sqlite3.OperationalError)
+                    and (getattr(exc,'sqlite_errorcode',0)&0xff) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):
                 self.log.info('heartbeat2 tick deferred: database busy')
                 return
             self.log.warning('heartbeat2 tick failed',exc_info=True)

@@ -147,12 +147,16 @@ def _validate_wake(wake: Wake):
 
 
 def _write_caller():
+    # Up to three frames outside this module, outermost first ('Poller.tick:596>Poller.evaluate:534'): names and
+    # line numbers only, never data, and no spaces, so log readers can take the label as one token.
+    chain = []
     frame = sys._getframe(1)
-    while frame is not None:
+    while frame is not None and len(chain) < 3:
         if frame.f_globals.get('__name__') not in (__name__, 'contextlib'):
-            return frame.f_code.co_name
+            code = frame.f_code
+            chain.append(f"{getattr(code, 'co_qualname', code.co_name)}:{frame.f_lineno}")
         frame = frame.f_back
-    return '<unknown>'
+    return '>'.join(reversed(chain)) or '<unknown>'
 
 
 # Meta keys of the form '<prefix><occurrence id>' that gc removes with their occurrence (#54). Each is read only while its row
