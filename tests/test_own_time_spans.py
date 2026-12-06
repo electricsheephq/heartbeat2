@@ -9,6 +9,7 @@ import yaml
 
 from heartbeat2 import commands, governor
 from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX, Intake, limits_fingerprint
+from heartbeat2.model import RUN_KEY_PREFIX, span_next_due
 from heartbeat2.policy import Policy
 from heartbeat2.schedule import local_day
 from conftest import clear_gateway_turn_registry
@@ -96,11 +97,24 @@ def test_open_requires_current_chat_owner_or_valid_own_time_flight(engine, monke
     assert not e.store.span_list(KEY)
 
 
-def test_open_inside_own_time_does_not_count_parent_or_create_a_wake(engine):
+def test_internal_notification_cannot_open_span_with_chat_owner_evidence(engine):
+    e = engine
+    own(e)
+    text = 'Internal notification'
+    owner(e, text, history=[{'role': 'user', 'content': text, 'display_kind': 'internal_notification'}])
+    assert e.intake.owner_turns['sid'] == 'owner-turn'
+    assert e.tool.handle({'action': 'span'}, session_id='sid').get('error') == 'not_owner_turn'
+    assert not e.store.span_list(KEY)
+
+
+@pytest.mark.parametrize('display_kind', [None, 'internal_notification'])
+def test_open_inside_own_time_does_not_count_parent_or_create_a_wake(engine, display_kind):
     e = engine
     w = own(e)
     e.dispatch(pending(e, w, 'regular'))
-    start(e)
+    text = e.ctx.calls[-1][0]
+    e.intake.pre_llm_call(session_id='sid', turn_id='turn', user_message=text, platform='telegram',
+                          conversation_history=[{'role': 'user', 'content': text, 'display_kind': display_kind}])
     result = e.tool.handle({'action': 'span'}, session_id='sid')
     assert result.get('ok'), result
     span, = e.store.span_list(KEY)
@@ -112,6 +126,21 @@ def test_open_inside_own_time_does_not_count_parent_or_create_a_wake(engine):
     start(e)
     end(e)
     assert e.store.span_turns_used(rows(e, span)) == 1
+
+
+def test_open_span_preserves_queued_owner_run(engine, monkeypatch):
+    e = engine
+    wake = own(e)
+    # /pulse run refuses built-in wakes. Queue through the command on an own-time fixture
+    # with that flag off to exercise preservation without changing command eligibility.
+    e.store.cas_wake(wake.id, 'active', trigger_json={**wake.trigger_json, 'builtin': False})
+    assert command(e, monkeypatch, f'run {wake.id}').startswith('Queued ')
+    queued, = e.store.list_occurrences(wake.id, state='pending')
+    assert queued.dedupe_key.startswith(RUN_KEY_PREFIX)
+    regular = pending(e, wake, 't:regular')
+    open_span(e)
+    assert e.store.get_occurrence(wake.id, regular.dedupe_key).state == 'superseded'
+    assert e.store.get_occurrence(wake.id, queued.dedupe_key) == queued
 
 
 @pytest.mark.parametrize('case,expected', [
@@ -269,6 +298,35 @@ def test_span_gap_applies_owner_limits_but_not_governor_backoff(engine, setting,
     assert len(rows(e, span)) == 2 and rows(e, span)[-1].state == 'claimed'
 
 
+@pytest.mark.parametrize('already_pending', [False, True])
+def test_raised_minimum_interval_applies_to_next_span_turn(engine, already_pending):
+    e = engine
+    own(e, hours=2)
+    span, _ = open_span(e)
+    e.tick()
+    start(e)
+    end(e)
+    e.clock.advance(15 * 60)
+    if already_pending:
+        session(e, busy_since=e.clock.now(), busy_epoch=e.epoch)
+        e.tick()
+        assert rows(e, span)[-1].state == 'pending'
+        session(e, busy_since=None, busy_epoch=None)
+    e.policy = replace(e.policy, min_interval_minutes=30)
+    e.tick()
+    assert len(e.ctx.calls) == 1
+    assert len(rows(e, span)) == (2 if already_pending else 1)
+    clamped = e.store.span_get(span.id)
+    assert (clamped.gap_s, clamped.turns_max) == (30 * 60, 2)
+    e.policy = replace(e.policy, min_interval_minutes=10)
+    e.clock.advance(15 * 60 - 1)
+    e.tick()
+    assert len(e.ctx.calls) == 1 and e.store.span_get(span.id).gap_s == 30 * 60
+    e.clock.advance(1)
+    e.tick()
+    assert len(e.ctx.calls) == 2 and rows(e, span)[-1].state == 'claimed'
+
+
 @pytest.mark.parametrize('gate', ['daily_model_cap', 'daily_cost_cap'])
 def test_caps_drop_without_reusing_a_slot(engine, gate):
     e = engine
@@ -347,7 +405,7 @@ def test_tick_closes_pending_spans(engine, condition, reason):
     closed, = e.store.span_list(KEY)
     assert closed.close_reason == reason and closed.closed_at == e.clock.now()
     o, = rows(e, span)
-    assert (o.state, o.error) == (('cancelled', 'span_ended') if condition == 'window' else ('superseded', 'span_closed'))
+    assert (o.state, o.error) == ('superseded', 'span_ended' if condition == 'window' else 'span_closed')
     assert not e.ctx.calls
     wake = e.store.get_wake(w.id)
     assert wake.next_due_at >= closed.closed_at + wake.eff_interval_s
@@ -409,10 +467,30 @@ def test_refund_after_span_close_is_terminal_and_releases_claim(engine, monkeypa
     assert 'ended' in command(e, monkeypatch, 'span end').lower()
     assert e.refund_claimed(rows(e, span)[0], 'test_refund')
     o, = rows(e, span)
-    assert (o.state, o.error, o.claimed_at) == ('cancelled', 'span_closed', None)
+    assert (o.state, o.error, o.claimed_at) == ('superseded', 'span_closed', None)
     assert e.daily(KEY)['model_turns'] == 0
     e.dispatch_pending()
     assert not e.ctx.calls
+
+
+@pytest.mark.parametrize('close_path', ['refund', 'ends_at'])
+def test_closed_span_occurrence_states_are_known_to_v0510(engine, monkeypatch, close_path):
+    e = engine
+    own(e)
+    span, _ = open_span(e, minutes=5, turns=1)
+    e.spans()
+    if close_path == 'refund':
+        o, = rows(e, span)
+        assert e.store.claim(o.wake_id, o.dedupe_key, epoch=e.epoch, pid=1)
+        assert 'ended' in command(e, monkeypatch, 'span end').lower()
+        assert e.refund_claimed(rows(e, span)[0], 'test_refund')
+    else:
+        e.clock.advance(5 * 60)
+        e.tick()
+    assert {o.state for o in e.store.list_occurrences(session_key=KEY)} <= {
+        'done', 'skipped', 'missed', 'dead', 'interrupted', 'orphaned', 'superseded',
+        'pending', 'claimed', 'started',
+    }
 
 
 def test_regular_claim_refunded_after_span_open_cannot_return_to_queue(engine):
@@ -465,6 +543,33 @@ def test_restart_replay_does_not_consume_a_second_span_turn(engine):
     assert e.tool.handle({'action': 'span'}, session_id='sid')['error'] == 'not_owner_turn'
     assert e.daily(KEY)['model_turns'] == before + 1
     assert e.store.span_turns_used(rows(e, span)) == 1
+
+
+def test_refunded_span_turn_recharged_on_restart_replay(engine):
+    e = engine
+    wake = own(e)
+    span, _ = open_span(e, turns=1)
+    e.tick()
+    start(e)
+    o, = rows(e, span)
+    assert o.api_calls == 0
+    e.intake.api_request_error(session_id='sid', turn_id='turn', status_code=503)
+    assert e.interrupt(o, 'restart')
+    assert e.store.span_turns_used(rows(e, span)) == e.daily(KEY)['model_turns'] == 0
+    clear_gateway_turn_registry()
+    e.intake = Intake(e)
+    replay(e, wake, o)
+    replay(e, wake, o)
+    assert e.intake.flights['sid'].replay and e.daily(KEY)['model_turns'] == 1
+    e.intake.post_api_request(session_id='sid', turn_id='resumed', usage={})
+    e.intake.on_session_end(session_id='sid', turn_id='resumed', completed=True)
+    e.clock.advance(span.gap_s)
+    e.tick()
+    assert e.daily(KEY)['model_turns'] == 1
+    assert [row.dedupe_key for row in rows(e, span)] == [o.dedupe_key]
+    assert e.store.span_turns_used(rows(e, span)) == 1
+    assert e.store.span_get(span.id).close_reason == 'turns_used'
+    assert e.store.get_meta('model_refunded:' + o.id) is None
 
 
 def test_turn_finishing_after_close_cannot_advance_regular_schedule(engine, monkeypatch):
@@ -533,7 +638,8 @@ def test_revoke_closes_spans_in_grant_scope_and_preserves_sibling(rig):
     assert e.store.span_list(spans[1].session_key)[0].closed_at is None
 
 
-@pytest.mark.parametrize('case', ['root_survives', 'child_span_only', 'younger_wake_survives', 'no_active_wake'])
+@pytest.mark.parametrize('case', ['root_survives', 'child_span_only', 'child_short_span',
+                                  'younger_wake_survives', 'no_active_wake'])
 def test_fold_closes_younger_span_and_rebinds_survivor(engine, monkeypatch, case):
     e = engine
     root_wake = own(e)
@@ -553,7 +659,8 @@ def test_fold_closes_younger_span_and_rebinds_survivor(engine, monkeypatch, case
     monkeypatch.setattr(e.tool, 'session_key_fn', lambda: child)
     e.intake.bindings['child-sid'] = child
     e.intake.turns['child-sid'] = e.intake.owner_turns['child-sid'] = 'child-turn'
-    assert e.tool.handle({'action': 'span'}, session_id='child-sid').get('ok')
+    args = {'minutes': 10, 'turns': 1} if case == 'child_short_span' else {}
+    assert e.tool.handle({'action': 'span', **args}, session_id='child-sid').get('ok')
     child_span, = e.store.span_list(child)
     e.spans()
     if case == 'no_active_wake': e.store.cas_wake(child_wake.id, 'active', status='paused')
@@ -575,6 +682,21 @@ def test_fold_closes_younger_span_and_rebinds_survivor(engine, monkeypatch, case
             e.spans()
             assert [o.wake_id for o in rows(e, survivor)] == [child_wake.id, root_wake.id]
             assert rows(e, survivor)[-1].dedupe_key == f'span:{survivor.id}:2'
+        elif case == 'child_short_span':
+            assert len(rows(e, survivor)) == 2, 'The surviving span needs a replacement row immediately'
+            old, replacement = rows(e, survivor)
+            assert (old.state, old.error) == ('superseded', 'folded_own_time')
+            assert span_next_due(survivor, [old]) == survivor.opened_at
+            assert (replacement.wake_id, replacement.dedupe_key, replacement.state) == (
+                root_wake.id, f'span:{survivor.id}:2', 'pending',
+            )
+            monkeypatch.setattr(e.tool, 'session_key_fn', lambda: KEY)
+            e.tick()
+            text, key = e.ctx.calls[-1]
+            assert key == KEY
+            e.intake.pre_llm_call(session_id='sid', turn_id='turn', user_message=text, platform='desktop')
+            assert rows(e, survivor)[-1].state == 'started'
+            assert e.store.span_turns_used(rows(e, survivor)) == 1
         else:
             e.store.span_close(survivor, 'owner_ended')
             monkeypatch.setattr(e.tool, 'session_key_fn', lambda: KEY)

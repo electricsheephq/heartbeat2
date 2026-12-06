@@ -171,6 +171,8 @@ Optional: set **Own time** (`own_time_hours`, for example 6) to give the agent r
 
 Once own time is active, ask the agent for an **own-time span**, or let it open one during its own-time turn. By default a span lasts up to an hour with at most four turns, at least 15 minutes apart. It uses the same wake and counts against your daily turn and priced-spend limits. The opening receipt reports any limits that shortened the request. HeartBeat leaves room for later wakes when a span opens. Follow-ups the agent creates during the span use the usual budgets, so they can still use that room. Ordinary own-time scheduling resumes after the span closes. Resting still uses a model turn and appears in the ledger. An own-time `no_change` does not build an idle streak, and low activity alone does not pause own time.
 
+A lowered span limit applies from the next turn. A turn already handed to Hermes may still run.
+
 All other settings are in **Settings ▸ Plugins** in Hermes Desktop or in `config.yaml`.
 At start a rejected setting falls back to its default; on a live change it keeps
 its last good value, and your other changes still apply. `/pulse status` and

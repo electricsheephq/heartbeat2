@@ -1246,19 +1246,19 @@ class Poller:
                 s.span_close(span, reason)
                 continue
             ends_at=min(span.ends_at, span.opened_at+p.own_time_span_minutes*60)
+            gap=max(span.gap_s, p.min_interval_minutes*60, p.wake_spacing_minutes*60,
+                    p.own_time_span_minutes*60//p.own_time_span_turns)
             turns_max=min(span.turns_max, p.own_time_span_turns,
-                          int((ends_at-span.opened_at-1)//span.gap_s)+1)
-            if (ends_at,turns_max)!=(span.ends_at,span.turns_max):
-                span=s.span_clamp(span, ends_at=ends_at, turns_max=turns_max, gap_s=span.gap_s)
+                          int((ends_at-span.opened_at-1)//gap)+1)
+            if (ends_at,turns_max,gap)!=(span.ends_at,span.turns_max,span.gap_s):
+                span=s.span_clamp(span, ends_at=ends_at, turns_max=turns_max, gap_s=gap)
             if now>=span.ends_at:
                 s.span_close(span, 'span_ended')
             elif used>=span.turns_max and not in_flight:
                 s.span_close(span, 'turns_used')
             elif used<span.turns_max and not in_flight and not any(o.state=='pending' for o in occurrences):
                 if now>=span_next_due(span, occurrences):
-                    # The normal occurrence GC can prune older dropped slots.
-                    last_slot=int(occurrences[-1].dedupe_key.rsplit(':',1)[1]) if occurrences else 0
-                    s.add_occurrence(span.wake_id, f'span:{span.id}:{last_slot+1}')
+                    s.span_add_occurrence(span.wake_id, span.id, occurrences)
 
     def arm_report_back(self,session_key):
         """One report-back turn per chat, shared by its held watcher results."""
@@ -1465,6 +1465,10 @@ class Poller:
         if o.error=='app_closed' and now<self._app_closed_until.get(o.id,0): return 'app_closed',True,None
         if s.busy_since is not None: return 'busy',True,None
         if s.last_wake_turn_at is not None and now-s.last_wake_turn_at<self.policy.wake_spacing_minutes*60: return 'wake_spacing',True,None
+        if (span_id:=span_id_from_key(o.dedupe_key)) and (span:=self.store.span_get(span_id)):
+            # A pending slot may have been queued before a settings change raised the gap.
+            due=span_next_due(span,self.store.span_occurrences(span_id)[:-1])
+            if now<due: return 'span_spacing',True,due
         if self.store.list_occurrences(session_key=s.session_key,state='claimed') or self.store.list_occurrences(session_key=s.session_key,state='started'): return 'in_flight',True,None
         if not self.family_enabled(w): return 'source_disabled',False,None
         if not self.injection_allowed(): return 'injection_disabled',True,None

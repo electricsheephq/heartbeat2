@@ -14,7 +14,7 @@ WAKE_STATUSES = frozenset({"active", "paused", "proposed", "done", "cancelled",
                            "expired", "failed", "orphaned"})
 FINISHED_WAKE_STATUSES = frozenset({"done", "cancelled", "expired", "failed", "orphaned"})
 TERMINAL_OCCURRENCE_STATES = frozenset({"done", "skipped", "missed", "dead",
-                                      "interrupted", "orphaned", "superseded", "cancelled"})
+                                      "interrupted", "orphaned", "superseded"})
 RUN_KEY_PREFIX = "r:"
 RUN_PAYLOAD = {'message': 'The owner asked to run this now (/pulse run).'}
 AWAITING_OWNER = 'held_awaiting_owner'
@@ -37,8 +37,9 @@ def span_id_from_key(dedupe_key: str) -> str | None:
 
 
 def span_next_due(span, occurrences):
-    if not occurrences: return span.opened_at
-    last = occurrences[-1]
+    last = next((o for o in reversed(occurrences)
+                 if (o.state, o.error) != ('superseded', 'folded_own_time')), None)
+    if last is None: return span.opened_at
     return (last.started_at if last.started_at is not None else last.created_at) + span.gap_s
 
 

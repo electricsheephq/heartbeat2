@@ -23,7 +23,7 @@ from typing import Any
 from .clock import Clock
 from .grants import UNKNOWN_THREAD, grant_scope, thread_unknown
 from .model import (Wake, Occurrence, Session, Span, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
-                    TERMINAL_OCCURRENCE_STATES, span_id_from_key)
+                    RUN_KEY_PREFIX, TERMINAL_OCCURRENCE_STATES, span_id_from_key)
 from .schedule import local_day
 from .serving import backend_epoch_alive, gateway_turn_state
 
@@ -43,8 +43,8 @@ _JSON_FIELDS = {"trigger_json", "probe_state_json", "payload_json"}
 _BOOL_FIELDS = {"babysit", "urgent", "cancel_on_reply", "notify", "force_silent",
                 "enabled", "first_notice_sent", "agent_edited", "owner_requested", "role"}
 _TRANSITIONS = {
-    "pending": { "skipped", "missed", "dead", "orphaned", "superseded", "cancelled"},
-    "claimed": {"pending", "started", "dead", "interrupted", "orphaned", "superseded", "cancelled"},
+    "pending": { "skipped", "missed", "dead", "orphaned", "superseded"},
+    "claimed": {"pending", "started", "dead", "interrupted", "orphaned", "superseded"},
     "started": {"pending", "done", "interrupted", "orphaned", "superseded"},
 }
 _SCHEMA = """
@@ -710,7 +710,7 @@ class Store:
             if span_id := span_id_from_key(dedupe_key):
                 span = self.span_get(span_id)
                 if span is not None and span.closed_at is not None:
-                    state, error = "cancelled", "span_closed"
+                    state, error = "superseded", "span_closed"
             elif self.span_list(wake_id=wake_id, open_only=True):
                 # The regular turn might have been claimed before the span opened.
                 state, error = "superseded", "span_opened"
@@ -821,6 +821,11 @@ class Store:
         return sum(o.started_at is not None and not self.get_meta('model_refunded:' + o.id)
                    for o in occurrences)
 
+    def span_add_occurrence(self, wake_id, span_id, occurrences):
+        # GC can prune older slots, and a fold can leave superseded slots on the previous wake.
+        last_slot = int(occurrences[-1].dedupe_key.rsplit(':', 1)[1]) if occurrences else 0
+        self.add_occurrence(wake_id, f'span:{span_id}:{last_slot+1}')
+
     def span_create(self, span):
         with self.atomic():
             self._insert_record('spans', span)
@@ -828,7 +833,7 @@ class Store:
 
     def span_supersede_regular(self, wake_id):
         for occurrence in self.list_occurrences(wake_id, state='pending'):
-            if not span_id_from_key(occurrence.dedupe_key):
+            if not occurrence.dedupe_key.startswith(RUN_KEY_PREFIX) and not span_id_from_key(occurrence.dedupe_key):
                 self.cas_occurrence(wake_id, occurrence.dedupe_key, 'pending', 'superseded',
                                     force_silent=True, error='span_opened')
 
@@ -857,8 +862,8 @@ class Store:
             cancelled = 0
             for o in occurrences:
                 if o.state == 'pending':
-                    state, error = ('cancelled', 'span_ended') if reason == 'span_ended' else ('superseded', 'span_closed')
-                    cancelled += self.cas_occurrence(o.wake_id, o.dedupe_key, 'pending', state,
+                    error = 'span_ended' if reason == 'span_ended' else 'span_closed'
+                    cancelled += self.cas_occurrence(o.wake_id, o.dedupe_key, 'pending', 'superseded',
                                                      force_silent=True, error=error)
             floor = self.span_schedule_floor(closed)
             if any(o.state in SPAN_IN_FLIGHT for o in occurrences):
@@ -882,11 +887,17 @@ class Store:
                 if wake is None or span.id != survivor.id:
                     self.span_close(span, 'folded')
                 elif span.wake_id != wake.id:
-                    for o in self.span_occurrences(span.id):
+                    occurrences = self.span_occurrences(span.id)
+                    replace_pending = False
+                    for o in occurrences:
                         if o.state in {'pending', 'claimed'}:
-                            self.cas_occurrence(o.wake_id, o.dedupe_key, o.state, 'superseded',
-                                                attempt=o.attempt, force_silent=True, error='folded_own_time')
+                            superseded = self.cas_occurrence(o.wake_id, o.dedupe_key, o.state, 'superseded',
+                                                             attempt=o.attempt, force_silent=True, error='folded_own_time')
+                            if superseded and o.state == 'pending':
+                                replace_pending = True
                     self.connection.execute('UPDATE spans SET wake_id=? WHERE id=?', (wake.id, span.id))
+                    if replace_pending:
+                        self.span_add_occurrence(wake.id, span.id, occurrences)
             if wake is not None:
                 self.span_supersede_regular(wake.id)
         self.connection.execute('UPDATE spans SET session_key=? WHERE session_key=?', (root, child))

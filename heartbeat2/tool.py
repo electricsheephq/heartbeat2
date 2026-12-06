@@ -234,8 +234,9 @@ class Tool:
         own_time = (flight is not None and not flight.invalid and flight.session_id == session_id
                     and flight.turn_id == turn and (parent := e.store.get_wake(flight.wake_id)) is not None
                     and parent.session_key == session.session_key and parent.trigger_json.get('own_time'))
+        owner_turn = owner_evidence and intake.span_agent_turns.get(session_id) != turn
         if (not turn or intake.bindings.get(session_id) != session.session_key
-                or intake.span_blocked_turns.get(session_id) == turn or not (own_time or owner_evidence)):
+                or intake.span_blocked_turns.get(session_id) == turn or not (own_time or owner_turn)):
             return {'error':'not_owner_turn', 'detail':'Open a span during this chat’s own time or a confirmed owner turn.'}
         return e.open_span(session, minutes=args.get('minutes'), turns=args.get('turns'))
 
