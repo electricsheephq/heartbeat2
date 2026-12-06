@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 import json
 import re
 
-from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER
+from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
 from . import governor
 from . import cache
 from .grants import (UNGRANTED, TELEGRAM_GROUP_TYPES, armed_thread, authorize, dm_only_refuses,
@@ -23,7 +23,7 @@ HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h 
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
         'role every 1d [at 09:00] <charter> | role self <charter> | budget <id> <n>/day | '
         'run <id> (queue now, usual checks) | test <id> (preview, nothing sent) | '
-        'pause|resume|cancel <id|all> [for 3d] | off|on | warm on|off (keep this chat\'s cache warm) | owntime on|off | '
+        'pause|resume|cancel <id|all> [for 3d] | off|on | warm on|off (keep this chat\'s cache warm) | owntime on|off | span [end] | '
         'quiet <22:00-07:30|off|default|for 3h> | ok|keep|slow|stop|watch <id>')
 
 
@@ -145,6 +145,47 @@ def _time(engine, epoch, *, compact=False):
     tz = engine.policy.resolved_timezone()
     fmt = ('%H:%M' if local_day(epoch,tz)==local_day(engine.clock.now(),tz) else '%a %H:%M') if compact else '%Y-%m-%d %H:%M %Z'
     return datetime.fromtimestamp(epoch,tz).strftime(fmt)
+
+
+def _span_line(engine, span, occurrences):
+    start, end = (_time(engine, t, compact=True) for t in (span.opened_at, span.ends_at))
+    starts = ', '.join(_time(engine, o.started_at, compact=True) for o in occurrences if o.started_at is not None)
+    return (f'Span: {start}–{end} · {engine.store.span_turns_used(occurrences)}/{span.turns_max} turns'
+            f' · Started: {starts or "none"}')
+
+
+def _span_command(engine, key, rest):
+    store = engine.store
+    spans = store.span_list(key)
+    current = next((span for span in spans if span.closed_at is None), None)
+    if rest == 'end':
+        if current is None: return 'No open own-time span.'
+        store.span_close(current, 'owner_ended')
+        engine.signal()
+        return 'Own-time span ended.'
+    if rest: raise ValueError('span expects no arguments or end')
+    lines = []
+    if current is None:
+        lines.append('No open own-time span.')
+    else:
+        occurrences = store.span_occurrences(current.id)
+        lines.append(_span_line(engine, current, occurrences))
+        latest = occurrences[-1] if occurrences else None
+        due = span_next_due(current, occurrences)
+        if latest and latest.state in {'claimed','started'}:
+            next_turn = 'in flight'
+        elif latest and latest.state == 'pending':
+            next_turn = 'queued' + (f' ({latest.error})' if latest.error else '')
+        elif store.span_turns_used(occurrences) >= current.turns_max or due >= current.ends_at:
+            next_turn = 'none'
+        else:
+            next_turn = _time(engine, max(engine.clock.now(), due), compact=True)
+        lines.append(f'Next: {next_turn}')
+    last_closed = max((span for span in spans if span.closed_at is not None),
+                      key=lambda span: span.closed_at, default=None)
+    lines.append(f'Today: {engine.span_count_today(key)}/{engine.policy.own_time_spans_per_day} spans')
+    lines.append(f'Last close: {last_closed.close_reason if last_closed else "none"}')
+    return '\n'.join(lines)
 
 
 def _paused(engine, wake, *, compact=False):
@@ -435,12 +476,16 @@ def _grant_command(runtime, action, proof, source):
                          and route.chat_id == source.chat_id and thread_unknown(route.thread_id)))
 
             sessions = {s.session_key for s in store.list_sessions() if in_revoked_scope(s)}
+            pending = claimed = 0
             for session_key in sessions:
                 store.set_meta('own_time_on:' + session_key, '')
                 store.set_meta('own_time_off:' + session_key, '')
-            pending = claimed = 0
+                for span in store.span_list(session_key, open_only=True):
+                    pending += store.span_close(span, 'revoked')
             for wake in store.list_wakes():
                 if not in_revoked_scope(wake): continue
+                if wake.trigger_json.get('own_time'):
+                    pending += engine.close_wake_span(wake.id, 'revoked')
                 builtin = wake.trigger_json.get('own_time') or is_keep_warm(wake)
                 if builtin and wake.status in {'active','proposed','paused'}:
                     store.cas_wake(wake.id,wake.status,expected_version=wake.version,
@@ -541,6 +586,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
         with engine.store.atomic():
             session=engine.store.get_session(key)
             if dm_only_refuses(engine.store, engine.policy, session): return _off_hint(session)
+            if action == 'span': return _span_command(engine,key,rest)
             if action in {'run','test'}:
                 if not re.fullmatch(r'\S+',rest) or rest=='all': raise ValueError(action+' expects one item id')
                 wake=engine.store.get_wake(rest)
@@ -623,6 +669,10 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if cost: lines.append(cost)
                 if engine.policy.own_time_hours or engine.store.get_meta('own_time_off:'+key)=='1' or engine.store.get_meta('own_time_on:'+key)=='1':
                     lines.append('Own time: '+own_time_label(engine,key))
+                    span = next(iter(engine.store.span_list(key, open_only=True)), None)
+                    if span is not None:
+                        used = engine.store.span_turns_used(engine.store.span_occurrences(span.id))
+                        lines[-1] += f' · span open until {_time(engine,span.ends_at,compact=True)} ({used}/{span.turns_max} turns)'
                 from .own_time_file import NOTE_FILE_STATUS, note_file_digest
                 reason,_,digest=(engine.store.get_meta(NOTE_FILE_STATUS) or '').partition('\n')
                 note_file=engine.policy.own_time_note_file
@@ -675,6 +725,9 @@ def handle(raw_args, runtime, *, proof=None, source=None):
             if action in {'off','on'} and not rest:
                 if not engine.store.cas_session(key, {'enabled':session.enabled}, enabled=action=='on'):
                     raise ValueError('concurrent session change')
+                if action=='off':
+                    for span in engine.store.span_list(key, open_only=True):
+                        engine.store.span_close(span, 'session_off')
                 engine.signal()
                 return f'HeartBeat 2.0 {action} for this chat.'
             if action == 'quiet':
@@ -715,7 +768,12 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if action == 'why':
                     reason=wake.reason or ('you asked (via /pulse add)' if wake.creator=='user' else 'you asked in chat' if owner_requested(wake) or agreed_watcher(wake) else 'the named task')
                     filters=filter_text(wake)
-                    return f'{_item(engine,wake)}\nWhy: {reason}\nNote: {wake.note}\nStatus reason: {wake.status_reason or "none"}\n'+(f'Filters: {filters.strip()}\n' if filters else '')+f'Fires {wake.fires}, no-ops {wake.noop_streak}, ignored {wake.ignored_streak}, errors {wake.error_streak}\n'+_occurrences(engine,wake)
+                    output=f'{_item(engine,wake)}\nWhy: {reason}\nNote: {wake.note}\nStatus reason: {wake.status_reason or "none"}\n'+(f'Filters: {filters.strip()}\n' if filters else '')+f'Fires {wake.fires}, no-ops {wake.noop_streak}, ignored {wake.ignored_streak}, errors {wake.error_streak}\n'+_occurrences(engine,wake)
+                    if wake.trigger_json.get('own_time'):
+                        spans = engine.store.span_list(key, wake_id=wake.id)
+                        span = next((span for span in spans if span.closed_at is None), spans[0] if spans else None)
+                        if span is not None: output += '\n'+_span_line(engine,span,engine.store.span_occurrences(span.id))
+                    return output
                 try:
                     with engine.store.atomic():
                         lines.append(_transition(engine,session,wake,action,seconds))
@@ -847,6 +905,8 @@ def _owntime(engine, key, rest):
             # Off takes effect now, not at the next check: a turn queued or handed to the gateway but not yet started never
             # starts (its turn arrives stale and stays silent). A turn already running finishes. A paused wake stays paused,
             # so a governor pause survives off and on; its queued turns end here too.
+            for span in engine.store.span_list(key, open_only=True):
+                engine.store.span_close(span, 'own_time_off')
             if chat and chat.platform in LOCAL_SURFACES:
                 wakes = [w for w in engine.store.list_wakes(key) if w.trigger_json.get('own_time')]
             else:

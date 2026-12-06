@@ -8,7 +8,7 @@ import json
 import re
 import uuid
 
-from .model import Session, reads_outside_text
+from .model import Session, reads_outside_text, span_id_from_key
 from .grants import destination_changed, observed_thread
 from . import governor, serving
 from .policy import LOCAL_SURFACES, is_keep_warm
@@ -119,6 +119,7 @@ def fail_open(fn):
 FINGERPRINT_EXCLUDED = frozenset({
     'clock','profile_timezone','voice_bridge','notify_via','stop_hint','probe_command_env',
     'own_time_note','own_time_note_file','own_time_playbox',
+    'own_time_span_minutes','own_time_span_turns','own_time_spans_per_day',
 })
 FINGERPRINT_WHEN_SET = frozenset({'sleep_after_days'})
 
@@ -339,6 +340,9 @@ class Intake:
         self.anchors=state.anchors
         self.inbounds=state.inbounds
         self.owner_turns=state.owner_turns
+        # A reloaded gateway can be sharing the pre-span TurnState object.
+        self.span_blocked_turns=vars(state).setdefault('span_blocked_turns', {})
+        self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
 
     @fail_open
     def subagent_start(self,parent_session_id='',child_session_id='',**_):
@@ -399,7 +403,8 @@ class Intake:
                 key=self.bindings.pop(old)
                 self.bindings[sid]=key
                 self.turns[sid]=self.turns.pop(old,'')
-                if old in self.owner_turns: self.owner_turns[sid]=self.owner_turns.pop(old)
+                for turn_map in (self.owner_turns,self.span_agent_turns,self.span_blocked_turns):
+                    if old in turn_map: turn_map[sid]=turn_map.pop(old)
             if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
             f=self.flights.pop(old,None)
             if f:
@@ -641,6 +646,11 @@ class Intake:
                     elif row.get('platform_message_id'):
                         owner_seen=True
                         self.count(key,row['platform_message_id'],platform)
+        last=conversation_history[-1] if conversation_history else None
+        prefixed_message=isinstance(user_message,str) and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))
+        last_user=isinstance(last,dict) and last.get('role')=='user'
+        prefixed_history=last_user and owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,))
+        agent_turn=prefixed_message or prefixed_history or (last_user and bool(last.get('display_kind')))
         if owner_seen:
             with s.thread_lock:
                 self.owner_turns[session_id]=turn_id
@@ -650,6 +660,15 @@ class Intake:
         with s.thread_lock:
             self.bindings[session_id]=key
             self.turns[session_id]=turn_id
+            # Goal and heartbeat prefixes rule out a span even with a valid flight.
+            if prefixed_message or prefixed_history:
+                self.span_blocked_turns[session_id]=turn_id
+            else:
+                self.span_blocked_turns.pop(session_id,None)
+            if agent_turn:
+                self.span_agent_turns[session_id]=turn_id
+            else:
+                self.span_agent_turns.pop(session_id,None)
         now=e.clock.now()
         with s.atomic():
             session=s.get_session(key)
@@ -690,6 +709,8 @@ class Intake:
                             updates['status_reason']='resumed_after_restart'
                         if not s.get_meta(stamp) and s.cas_wake(w.id,w.status,expected_version=w.version,**updates):
                             e.ledger(w,model_turns=1)
+                            if span_id_from_key(dedupe):
+                                s.connection.execute('DELETE FROM meta WHERE key=?', ('model_refunded:'+o.id,))
                             s.set_meta(stamp,'1')
                         return None
             if parsed:
@@ -796,10 +817,6 @@ class Intake:
                 lines.append(f'HeartBeat 2.0: {counts}; /pulse shows status, /pulse off stops checks.')
             # #234 review: owner_seen is chat-wide (a queued owner message marks the chat before a standing-goal turn runs),
             # so the keep-warm line also needs this turn's own row to be the owner's, not a goal, heartbeat or notification.
-            last=conversation_history[-1] if conversation_history else None
-            agent_turn=(isinstance(user_message,str) and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))) or (
-                isinstance(last,dict) and last.get('role')=='user' and bool(last.get('display_kind')
-                or owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,))))
             owner_turn=owner_seen and not agent_turn
             for w in s.list_wakes(key):
                 card=s.get_meta('card:'+w.id)

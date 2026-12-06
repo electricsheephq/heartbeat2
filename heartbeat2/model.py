@@ -29,6 +29,34 @@ def new_wake_id() -> str:
     return "w_" + base64.b32encode(secrets.token_bytes(5)).decode().lower()
 
 
+def span_id_from_key(dedupe_key: str) -> str | None:
+    if dedupe_key.startswith('span:'):
+        span_id, _, slot = dedupe_key[5:].partition(':')
+        if span_id and slot: return span_id
+    return None
+
+
+def span_next_due(span, occurrences):
+    last = next((o for o in reversed(occurrences)
+                 if (o.state, o.error) != ('superseded', 'folded_own_time')), None)
+    if last is None: return span.opened_at
+    return (last.started_at if last.started_at is not None else last.created_at) + span.gap_s
+
+
+@dataclass(frozen=True)
+class Span:
+    session_key: str
+    wake_id: str
+    opened_at: float
+    ends_at: float
+    turns_max: int
+    gap_s: int
+    id: str = field(default_factory=lambda: 'sp_' + secrets.token_hex(4))
+    thread_id: str | None = None
+    closed_at: float | None = None
+    close_reason: str | None = None
+
+
 @dataclass(frozen=True)
 class Wake:
     session_key: str
