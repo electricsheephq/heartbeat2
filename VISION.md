@@ -33,12 +33,14 @@ promised. Most of that work is silent. The agent speaks when it has something wo
 ## Next
 
 - Stabilization first: fixes and reliability for what already ships. The owned bugs #227 (HeartBeat side), #260 and #275
-  shipped in v0.5.9; #227 stays open for its Hermes half (upstream NousResearch/hermes-agent#157810).
+  shipped in v0.5.9; #227 stays open for its Hermes half (upstream NousResearch/hermes-agent#157810). v0.5.10 logs slow
+  database writes and lock waits (#310); a few days of those logs decide the lock fix.
 - Own time that keeps a thought across turns: the agent carries one chosen unfinished thread into its next own time and
   decides by judgement whether to keep it to itself, save it for the next conversation, or say it now, inside the owner's
-  caps. Rest counts as a choice, not an empty run. It starts after review, with no fixed cadence.
-- When features resume, owner-authenticated per-chat grants come first: the owner turns on a topic and sets its time zone
-  from chat, without the agent editing config (#97).
+  caps. Rest counts as a choice, not an empty run. Its first piece, a continuity bridge, is specified and reviewed and is
+  built next, with no fixed cadence.
+- Owner grants shipped in v0.5.10: the owner turns HeartBeat on for one Telegram group or topic from chat, without the
+  agent editing config (#97 part one). Next for #97: the owner sets a chat's time zone the same way.
 
 ## Later: waits on a Hermes change
 
