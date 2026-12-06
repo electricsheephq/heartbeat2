@@ -14,7 +14,7 @@ WAKE_STATUSES = frozenset({"active", "paused", "proposed", "done", "cancelled",
                            "expired", "failed", "orphaned"})
 FINISHED_WAKE_STATUSES = frozenset({"done", "cancelled", "expired", "failed", "orphaned"})
 TERMINAL_OCCURRENCE_STATES = frozenset({"done", "skipped", "missed", "dead",
-                                      "interrupted", "orphaned", "superseded"})
+                                      "interrupted", "orphaned", "superseded", "cancelled"})
 RUN_KEY_PREFIX = "r:"
 RUN_PAYLOAD = {'message': 'The owner asked to run this now (/pulse run).'}
 AWAITING_OWNER = 'held_awaiting_owner'
@@ -27,6 +27,33 @@ def agent_authored(wake) -> bool:
 
 def new_wake_id() -> str:
     return "w_" + base64.b32encode(secrets.token_bytes(5)).decode().lower()
+
+
+def span_id_from_key(dedupe_key: str) -> str | None:
+    if dedupe_key.startswith('span:'):
+        span_id, _, slot = dedupe_key[5:].partition(':')
+        if span_id and slot: return span_id
+    return None
+
+
+def span_next_due(span, occurrences):
+    if not occurrences: return span.opened_at
+    last = occurrences[-1]
+    return (last.started_at if last.started_at is not None else last.created_at) + span.gap_s
+
+
+@dataclass(frozen=True)
+class Span:
+    session_key: str
+    wake_id: str
+    opened_at: float
+    ends_at: float
+    turns_max: int
+    gap_s: int
+    id: str = field(default_factory=lambda: 'sp_' + secrets.token_hex(4))
+    thread_id: str | None = None
+    closed_at: float | None = None
+    close_reason: str | None = None
 
 
 @dataclass(frozen=True)

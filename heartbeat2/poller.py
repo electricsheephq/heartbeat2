@@ -18,13 +18,13 @@ import sqlite3
 from threading import Lock
 import uuid
 
-from .model import (Wake, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
-                    RUN_KEY_PREFIX, agent_authored)
+from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
+                    RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
-                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, hermes_call)
+                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
 from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
@@ -463,6 +463,9 @@ class Poller:
 
     def cancel_occurrences(self,wid,reason,*,preserve_started=False):
         counts={'pending':0,'claimed':0,'started':0}
+        wake=self.store.get_wake(wid)
+        if wake is not None and wake.trigger_json.get('own_time') and wake.status!='active':
+            counts['pending']+=self.close_wake_span(wid,'wake_inactive')
         for o in self.store.list_occurrences(wid):
             if reason=='paused' and o.state=='pending' and o.held_since is not None:
                 # The pause replaces a message hold's reason, so drop its silence with it, as a held_ deferral does
@@ -478,7 +481,6 @@ class Poller:
                     error='expired_held' if o.state=='pending' and o.held_since is not None and reason in {'expired','max_fires','max_lifetime_changed'} else reason)
                 counts[o.state]+=changed
 
-        wake=self.store.get_wake(wid)
         if wake is not None and wake.platform in LOCAL_SURFACES:
             from .notifier import episode_over, end_episode
             if episode_over(self,wake.session_key): end_episode(self,wake.session_key)
@@ -597,6 +599,7 @@ class Poller:
             with s.atomic():
                 for w in s.list_wakes(): self.terminal_one_shot(w)
                 self.own_time()
+                self.spans()
                 self.keep_warm()
                 self.times()
                 self.silence()
@@ -999,6 +1002,7 @@ class Poller:
                     s.cas_wake(w.id,'active',expected_version=w.version,**changes)
                     w=s.get_wake(w.id)
             if w.kind in TIME_KINDS:
+                if w.trigger_json.get('own_time') and s.span_list(wake_id=w.id, open_only=True): return
                 tz=self.policy.resolved_timezone()
                 w=self.follow_zone(w,tz,now)
                 # A report-back is due now by design and waits on holds, so the timer catch-up cutoff never misses it (#137).
@@ -1075,6 +1079,7 @@ class Poller:
             if session is not None and (not deliverable_platform(session.platform)
                     or not own_time and w.kind=='owner_silent' and session.platform in LOCAL_SURFACES):
                 if self.store.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason='non_gateway'):
+                    if own_time: self.close_wake_span(w.id, 'wake_inactive')
                     self.cancel_occurrences(w.id,'non_gateway',preserve_started=True)
 
     def own_time_refusal(self,chat,key):
@@ -1104,6 +1109,7 @@ class Poller:
         for w in s.list_wakes():
             if w.trigger_json.get('own_time') and not hours and (w.status != 'cancelled' or w.status_reason != 'settings'):
                 if s.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason='settings'):
+                    self.close_wake_span(w.id, 'own_time_off')
                     self.cancel_occurrences(w.id,'settings',preserve_started=True)
         if not hours: return
         self.cancel_non_gateway_builtins(own_time=True)
@@ -1113,6 +1119,7 @@ class Poller:
             session=s.get_session(w.session_key)
             reason=self.own_time_refusal(session if session is not None else w,w.session_key)
             if reason and s.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason=reason):
+                self.close_wake_span(w.id, 'own_time_off')
                 self.cancel_occurrences(w.id,reason,preserve_started=True)
         floor=max(self.policy.min_interval_minutes,self.policy.agent_ungated_floor_minutes)*60
         interval=max(hours*3600,floor)
@@ -1147,7 +1154,111 @@ class Poller:
             if reactivate:
                 updates.update(status='active',status_reason='',armed_session_id=session.current_session_id,
                                fires=0,max_fires=None,babysit=False)
-            if updates: s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
+            if updates and s.cas_wake(w.id,w.status,expected_version=w.version,**updates) and reactivate:
+                # The normal own-time rearm would otherwise hide the old wake ending from spans().
+                self.close_wake_span(w.id, 'wake_inactive')
+
+    def close_wake_span(self, wake_id, reason):
+        pending=0
+        for span in self.store.span_list(wake_id=wake_id, open_only=True):
+            done = reason == 'wake_inactive' and any(o.outcome == 'done' for o in self.store.span_occurrences(span.id))
+            pending+=self.store.span_close(span, 'done' if done else reason)
+        return pending
+
+    def span_count_today(self, key):
+        tz = self.policy.resolved_timezone()
+        today = local_day(self.clock.now(), tz)
+        return sum(local_day(span.opened_at, tz) == today for span in self.store.span_list(key))
+
+    def open_span(self, chat, *, minutes=None, turns=None):
+        """Called inside the tool's atomic block, after checking turn provenance."""
+        s,p,now=self.store,self.policy,self.clock.now()
+
+        def refuse(reason, detail):
+            return {'error': reason, 'detail': detail}
+
+        if not p.own_time_span_minutes:
+            return refuse('spans_off', 'Enable own_time_span_minutes in Settings to use spans.')
+        refusal = self.own_time_refusal(chat, chat.session_key)
+        if refusal or not p.own_time_hours:
+            return refuse('own_time_off', f'Own time is off ({refusal or "own_time_hours is 0"}). Enable own time here first.')
+        if not chat.enabled:
+            return refuse('session_off', 'Turn HeartBeat on here with /pulse on first.')
+        if chat.paused_until is not None and chat.paused_until > now:
+            return refuse('session_paused', 'Wait for this chat to resume before opening a span.')
+        own_wakes = [w for w in s.list_wakes(chat.session_key) if w.trigger_json.get('own_time')]
+        wake = next((w for w in own_wakes if w.status == 'active'), None)
+        if wake is None:
+            if any(w.status == 'paused' for w in own_wakes):
+                return refuse('own_time_paused', 'Resume the own-time wake before opening a span.')
+            return refuse('own_time_not_ready', 'Own time arms on a check after the owner first writes here.')
+        if s.span_list(chat.session_key, open_only=True):
+            return refuse('span_open', 'There is already a span here. See it or end it with /pulse span.')
+        if not p.own_time_spans_per_day or self.span_count_today(chat.session_key) >= p.own_time_spans_per_day:
+            return refuse('daily_spans', 'The chat has reached its daily span limit. Check Settings or try another day.')
+        reserve = max(2, p.max_model_wakes_per_day // 6)
+        headroom = p.max_model_wakes_per_day - self.daily(chat.session_key)['model_turns'] - reserve
+        if headroom < 1:
+            return refuse('headroom', f'Today has no room for a span with {reserve} model turns reserved for later wakes.')
+        requested_minutes = p.own_time_span_minutes if minutes is None else minutes
+        requested_turns = p.own_time_span_turns if turns is None else turns
+        minutes = min(requested_minutes, p.own_time_span_minutes)
+        gap = max(p.min_interval_minutes * 60, p.wake_spacing_minutes * 60,
+                  p.own_time_span_minutes * 60 // p.own_time_span_turns)
+        turns = min(requested_turns, p.own_time_span_turns, (minutes * 60 - 1) // gap + 1, headroom)
+        span = Span(chat.session_key, wake.id, now, now + minutes * 60, turns, gap)
+        s.span_create(span)
+        clamped = {key: f'{requested} → {actual}' for key, requested, actual in (
+            ('minutes', requested_minutes, minutes), ('turns', requested_turns, turns)) if requested != actual}
+        receipt = (f'Own-time span open for {minutes} min, up to {turns} turns, at least {gap / 60:g} min apart. '
+                   f'Reserved {reserve} model turns when opening. Follow-up wakes count against the usual caps.')
+        if clamped:
+            receipt += ' Clamped ' + ', '.join(f'{key} {change}' for key, change in clamped.items()) + '.'
+        if p.daily_cost_limit_usd:
+            spent = s.agent_cost_today(chat.session_key,p.resolved_timezone())['cost_microusd'] / 1e6
+            receipt += f' Priced agent spend today ${spent:.2f} / ${p.daily_cost_limit_usd:.2f}.'
+        self.signal()
+        return {'ok': True, 'span_id': span.id, 'clamped': clamped, 'receipt': receipt}
+
+    def spans(self):
+        s,p,now=self.store,self.policy,self.clock.now()
+        for span in s.span_list(floor_pending=True):
+            s.span_reapply_floor(span)
+        for span in s.span_list(open_only=True):
+            wake,chat=s.get_wake(span.wake_id),s.get_session(span.session_key)
+            occurrences=s.span_occurrences(span.id)
+            in_flight=any(o.state in SPAN_IN_FLIGHT for o in occurrences)
+            used=s.span_turns_used(occurrences)
+            reason=''
+            if not p.own_time_span_minutes:
+                reason='spans_off'
+            elif not p.own_time_hours or chat is not None and self.own_time_refusal(chat, span.session_key):
+                reason='own_time_off'
+            elif any(o.outcome=='done' for o in occurrences):
+                reason='done'
+            elif wake is None or wake.status!='active':
+                reason='wake_inactive'
+            elif chat is None or not chat.enabled:
+                reason='session_off'
+            elif chat.paused_until is not None and chat.paused_until>now:
+                reason='session_paused'
+            if reason:
+                s.span_close(span, reason)
+                continue
+            ends_at=min(span.ends_at, span.opened_at+p.own_time_span_minutes*60)
+            turns_max=min(span.turns_max, p.own_time_span_turns,
+                          int((ends_at-span.opened_at-1)//span.gap_s)+1)
+            if (ends_at,turns_max)!=(span.ends_at,span.turns_max):
+                span=s.span_clamp(span, ends_at=ends_at, turns_max=turns_max, gap_s=span.gap_s)
+            if now>=span.ends_at:
+                s.span_close(span, 'span_ended')
+            elif used>=span.turns_max and not in_flight:
+                s.span_close(span, 'turns_used')
+            elif used<span.turns_max and not in_flight and not any(o.state=='pending' for o in occurrences):
+                if now>=span_next_due(span, occurrences):
+                    # The normal occurrence GC can prune older dropped slots.
+                    last_slot=int(occurrences[-1].dedupe_key.rsplit(':',1)[1]) if occurrences else 0
+                    s.add_occurrence(span.wake_id, f'span:{span.id}:{last_slot+1}')
 
     def arm_report_back(self,session_key):
         """One report-back turn per chat, shared by its held watcher results."""
@@ -1444,7 +1555,9 @@ class Poller:
                 s.set_meta('provider_trial:'+o.id,str(o.attempt))
         from .desk import held_report_lines, _plain, _clip, _oneline
         reports=''
-        if (w.role or w.trigger_json.get('own_time') or w.trigger_json.get('report_back')) and not message_held and not o.force_silent:
+        span_id=span_id_from_key(o.dedupe_key)
+        if (w.role or w.trigger_json.get('own_time') or w.trigger_json.get('report_back')) and not message_held and not o.force_silent and (
+                not span_id or not any(prior.started_at is not None for prior in s.span_occurrences(span_id))):
             report_lines,shown=held_report_lines(s,w.session_key,payload_ok=bool(w.trigger_json.get('report_back')),
                 agreed_only=bool(w.trigger_json.get('report_back') and (self.policy.unanswered_gate(w,session.unanswered_count)
                                                                         or self.policy.asleep(session,self.clock.now()))))

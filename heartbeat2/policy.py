@@ -189,6 +189,9 @@ class Policy:
     max_model_wakes_per_day: int = 24
     daily_cost_limit_usd: float = 0.0
     own_time_hours: int = 0
+    own_time_span_minutes: int = 60
+    own_time_span_turns: int = 4
+    own_time_spans_per_day: int = 2
     own_time_note: str = ""
     own_time_note_file: str = ""
     own_time_playbox: str = ""
@@ -311,7 +314,7 @@ class Policy:
                          max_children_per_wake_turn=max(1, min(result.max_children_per_wake_turn, 50)))
         for name in ("min_interval_minutes", "agent_ungated_floor_minutes", "probe_floor_seconds",
                      "max_lifetime_days", "max_reminder_days", "checkin_after_hours", "noop_backoff_factor",
-                     "noop_max_backoff_hours", "ledger_days", "keep_warm_idle_hours"):
+                     "noop_max_backoff_hours", "ledger_days", "keep_warm_idle_hours", "own_time_span_turns"):
             if getattr(result, name) < 1:
                 raise ValueError(f"{name} must be positive")
         # Readable upper bounds, each far inside the value where date, float
@@ -327,6 +330,9 @@ class Policy:
             "max_reminder_days": 3650,
             "checkin_after_hours": 8760,
             "own_time_hours": 168,
+            "own_time_span_minutes": 180,
+            "own_time_span_turns": 8,
+            "own_time_spans_per_day": 6,
             "max_active": 1000,
             "max_active_profile": 10000,
             "keep_warm_idle_hours": 168,

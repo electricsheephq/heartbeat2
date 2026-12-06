@@ -174,6 +174,14 @@ reminders the agent arms for the owner and the built-in check-in sleep too.
 Roles and own-time turns are full model turns with the conversation's normal tools;
 turn them on only in conversations whose tools you are happy to have run on their
 own.
+
+A span opens only in the chat's own-time wake or a turn with current owner evidence.
+Goal turns, heartbeat turns and app backends cannot open spans. HeartBeat limits
+their window, turn count and daily count and checks model-turn headroom at open.
+Each turn still goes through the normal dispatch, consent and spend checks.
+The owner's minimum interval and wake spacing apply within the span. The agent
+floor and governor backoff apply to the ordinary own-time schedule.
+`/pulse span`, `/pulse status` and `/pulse why` show span timing and counts.
 A deadline reports that nothing happened; it does not assert success.
 Hermes may auto-resume a wake turn interrupted by a crash; heartbeat2 keeps the
 replay silent, never counts it as a fire or delivery, and counts it as a model

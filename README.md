@@ -169,6 +169,8 @@ A role can name another role in the same chat with `handoff_to`: when it ends a 
 
 Optional: set **Own time** (`own_time_hours`, for example 6) to give the agent regular turns with no assigned task. On Discord, WhatsApp or Matrix, set `display.platforms.<platform>.tool_progress: off` so silent turns don't post progress bubbles.
 
+Once own time is active, ask the agent for an **own-time span**, or let it open one during its own-time turn. By default a span lasts up to an hour with at most four turns, at least 15 minutes apart. It uses the same wake and counts against your daily turn and priced-spend limits. The opening receipt reports any limits that shortened the request. HeartBeat leaves room for later wakes when a span opens. Follow-ups the agent creates during the span use the usual budgets, so they can still use that room. Ordinary own-time scheduling resumes after the span closes. Resting still uses a model turn and appears in the ledger. An own-time `no_change` does not build an idle streak, and low activity alone does not pause own time.
+
 All other settings are in **Settings ▸ Plugins** in Hermes Desktop or in `config.yaml`.
 At start a rejected setting falls back to its default; on a live change it keeps
 its last good value, and your other changes still apply. `/pulse status` and
@@ -188,6 +190,7 @@ pulse tool results name the ignored setting.
 | `/pulse budget <id> 3/day` | Set a role's daily turns. The agent can go under your number but never over it; only this command raises it. |
 | `/pulse list` · `/pulse why <id>` | Active, proposed and paused items plus the 10 most recently created finished ones; `/pulse list all` shows everything. Why lists the last 10 trigger keys, states, reasons, matched/created and held-since times, and delivered yes/no |
 | `/pulse owntime on\|off` | Own time in this chat or topic, while `own_time_hours` is set. Messaging direct chats have it until you turn it off; a Desktop/TUI chat, group or topic only once you turn it on there |
+| `/pulse span` · `/pulse span end` | See the current own-time window, turn start times, next turn, today's span count and the last close reason. Ending the span cancels queued turns. An in-flight turn can finish |
 | `/pulse run <id>` | Queue one turn of a recurring wake or role now; keeps every usual check, including busy chat, quiet hours and daily caps, and counts as one of its fires. Watchers, one-time reminders, the quiet check-in and own time fire on their own: preview those with `/pulse test` |
 | `/pulse test <id>` | Preview the checks, next fire, cache and wake text; sends nothing, calls no model and changes nothing |
 | `/pulse ledger [7d]` | Totals over the range: fires, checks, model turns, messages, replies, cache/cost and token splits |
@@ -245,6 +248,9 @@ These live under `plugins.entries.heartbeat2.settings` and appear in **Settings 
 | Wake turns per day | `max_model_wakes_per_day` | 24 | Per chat, local day. Each wake turn is a full model turn. |
 | Wake messages per day | `max_messages_per_day` | 6 | Per chat, local day. |
 | Own time (hours between turns) | `own_time_hours` | 0 | 0 = off. The agent gets a turn of its own this often to work on its roles, follow things up, reflect or rest. It runs in your messaging direct chats, and, in each allowed group or topic where you send `/pulse owntime on`. Desktop and TUI chats also require `/pulse owntime on` in that chat: each new conversation has its own context, key and budgets. It's off in groups and topics until you turn it on (also in a Matrix direct room, where Hermes can't tell one person from a few); `/pulse owntime off` turns it off anywhere. Each is a full model turn; quiet hours hold its messages, not its work. |
+| Own-time span length (minutes) | `own_time_span_minutes` | 60 | 0–180 minutes. Set 0 to turn spans off. |
+| Turns per own-time span | `own_time_span_turns` | 4 | 1–8 turns. The window, minimum interval, wake spacing and available daily turns can lower the count. |
+| Own-time spans per day | `own_time_spans_per_day` | 2 | 0–6 spans per chat, counted on the local day they open. |
 | Own time note | `own_time_note` | blank | Replace the middle of the own-time note with up to 4,000 characters. |
 | Own time note file | `own_time_note_file` | blank | Path inside the Hermes workspace, with relative paths starting there. When own time fires, a readable UTF-8 file up to 8 KiB takes precedence over the inline note. If the file cannot be used, `/pulse status` shows why and the turn uses the inline note or default. The workspace follows the profile's configured terminal directory, or Hermes's default when none is set. Set an absolute `terminal.cwd` if Hermes falls back to the directory the gateway or app was started in. |
 | Own time playbox | `own_time_playbox` | blank | Up to 5 comma-separated paths, each up to 200 characters. HeartBeat only names them in the own-time note. |
