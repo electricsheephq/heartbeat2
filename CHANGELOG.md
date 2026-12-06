@@ -9,10 +9,10 @@
   - Known limits:
     - a forwarded `/pulse allow here` from an admin counts as theirs;
     - app chats can't be allowed;
-    - after turning `dm_only` on, an older one-time wake (armed before the upgrade) from a per-person group session may wait until the person who armed it writes in that chat again, and is skipped if it comes due first. Allowing the chat repairs the sessions HeartBeat had seen by then, but not a session first seen after the allow while `dm_only` was still off; allowing again doesn't repair it (#314).
+    - after turning `dm_only` on, an older one-time wake (armed before the upgrade) from a per-person group session may wait until the person who armed it writes in that chat again, and is skipped if it comes due first. Allowing the chat repairs the session that sent the allow and the sessions whose chat route HeartBeat had already observed, not another session it first routed after the allow while `dm_only` was still off, or saw only through a reaction; allowing again doesn't repair it (#314).
 
   (#97; PR #313)
-- **Lock diagnostics.** A pulse.db write that holds the lock for more than a second logs its caller and the slow Hermes calls inside it. A write that waited more than a second for the database logs its own caller and the wait. That line doesn't name the writer it waited for, and a writer in another program logs nothing. The wait counts only the database lock, not HeartBeat's in-process lock, and a write that never got the lock logs no wait. A regular tick whose first scheduling write meets a busy database is deferred quietly instead of being logged as a failure. A tick that first has to take the poller lock can still log one (#310; PR #311).
+- **Lock diagnostics.** A pulse.db write that holds the lock for more than a second logs its caller and the three Hermes calls that took the most time inside it, summed by call name. A single Hermes call that starts inside a write and runs over a second also logs its own `slow hermes` line. A write that waited more than a second for the database logs its own caller and the wait. That line doesn't name the writer it waited for, and a writer in another program logs nothing. The wait counts only the database lock, not HeartBeat's in-process lock, and a write that never got the lock logs no wait. A regular tick whose first scheduling write meets a busy database is deferred quietly instead of being logged as a failure. A tick that first has to take the poller lock can still log one (#310; PR #311).
 
 ## 0.5.9 — 2026-12-05
 
