@@ -11,6 +11,7 @@ from heartbeat2 import commands, governor
 from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX, Intake, limits_fingerprint
 from heartbeat2.model import RUN_KEY_PREFIX, span_next_due
 from heartbeat2.policy import Policy
+from heartbeat2.poller import Poller
 from heartbeat2.schedule import local_day
 from conftest import clear_gateway_turn_registry
 from test_engine import KEY, admit, arm, end, engine, pending, session, start
@@ -97,13 +98,18 @@ def test_open_requires_current_chat_owner_or_valid_own_time_flight(engine, monke
     assert not e.store.span_list(KEY)
 
 
-def test_internal_notification_cannot_open_span_with_chat_owner_evidence(engine):
+@pytest.mark.parametrize('compressed', [False, True], ids=['original', 'compressed'])
+def test_internal_notification_cannot_open_span_with_chat_owner_evidence(engine, compressed):
     e = engine
     own(e)
     text = 'Internal notification'
     owner(e, text, history=[{'role': 'user', 'content': text, 'display_kind': 'internal_notification'}])
     assert e.intake.owner_turns['sid'] == 'owner-turn'
     assert e.tool.handle({'action': 'span'}, session_id='sid').get('error') == 'not_owner_turn'
+    if compressed:
+        e.compression_tip = lambda sid: 'compressed' if sid == 'sid' else sid
+        assert e.tool.handle({'action': 'span'}, session_id='compressed').get('error') == 'not_owner_turn'
+        assert e.intake.owner_turns['compressed'] == 'owner-turn'
     assert not e.store.span_list(KEY)
 
 
@@ -506,7 +512,7 @@ def test_regular_claim_refunded_after_span_open_cannot_return_to_queue(engine):
     assert len(e.ctx.calls) == 1 and rows(e, span)[0].state == 'claimed'
 
 
-def test_model_refund_and_replayed_start_count_the_occurrence_once(engine):
+def test_model_refund_still_counts_the_started_span_occurrence(engine):
     e = engine
     w = own(e)
     span, _ = open_span(e, turns=1)
@@ -519,11 +525,7 @@ def test_model_refund_and_replayed_start_count_the_occurrence_once(engine):
     assert e.interrupt(o, 'restart')
     e.refund_model_count(o)
     assert e.store.get_wake(w.id).model_turns == e.daily(KEY)['model_turns'] == 0
-    assert e.store.span_turns_used(rows(e, span)) == 0
-    e.clock.advance(900)
-    e.store.set_meta('provider_health', '')
-    e.tick()
-    assert rows(e, span)[-1].dedupe_key == f'span:{span.id}:2'
+    assert e.store.span_turns_used(rows(e, span)) == 1
 
 
 def test_restart_replay_does_not_consume_a_second_span_turn(engine):
@@ -555,7 +557,8 @@ def test_refunded_span_turn_recharged_on_restart_replay(engine):
     assert o.api_calls == 0
     e.intake.api_request_error(session_id='sid', turn_id='turn', status_code=503)
     assert e.interrupt(o, 'restart')
-    assert e.store.span_turns_used(rows(e, span)) == e.daily(KEY)['model_turns'] == 0
+    assert e.daily(KEY)['model_turns'] == 0
+    assert e.store.span_turns_used(rows(e, span)) == 1
     clear_gateway_turn_registry()
     e.intake = Intake(e)
     replay(e, wake, o)
@@ -570,6 +573,34 @@ def test_refunded_span_turn_recharged_on_restart_replay(engine):
     assert e.store.span_turns_used(rows(e, span)) == 1
     assert e.store.span_get(span.id).close_reason == 'turns_used'
     assert e.store.get_meta('model_refunded:' + o.id) is None
+
+
+def test_restart_poller_before_replay_does_not_schedule_a_second_span_turn(engine):
+    e = engine
+    wake = own(e)
+    span, _ = open_span(e, turns=1)
+    e.tick()
+    start(e)
+    occurrence, = rows(e, span)
+    assert occurrence.api_calls == 0
+    e.intake.api_request_error(session_id='sid', turn_id='turn', status_code=503)
+    e.close()
+    clear_gateway_turn_registry()
+    e.clock.advance(span.gap_s + 1)
+    restarted = Poller(e.ctx, e.store, e.policy, e.clock, paused=lambda: False,
+                       session_key_fn=lambda: KEY, compression_tip=lambda sid: sid)
+    try:
+        restarted.tick()
+        refunded = e.store.get_occurrence(wake.id, occurrence.dedupe_key)
+        assert refunded.state == 'interrupted'
+        assert e.store.get_wake(wake.id).model_turns == 0
+        replay(restarted, wake, refunded)
+        assert restarted.intake.flights['sid'].replay
+        assert [row.dedupe_key for row in rows(restarted, span)] == [occurrence.dedupe_key]
+        assert restarted.daily(KEY)['model_turns'] == 1
+        assert restarted.store.span_get(span.id).close_reason == 'turns_used'
+    finally:
+        restarted.close()
 
 
 def test_turn_finishing_after_close_cannot_advance_regular_schedule(engine, monkeypatch):

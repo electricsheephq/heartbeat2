@@ -818,8 +818,8 @@ class Store:
                 ' ORDER BY o.rowid', (f'span:{span_id}:*',))]
 
     def span_turns_used(self, occurrences):
-        return sum(o.started_at is not None and not self.get_meta('model_refunded:' + o.id)
-                   for o in occurrences)
+        # A refunded occurrence can still replay, so starting it uses a span slot.
+        return sum(o.started_at is not None for o in occurrences)
 
     def span_add_occurrence(self, wake_id, span_id, occurrences):
         # GC can prune older slots, and a fold can leave superseded slots on the previous wake.

@@ -403,7 +403,8 @@ class Intake:
                 key=self.bindings.pop(old)
                 self.bindings[sid]=key
                 self.turns[sid]=self.turns.pop(old,'')
-                if old in self.owner_turns: self.owner_turns[sid]=self.owner_turns.pop(old)
+                for turn_map in (self.owner_turns,self.span_agent_turns,self.span_blocked_turns):
+                    if old in turn_map: turn_map[sid]=turn_map.pop(old)
             if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
             f=self.flights.pop(old,None)
             if f:
