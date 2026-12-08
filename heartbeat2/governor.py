@@ -32,6 +32,8 @@ def pause(engine,wake,rule):
         return
     if s.cas_wake(current.id,current.status,expected_version=current.version,
                   status='paused',status_reason=f'governor:{rule}'):
+        if current.trigger_json.get('own_time'):
+            engine.close_wake_span(current.id,'wake_inactive')
         cache_line=engine.tool.cache_result(current)
         written=rule+(' · '+cache_line if cache_line else '')
         s.set_meta('card:'+current.id,written)
@@ -189,12 +191,13 @@ def pause_rule(engine,w):
     # would ask the owner about a wake the agent can't change (#185).
     if w.trigger_json.get('report_back'): return None
     s,p=engine.store,engine.policy
+    own_time=w.trigger_json.get('own_time')
     since=float(s.get_meta('ratio_since:'+w.id) or '-inf')
     history=[o for o in s.list_occurrences(w.id) if o.state=='done' and o.ended_at is not None and o.ended_at>since][-20:]
-    return ('noop' if w.noop_streak>=p.noop_pause_after else
+    return ('noop' if not own_time and w.noop_streak>=p.noop_pause_after else
             'ignored' if w.ignored_streak>=p.ignored_pause_after else
             'error' if w.error_streak>=p.error_pause_after else
-            'ratio' if len(history)>=12 and sum(value(engine,o) for o in history)/len(history)<.1 else None)
+            'ratio' if not own_time and len(history)>=12 and sum(value(engine,o) for o in history)/len(history)<.1 else None)
 
 
 def finish(engine,wake,occurrence):
@@ -212,8 +215,9 @@ def finish(engine,wake,occurrence):
             engine.ledger(w,**counts)
             return
         useful=value(engine,occurrence)
+        rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change'
         s.cas_wake(w.id,w.status,expected_version=w.version,
-            noop_streak=0 if useful else w.noop_streak+1,
+            noop_streak=0 if useful else w.noop_streak+int(not rest),
             error_streak=0,delivered=w.delivered+int(occurrence.delivered),
             **{k:getattr(w,k)+v for k,v in engine.usage_counts(occurrence).items()})
         engine.ledger(w,noops=1-useful,valuable=useful,delivered=int(occurrence.delivered),

@@ -22,8 +22,8 @@ from typing import Any
 
 from .clock import Clock
 from .grants import UNKNOWN_THREAD, grant_scope, thread_unknown
-from .model import (Wake, Occurrence, Session, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
-                    TERMINAL_OCCURRENCE_STATES)
+from .model import (Wake, Occurrence, Session, Span, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
+                    RUN_KEY_PREFIX, TERMINAL_OCCURRENCE_STATES, span_id_from_key)
 from .schedule import local_day
 from .serving import backend_epoch_alive, gateway_turn_state
 
@@ -32,6 +32,8 @@ SCHEMA_VERSION = 1
 BACKEND_NOTICE_RESERVATION_S = 3600
 HELD_REPORT_OUTCOMES = frozenset({'progress', 'done', 'needs_attention', 'blocked'})
 OWN_TIME_SCHEDULE_STATUSES = frozenset({'active', 'proposed', 'paused'})
+SPAN_IN_FLIGHT = frozenset({'claimed', 'started'})
+SPAN_FLOOR_PREFIX = 'span_floor:'
 # The characters str.strip() removes, so SQL trim() agrees with Python on what a blank summary is.
 _WHITESPACE = ''.join(chr(c) for c in range(0x3001) if chr(c).isspace())
 CACHE_FIELDS = {'cache_read_tokens','cache_write_tokens','warm_wakes','cold_wakes','cost_microusd','unpriced_calls'}
@@ -77,6 +79,13 @@ CREATE TABLE IF NOT EXISTS occurrences (
  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, error TEXT NOT NULL,
  PRIMARY KEY(wake_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS occurrences_state ON occurrences(state,claimed_at);
+CREATE INDEX IF NOT EXISTS occurrences_span_key ON occurrences(dedupe_key) WHERE dedupe_key GLOB 'span:*';
+CREATE TABLE IF NOT EXISTS spans (
+ id TEXT PRIMARY KEY, session_key TEXT NOT NULL, wake_id TEXT NOT NULL REFERENCES wakes(id),
+ opened_at REAL NOT NULL, ends_at REAL NOT NULL, turns_max INTEGER NOT NULL, gap_s INTEGER NOT NULL,
+ thread_id TEXT, closed_at REAL, close_reason TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS spans_open ON spans(session_key) WHERE closed_at IS NULL;
+CREATE INDEX IF NOT EXISTS spans_history ON spans(session_key,opened_at);
 CREATE TABLE IF NOT EXISTS events (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, session_key TEXT,
  chat_id TEXT, payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB))<=4096),
@@ -696,8 +705,17 @@ class Store:
                 (epoch, pid, self.clock.now(), wake_id, dedupe_key)).rowcount == 1
 
     def refund(self, wake_id: str, dedupe_key: str, *, attempt: int, error: str = "") -> bool:
-        return self.cas_occurrence(wake_id, dedupe_key, "claimed", "pending", attempt=attempt,
-                                   epoch=None, pid=None, claimed_at=None, error=error)
+        with self.atomic():
+            state = "pending"
+            if span_id := span_id_from_key(dedupe_key):
+                span = self.span_get(span_id)
+                if span is not None and span.closed_at is not None:
+                    state, error = "superseded", "span_closed"
+            elif self.span_list(wake_id=wake_id, open_only=True):
+                # The regular turn might have been claimed before the span opened.
+                state, error = "superseded", "span_opened"
+            return self.cas_occurrence(wake_id, dedupe_key, "claimed", state, attempt=attempt,
+                                       epoch=None, pid=None, claimed_at=None, error=error)
 
     def start(self, wake_id: str, dedupe_key: str, *, attempt: int) -> bool:
         return self.cas_occurrence(wake_id, dedupe_key, "claimed", "started", attempt=attempt,
@@ -769,6 +787,121 @@ class Store:
                 f"SELECT 1 FROM sessions WHERE session_key=? AND NOT ({self._host_filter('session_key')})",
                 (key,)).fetchone() is not None
 
+    def span_list(self, session_key=None, *, wake_id=None, open_only=False, floor_pending=False):
+        clauses, values = [self._host_filter('spans.session_key')], []
+        for column, value in (('session_key', session_key), ('wake_id', wake_id)):
+            if value is not None:
+                clauses.append(f'spans.{column}=?')
+                values.append(value)
+        if open_only: clauses.append('closed_at IS NULL')
+        if floor_pending:
+            clauses.append("closed_at IS NOT NULL AND EXISTS (SELECT 1 FROM meta"
+                           " WHERE key=? || spans.id)")
+            values.append(SPAN_FLOOR_PREFIX)
+        with self._lock:
+            return [_record(Span, row) for row in self.connection.execute(
+                'SELECT spans.* FROM spans WHERE ' + ' AND '.join(clauses) +
+                ' ORDER BY opened_at DESC, spans.rowid DESC', values)]
+
+    def span_get(self, span_id):
+        with self._lock:
+            return _record(Span, self.connection.execute(
+                'SELECT * FROM spans WHERE id=? AND ' + self._host_filter('spans.session_key'),
+                (span_id,)).fetchone())
+
+    def span_occurrences(self, span_id):
+        # A fold can change the next turn's wake_id while keeping signed markers for old turns valid.
+        with self._lock:
+            return [_record(Occurrence, row) for row in self.connection.execute(
+                'SELECT o.* FROM occurrences o JOIN wakes w ON w.id=o.wake_id'
+                " WHERE o.dedupe_key GLOB 'span:*' AND o.dedupe_key GLOB ? AND " + self._host_filter('w.session_key') +
+                ' ORDER BY o.rowid', (f'span:{span_id}:*',))]
+
+    def span_turns_used(self, occurrences):
+        # A refunded occurrence can still replay, so starting it uses a span slot.
+        return sum(o.started_at is not None for o in occurrences)
+
+    def span_add_occurrence(self, wake_id, span_id, occurrences):
+        # GC can prune older slots, and a fold can leave superseded slots on the previous wake.
+        last_slot = int(occurrences[-1].dedupe_key.rsplit(':', 1)[1]) if occurrences else 0
+        self.add_occurrence(wake_id, f'span:{span_id}:{last_slot+1}')
+
+    def span_create(self, span):
+        with self.atomic():
+            self._insert_record('spans', span)
+            self.span_supersede_regular(span.wake_id)
+
+    def span_supersede_regular(self, wake_id):
+        for occurrence in self.list_occurrences(wake_id, state='pending'):
+            if not occurrence.dedupe_key.startswith(RUN_KEY_PREFIX) and not span_id_from_key(occurrence.dedupe_key):
+                self.cas_occurrence(wake_id, occurrence.dedupe_key, 'pending', 'superseded',
+                                    force_silent=True, error='span_opened')
+
+    def span_clamp(self, span, *, ends_at, turns_max, gap_s):
+        with self.atomic():
+            self.connection.execute('UPDATE spans SET ends_at=?, turns_max=?, gap_s=? WHERE id=?',
+                                    (ends_at, turns_max, gap_s, span.id))
+        return replace(span, ends_at=ends_at, turns_max=turns_max, gap_s=gap_s)
+
+    def span_schedule_floor(self, span, minimum=0):
+        wake = self.get_wake(span.wake_id)
+        if wake is None: return minimum
+        floor = max(minimum, span.closed_at + (wake.eff_interval_s or 0))
+        if wake.next_due_at is None or wake.next_due_at < floor:
+            self.cas_wake(wake.id, wake.status, expected_version=wake.version, next_due_at=floor)
+        return floor
+
+    def span_close(self, span, reason):
+        with self.atomic():
+            closed = replace(span, closed_at=self.clock.now(), close_reason=reason)
+            if not self.connection.execute(
+                    'UPDATE spans SET closed_at=?, close_reason=? WHERE id=? AND closed_at IS NULL',
+                    (closed.closed_at, reason, span.id)).rowcount:
+                return 0
+            occurrences = self.span_occurrences(span.id)
+            cancelled = 0
+            for o in occurrences:
+                if o.state == 'pending':
+                    error = 'span_ended' if reason == 'span_ended' else 'span_closed'
+                    cancelled += self.cas_occurrence(o.wake_id, o.dedupe_key, 'pending', 'superseded',
+                                                     force_silent=True, error=error)
+            floor = self.span_schedule_floor(closed)
+            if any(o.state in SPAN_IN_FLIGHT for o in occurrences):
+                self.set_meta(SPAN_FLOOR_PREFIX + span.id, str(floor))
+            return cancelled
+
+    def span_reapply_floor(self, span):
+        if any(o.state in SPAN_IN_FLIGHT for o in self.span_occurrences(span.id)): return
+        key = SPAN_FLOOR_PREFIX + span.id
+        recorded = self.get_meta(key)
+        if recorded is not None:
+            self.span_schedule_floor(span, float(recorded))
+            self.connection.execute('DELETE FROM meta WHERE key=?', (key,))
+
+    def span_fold(self, root, child):
+        open_spans = self.span_list(root, open_only=True) + self.span_list(child, open_only=True)
+        if open_spans:
+            survivor = min(open_spans, key=lambda span: span.opened_at)
+            wake = next((w for w in self.list_wakes(root, status='active') if w.trigger_json.get('own_time')), None)
+            for span in open_spans:
+                if wake is None or span.id != survivor.id:
+                    self.span_close(span, 'folded')
+                elif span.wake_id != wake.id:
+                    occurrences = self.span_occurrences(span.id)
+                    replace_pending = False
+                    for o in occurrences:
+                        if o.state in {'pending', 'claimed'}:
+                            superseded = self.cas_occurrence(o.wake_id, o.dedupe_key, o.state, 'superseded',
+                                                             attempt=o.attempt, force_silent=True, error='folded_own_time')
+                            if superseded and o.state == 'pending':
+                                replace_pending = True
+                    self.connection.execute('UPDATE spans SET wake_id=? WHERE id=?', (wake.id, span.id))
+                    if replace_pending:
+                        self.span_add_occurrence(wake.id, span.id, occurrences)
+            if wake is not None:
+                self.span_supersede_regular(wake.id)
+        self.connection.execute('UPDATE spans SET session_key=? WHERE session_key=?', (root, child))
+
     def fold_chat(self, root, younger):
         """Move only local rows visible to this host, keeping wake/occurrence IDs."""
         from .policy import LOCAL_SURFACES
@@ -793,6 +926,7 @@ class Store:
                     busy_since=busy.busy_since, busy_epoch=busy.busy_epoch, **latest)
                 self._fold_own_time(root, key)
                 self.connection.execute("UPDATE wakes SET session_key=?,version=version+1 WHERE session_key=?", (root,key))
+                self.span_fold(root, key)
                 self.connection.execute("UPDATE events SET session_key=? WHERE session_key=? AND consumed_at IS NULL", (root,key))
                 self._fold_chat_meta(root,key)
                 self.connection.execute("DELETE FROM sessions WHERE session_key=?", (key,))
@@ -817,7 +951,7 @@ class Store:
             if wake.id != survivor.id and self.cas_wake(wake.id, wake.status, expected_version=wake.version,
                                                         status='cancelled', status_reason=reason):
                 for occurrence in self.list_occurrences(wake.id):
-                    if occurrence.state in {'pending', 'claimed'}:
+                    if occurrence.state in {'pending', 'claimed'} and not span_id_from_key(occurrence.dedupe_key):
                         self.cas_occurrence(wake.id, occurrence.dedupe_key, occurrence.state, 'superseded',
                                             attempt=occurrence.attempt, force_silent=True, error=reason)
 
