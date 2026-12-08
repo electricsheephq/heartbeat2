@@ -1,5 +1,5 @@
 name: heartbeat2
-version: "0.5.10"
+version: "0.6.0"
 description: >-
   HeartBeat 2.0: your agent's own time between your messages. Roles it owns, follow-ups,
   own-time turns and free deterministic watchers, all in the conversation that armed them and
@@ -95,6 +95,27 @@ config_schema:
     max: 168
     label: "Own time (hours between turns)"
     description: "0 = off. The agent gets a turn of its own this often to work on its roles, follow things up, reflect or rest. Each is a full model turn; quiet hours hold its messages, not its work."
+  own_time_span_minutes:
+    type: int
+    default: 60
+    min: 0
+    max: 180
+    label: "Own-time span length (minutes)"
+    description: "Longest own-time span. 0 turns spans off."
+  own_time_span_turns:
+    type: int
+    default: 4
+    min: 1
+    max: 8
+    label: "Turns per own-time span"
+    description: "Maximum model turns in a single span."
+  own_time_spans_per_day:
+    type: int
+    default: 2
+    min: 0
+    max: 6
+    label: "Own-time spans per day"
+    description: "Maximum spans per chat, per local day."
   own_time_note:
     type: str
     default: ""
@@ -109,7 +130,7 @@ config_schema:
     type: str
     default: ""
     label: "Own time playbox"
-    description: "Name up to 5 comma-separated paths, up to 200 characters each, in the own-time note. HeartBeat only mentions them."
+    description: "Name up to 5 comma-separated paths, up to 200 characters each, in the own-time note. Listing a path here never makes HeartBeat read it: HeartBeat only mentions these paths and its pointer check skips them. A file inside one is read only if it is also the own-time note file or the agent imports it by name."
   daily_cost_limit_usd:
     type: number
     default: 0

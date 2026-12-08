@@ -22,8 +22,8 @@ from typing import Any
 
 from .clock import Clock
 from .grants import UNKNOWN_THREAD, grant_scope, thread_unknown
-from .model import (Wake, Occurrence, Session, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
-                    TERMINAL_OCCURRENCE_STATES)
+from .model import (Wake, Occurrence, Session, Span, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
+                    RUN_KEY_PREFIX, TERMINAL_OCCURRENCE_STATES, span_id_from_key)
 from .schedule import local_day
 from .serving import backend_epoch_alive, gateway_turn_state
 
@@ -32,6 +32,8 @@ SCHEMA_VERSION = 1
 BACKEND_NOTICE_RESERVATION_S = 3600
 HELD_REPORT_OUTCOMES = frozenset({'progress', 'done', 'needs_attention', 'blocked'})
 OWN_TIME_SCHEDULE_STATUSES = frozenset({'active', 'proposed', 'paused'})
+SPAN_IN_FLIGHT = frozenset({'claimed', 'started'})
+SPAN_FLOOR_PREFIX = 'span_floor:'
 # The characters str.strip() removes, so SQL trim() agrees with Python on what a blank summary is.
 _WHITESPACE = ''.join(chr(c) for c in range(0x3001) if chr(c).isspace())
 CACHE_FIELDS = {'cache_read_tokens','cache_write_tokens','warm_wakes','cold_wakes','cost_microusd','unpriced_calls'}
@@ -77,6 +79,28 @@ CREATE TABLE IF NOT EXISTS occurrences (
  tokens_in INTEGER NOT NULL, tokens_out INTEGER NOT NULL, error TEXT NOT NULL,
  PRIMARY KEY(wake_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS occurrences_state ON occurrences(state,claimed_at);
+CREATE INDEX IF NOT EXISTS occurrences_span_key ON occurrences(dedupe_key) WHERE dedupe_key GLOB 'span:*';
+CREATE TABLE IF NOT EXISTS spans (
+ id TEXT PRIMARY KEY, session_key TEXT NOT NULL, wake_id TEXT NOT NULL REFERENCES wakes(id),
+ opened_at REAL NOT NULL, ends_at REAL NOT NULL, turns_max INTEGER NOT NULL, gap_s INTEGER NOT NULL,
+ thread_id TEXT, closed_at REAL, close_reason TEXT);
+CREATE UNIQUE INDEX IF NOT EXISTS spans_open ON spans(session_key) WHERE closed_at IS NULL;
+CREATE INDEX IF NOT EXISTS spans_history ON spans(session_key,opened_at);
+CREATE TABLE IF NOT EXISTS bridge_threads (
+ id TEXT PRIMARY KEY, title TEXT NOT NULL CHECK(length(title)<=80),
+ pointer TEXT CHECK(length(pointer)<=300), stopped_at TEXT NOT NULL CHECK(length(stopped_at)<=2000),
+ state TEXT NOT NULL CHECK(state IN ('active','shelved','done')),
+ created_at REAL NOT NULL, updated_at REAL NOT NULL, last_touched_at REAL NOT NULL,
+ untouched_turns INTEGER NOT NULL DEFAULT 0, asked_shelve_at REAL, asked_still_at REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS bridge_one_active ON bridge_threads(state) WHERE state='active';
+CREATE TABLE IF NOT EXISTS postcards (
+ id TEXT PRIMARY KEY, session_key TEXT NOT NULL, text TEXT NOT NULL CHECK(length(text)<=1000),
+ text_sha256 TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('tucked','shown','archived','withdrawn')),
+ thread_id TEXT, source TEXT NOT NULL CHECK(source IN ('own_time','import')),
+ created_at REAL NOT NULL, shown_at REAL, shown_turn TEXT, archived_at REAL,
+ reserved_by TEXT, reserved_at REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS postcards_chat_text ON postcards(session_key,text_sha256);
+CREATE INDEX IF NOT EXISTS postcards_state_created ON postcards(state,created_at);
 CREATE TABLE IF NOT EXISTS events (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, session_key TEXT,
  chat_id TEXT, payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB))<=4096),
@@ -696,8 +720,17 @@ class Store:
                 (epoch, pid, self.clock.now(), wake_id, dedupe_key)).rowcount == 1
 
     def refund(self, wake_id: str, dedupe_key: str, *, attempt: int, error: str = "") -> bool:
-        return self.cas_occurrence(wake_id, dedupe_key, "claimed", "pending", attempt=attempt,
-                                   epoch=None, pid=None, claimed_at=None, error=error)
+        with self.atomic():
+            state = "pending"
+            if span_id := span_id_from_key(dedupe_key):
+                span = self.span_get(span_id)
+                if span is not None and span.closed_at is not None:
+                    state, error = "superseded", "span_closed"
+            elif self.span_list(wake_id=wake_id, open_only=True):
+                # The regular turn might have been claimed before the span opened.
+                state, error = "superseded", "span_opened"
+            return self.cas_occurrence(wake_id, dedupe_key, "claimed", state, attempt=attempt,
+                                       epoch=None, pid=None, claimed_at=None, error=error)
 
     def start(self, wake_id: str, dedupe_key: str, *, attempt: int) -> bool:
         return self.cas_occurrence(wake_id, dedupe_key, "claimed", "started", attempt=attempt,
@@ -769,6 +802,363 @@ class Store:
                 f"SELECT 1 FROM sessions WHERE session_key=? AND NOT ({self._host_filter('session_key')})",
                 (key,)).fetchone() is not None
 
+    def postcards_text(self, *, session_key=None, ids=None, archive=False, before=None):
+        """Only for the two model-context paths and the bridge list tool."""
+        return self.postcard_select(session_key=session_key, ids=ids, archive=archive, before=before)
+
+    def postcard_select(self, *, session_key, ids, archive, before):
+        where = self._host_filter('postcards.session_key')
+        order = 'created_at, rowid'
+        params = ()
+        if ids is not None:
+            if not ids: return []
+            where += ' AND id IN (' + ','.join('?' for _ in ids) + ')'
+            params = ids
+        elif archive:
+            where += " AND state IN ('shown','archived')"
+            order = 'created_at DESC, rowid DESC LIMIT 20'
+            if before is not None:
+                where += (" AND (created_at,rowid) < (SELECT created_at,rowid FROM postcards"
+                          " WHERE id=? AND state IN ('shown','archived') AND "
+                          + self._host_filter('postcards.session_key') + ')')
+                params = (before,)
+        else:
+            where += " AND session_key=? AND state='tucked'"
+            params = (session_key,)
+        with self._lock:
+            return [dict(row) for row in self.connection.execute(
+                'SELECT id,text,state,created_at,shown_at,archived_at FROM postcards WHERE '
+                + where + ' ORDER BY ' + order, params)]
+
+    def postcard_insert(self, session_key, texts, *, state, source):
+        """Check duplicates and the tucked cap before inserting any of the batch."""
+        digests = {hashlib.sha256(text.encode()).hexdigest(): text for text in texts}
+        with self.atomic():
+            existing = {row['text_sha256']: row for row in self.connection.execute(
+                'SELECT id,text_sha256,state FROM postcards WHERE session_key=?', (session_key,))}
+            pending = [(digest, text) for digest, text in digests.items() if digest not in existing]
+            if source == 'own_time' and not pending:
+                row = existing[next(iter(digests))]
+                return {'ok': True, 'id': row['id'], 'state': row['state']}
+            if state == 'tucked' and pending and (
+                    sum(row['state'] == 'tucked' for row in existing.values()) + len(pending) > 5):
+                return {'error': 'tucked_cap'}
+            now, thread = self.clock.now(), self.bridge_active_id()
+            rows = [('pc_' + secrets.token_hex(4), session_key, text, digest, state, thread, source, now,
+                     now if state == 'archived' else None) for digest, text in pending]
+            self.connection.executemany(
+                'INSERT INTO postcards (id,session_key,text,text_sha256,state,thread_id,source,created_at,archived_at)'
+                ' VALUES (?,?,?,?,?,?,?,?,?)', rows)
+            if source == 'own_time':
+                return {'ok': True, 'id': rows[0][0], 'state': state}
+            return {'ok': True, 'imported': len(rows), 'duplicates_skipped': len(texts) - len(rows)}
+
+    def postcard_withdraw(self, card_id):
+        with self.atomic():
+            return bool(self.connection.execute(
+                "UPDATE postcards SET state='withdrawn' WHERE id=? AND "
+                + self._host_filter('postcards.session_key'), (card_id,)).rowcount)
+
+    def postcard_reserve(self, session_id, turn, epoch, *, line_budget):
+        """Reserve the oldest prefix that fits, including each bullet and its leading newline."""
+        report_key = 'postcard_report:' + session_id
+        with self.atomic():
+            if self.get_meta(report_key): return []
+            ids = []
+            for card_id, text in self.connection.execute(
+                    "SELECT id,text FROM postcards WHERE state='tucked' AND reserved_by IS NULL AND "
+                    + self._host_filter('postcards.session_key') + ' ORDER BY created_at,rowid LIMIT 3'):
+                if line_budget is not None:
+                    line_budget -= len(text) + len('\n- ')
+                    if line_budget < 0:
+                        break
+                ids.append(card_id)
+            if ids:
+                reservation = _json({'session_id': session_id, 'turn': turn, 'epoch': epoch})
+                self.connection.executemany(
+                    'UPDATE postcards SET reserved_by=?,reserved_at=? WHERE id=?',
+                    ((reservation, self.clock.now(), card_id) for card_id in ids))
+                self.set_meta(report_key, _json({'turn': turn, 'epoch': epoch, 'ids': ids}))
+            return ids
+
+    def postcard_finish(self, session_id, turn, epoch, *, shown=False):
+        """Clear only this reservation. Withdrawals and earlier shown timestamps survive."""
+        with self.atomic():
+            key = 'postcard_report:' + session_id
+            batch = json.loads(self.get_meta(key) or '{}')
+            if not batch or (turn, epoch) != (batch['turn'], batch['epoch']): return
+            reservation = _json({'session_id': session_id, 'turn': turn, 'epoch': epoch})
+            self.connection.execute('DELETE FROM meta WHERE key=?', (key,))
+            if shown:
+                self.connection.executemany(
+                    "UPDATE postcards SET state='shown',shown_at=?,shown_turn=?"
+                    " WHERE id=? AND state IN ('tucked','archived')",
+                    ((self.clock.now(), turn, card_id) for card_id in batch['ids']))
+            remaining = {}
+            for name, receipt in self.postcard_reports():
+                for card_id in receipt['ids']:
+                    remaining.setdefault(card_id, _json({'session_id': name.removeprefix('postcard_report:'),
+                                                         'turn': receipt['turn'], 'epoch': receipt['epoch']}))
+            for card_id in batch['ids']:
+                # Already-delivered duplicates can fold while both turns are live.
+                # Keep the survivor held until the other receipt also ends.
+                next_owner = remaining.get(card_id)
+                self.connection.execute(
+                    'UPDATE postcards SET reserved_by=?,reserved_at=CASE WHEN ? IS NULL THEN NULL ELSE reserved_at END'
+                    ' WHERE id=? AND reserved_by=?', (next_owner, next_owner, card_id, reservation))
+
+    def postcard_batch(self, session_id):
+        return json.loads(self.get_meta('postcard_report:' + session_id) or '{}')
+
+    def postcard_reports(self):
+        return [(name, json.loads(value)) for name, value in self.connection.execute(
+            "SELECT key,value FROM meta WHERE key GLOB 'postcard_report:*' AND value<>'' ORDER BY key")]
+
+    def postcard_follow(self, old, sid):
+        batch = self.postcard_batch(old)
+        if not batch: return
+        identity = {'session_id': old, 'turn': batch['turn'], 'epoch': batch['epoch']}
+        previous = _json(identity)
+        identity['session_id'] = sid
+        self.connection.execute('UPDATE postcards SET reserved_by=? WHERE reserved_by=?', (_json(identity), previous))
+        self.set_meta('postcard_report:' + sid, _json(batch))
+        self.connection.execute('DELETE FROM meta WHERE key=?', ('postcard_report:' + old,))
+
+    def postcard_reservations(self):
+        held = {row[0] for row in self.connection.execute(
+            'SELECT id FROM postcards WHERE reserved_by IS NOT NULL AND ' + self._host_filter('postcards.session_key'))}
+        return [(name.removeprefix('postcard_report:'), batch['turn'], batch['epoch'])
+                for name, batch in self.postcard_reports() if held.intersection(batch['ids'])]
+
+    def postcard_archive(self, now):
+        self.connection.execute(
+            "UPDATE postcards SET state='archived',archived_at=? WHERE state='tucked'"
+            ' AND created_at<=? AND ' + self._host_filter('postcards.session_key'),
+            (now, now - 7 * 86400))
+
+    def postcard_fold(self, root, child):
+        precedence = {'withdrawn': 0, 'archived': 1, 'tucked': 2, 'shown': 3}
+        duplicates = self.connection.execute(
+            'SELECT c.id AS child_id, r.id AS root_id FROM postcards c JOIN postcards r'
+            ' ON c.text_sha256=r.text_sha256 WHERE c.session_key=? AND r.session_key=?',
+            (child, root)).fetchall()
+        remap = {}
+        for pair in duplicates:
+            old, keep = pair['child_id'], pair['root_id']
+            columns = ('id,state,created_at,shown_at,shown_turn,archived_at,reserved_by,reserved_at')
+            rows = [self.connection.execute('SELECT ' + columns + ' FROM postcards WHERE id=?', (card_id,)).fetchone()
+                    for card_id in (keep, old)]
+            winner = max(rows, key=lambda row: precedence[row['state']])
+            held = min((row for row in rows if row['reserved_by']),
+                       key=lambda row: row['reserved_at'], default=winner)
+            self.connection.execute(
+                'UPDATE postcards SET state=?,created_at=?,shown_at=?,shown_turn=?,archived_at=?,'
+                'reserved_by=?,reserved_at=? WHERE id=?',
+                (winner['state'], min(row['created_at'] for row in rows), winner['shown_at'], winner['shown_turn'],
+                 winner['archived_at'], held['reserved_by'], held['reserved_at'], keep))
+            self.connection.execute('DELETE FROM postcards WHERE id=?', (old,))
+            remap[old] = keep
+        self.connection.execute('UPDATE postcards SET session_key=? WHERE session_key=?', (root, child))
+        if remap:
+            for name, batch in self.postcard_reports():
+                ids = list(dict.fromkeys(remap.get(card_id, card_id) for card_id in batch['ids']))
+                if ids != batch['ids']:
+                    self.set_meta(name, _json({**batch, 'ids': ids}))
+
+    def span_gc(self, now):
+        old = 'closed_at IS NOT NULL AND opened_at<? AND ' + self._host_filter('spans.session_key')
+        cutoff = now - 30 * 86400
+        self.connection.execute('DELETE FROM meta WHERE key IN (SELECT ? || id FROM spans WHERE ' + old + ')',
+                                (SPAN_FLOOR_PREFIX, cutoff))
+        self.connection.execute('DELETE FROM spans WHERE ' + old, (cutoff,))
+
+    def span_list(self, session_key=None, *, wake_id=None, open_only=False, floor_pending=False):
+        clauses, values = [self._host_filter('spans.session_key')], []
+        for column, value in (('session_key', session_key), ('wake_id', wake_id)):
+            if value is not None:
+                clauses.append(f'spans.{column}=?')
+                values.append(value)
+        if open_only: clauses.append('closed_at IS NULL')
+        if floor_pending:
+            clauses.append("closed_at IS NOT NULL AND EXISTS (SELECT 1 FROM meta"
+                           " WHERE key=? || spans.id)")
+            values.append(SPAN_FLOOR_PREFIX)
+        with self._lock:
+            return [_record(Span, row) for row in self.connection.execute(
+                'SELECT spans.* FROM spans WHERE ' + ' AND '.join(clauses) +
+                ' ORDER BY opened_at DESC, spans.rowid DESC', values)]
+
+    def span_get(self, span_id):
+        with self._lock:
+            return _record(Span, self.connection.execute(
+                'SELECT * FROM spans WHERE id=? AND ' + self._host_filter('spans.session_key'),
+                (span_id,)).fetchone())
+
+    def span_record_thread(self, span_id, thread_id):
+        self.connection.execute('UPDATE spans SET thread_id=? WHERE id=?', (thread_id, span_id))
+
+    def span_thread_history(self, thread_id, since, now, current_span):
+        first = self.connection.execute('SELECT min(opened_at) FROM spans').fetchone()[0]
+        if first is None or first > since:
+            return 0
+        count, same = self.connection.execute(
+            """SELECT count(*), count(CASE WHEN thread_id=? THEN 1 END) FROM spans
+               WHERE closed_at BETWEEN ? AND ? AND id!=?""",
+            (thread_id, since, now, current_span)).fetchone()
+        return count if count == same else 0
+
+    def bridge_active_id(self):
+        row = self.connection.execute("SELECT id FROM bridge_threads WHERE state='active'").fetchone()
+        return row[0] if row else None
+
+    def bridge_threads_text(self, *, context=False):
+        with self.thread_lock:
+            if context:
+                active = self.connection.execute("SELECT * FROM bridge_threads WHERE state='active'").fetchone()
+                shelf = self.connection.execute(
+                    "SELECT title FROM bridge_threads WHERE state='shelved' ORDER BY updated_at DESC, rowid DESC LIMIT 5")
+                return active, [row[0] for row in shelf]
+            return [dict(row) for row in self.connection.execute(
+                'SELECT id,title,pointer,stopped_at,state FROM bridge_threads ORDER BY updated_at DESC,rowid DESC')]
+
+    def bridge_set(self, title, pointer, stopped_at):
+        with self.atomic():
+            now = self.clock.now()
+            thread_id = self.bridge_active_id()
+            if thread_id is None:
+                thread_id = 't_' + secrets.token_hex(4)
+                self.connection.execute(
+                    """INSERT INTO bridge_threads (id,title,pointer,stopped_at,state,created_at,updated_at,last_touched_at)
+                       VALUES (?,?,?,?,'active',?,?,?)""",
+                    (thread_id, title, pointer, stopped_at, now, now, now))
+            else:
+                self.connection.execute(
+                    """UPDATE bridge_threads SET title=?,pointer=?,stopped_at=?,updated_at=?,last_touched_at=?,
+                       untouched_turns=0,asked_shelve_at=NULL WHERE id=?""",
+                    (title, pointer, stopped_at, now, now, thread_id))
+            return thread_id
+
+    def bridge_change_state(self, op, thread_id):
+        with self.atomic():
+            active = self.bridge_active_id()
+            if op == 'shelve':
+                thread_id = active
+            row = self.connection.execute('SELECT state FROM bridge_threads WHERE id=?', (thread_id,)).fetchone()
+            if row is None:
+                return None
+            state = {'shelve': 'shelved', 'switch': 'active', 'done': 'done'}[op]
+            now = self.clock.now()
+            if op == 'switch' and active != thread_id:
+                self.connection.execute("UPDATE bridge_threads SET state='shelved',updated_at=? WHERE id=?", (now, active))
+            if row[0] != state:
+                self.connection.execute('UPDATE bridge_threads SET state=?,updated_at=? WHERE id=?', (state, now, thread_id))
+            return thread_id, state
+
+    def bridge_count_untouched(self, touched):
+        thread_id = self.bridge_active_id()
+        if thread_id and thread_id not in touched:
+            self.connection.execute('UPDATE bridge_threads SET untouched_turns=untouched_turns+1 WHERE id=?', (thread_id,))
+
+    def bridge_record_questions(self, thread_id, *, shelve, still):
+        now = self.clock.now()
+        self.connection.execute(
+            """UPDATE bridge_threads SET asked_shelve_at=coalesce(asked_shelve_at,?),
+               asked_still_at=coalesce(asked_still_at,?) WHERE id=?""",
+            (now if shelve else None, now if still else None, thread_id))
+
+    def span_occurrences(self, span_id):
+        # A fold can change the next turn's wake_id while keeping signed markers for old turns valid.
+        with self._lock:
+            return [_record(Occurrence, row) for row in self.connection.execute(
+                'SELECT o.* FROM occurrences o JOIN wakes w ON w.id=o.wake_id'
+                " WHERE o.dedupe_key GLOB 'span:*' AND o.dedupe_key GLOB ? AND " + self._host_filter('w.session_key') +
+                ' ORDER BY o.rowid', (f'span:{span_id}:*',))]
+
+    def span_turns_used(self, occurrences):
+        # A refunded occurrence can still replay, so starting it uses a span slot.
+        return sum(o.started_at is not None for o in occurrences)
+
+    def span_add_occurrence(self, wake_id, span_id, occurrences):
+        # GC can prune older slots, and a fold can leave superseded slots on the previous wake.
+        last_slot = int(occurrences[-1].dedupe_key.rsplit(':', 1)[1]) if occurrences else 0
+        self.add_occurrence(wake_id, f'span:{span_id}:{last_slot+1}')
+
+    def span_create(self, span):
+        with self.atomic():
+            self._insert_record('spans', span)
+            self.span_supersede_regular(span.wake_id)
+
+    def span_supersede_regular(self, wake_id):
+        for occurrence in self.list_occurrences(wake_id, state='pending'):
+            if not occurrence.dedupe_key.startswith(RUN_KEY_PREFIX) and not span_id_from_key(occurrence.dedupe_key):
+                self.cas_occurrence(wake_id, occurrence.dedupe_key, 'pending', 'superseded',
+                                    force_silent=True, error='span_opened')
+
+    def span_clamp(self, span, *, ends_at, turns_max, gap_s):
+        with self.atomic():
+            self.connection.execute('UPDATE spans SET ends_at=?, turns_max=?, gap_s=? WHERE id=?',
+                                    (ends_at, turns_max, gap_s, span.id))
+        return replace(span, ends_at=ends_at, turns_max=turns_max, gap_s=gap_s)
+
+    def span_schedule_floor(self, span, minimum=0):
+        wake = self.get_wake(span.wake_id)
+        if wake is None: return minimum
+        floor = max(minimum, span.closed_at + (wake.eff_interval_s or 0))
+        if wake.next_due_at is None or wake.next_due_at < floor:
+            self.cas_wake(wake.id, wake.status, expected_version=wake.version, next_due_at=floor)
+        return floor
+
+    def span_close(self, span, reason):
+        with self.atomic():
+            closed = replace(span, closed_at=self.clock.now(), close_reason=reason)
+            if not self.connection.execute(
+                    'UPDATE spans SET closed_at=?, close_reason=? WHERE id=? AND closed_at IS NULL',
+                    (closed.closed_at, reason, span.id)).rowcount:
+                return 0
+            occurrences = self.span_occurrences(span.id)
+            cancelled = 0
+            for o in occurrences:
+                if o.state == 'pending':
+                    error = 'span_ended' if reason == 'span_ended' else 'span_closed'
+                    cancelled += self.cas_occurrence(o.wake_id, o.dedupe_key, 'pending', 'superseded',
+                                                     force_silent=True, error=error)
+            floor = self.span_schedule_floor(closed)
+            if any(o.state in SPAN_IN_FLIGHT for o in occurrences):
+                self.set_meta(SPAN_FLOOR_PREFIX + span.id, str(floor))
+            return cancelled
+
+    def span_reapply_floor(self, span):
+        if any(o.state in SPAN_IN_FLIGHT for o in self.span_occurrences(span.id)): return
+        key = SPAN_FLOOR_PREFIX + span.id
+        recorded = self.get_meta(key)
+        if recorded is not None:
+            self.span_schedule_floor(span, float(recorded))
+            self.connection.execute('DELETE FROM meta WHERE key=?', (key,))
+
+    def span_fold(self, root, child):
+        open_spans = self.span_list(root, open_only=True) + self.span_list(child, open_only=True)
+        if open_spans:
+            survivor = min(open_spans, key=lambda span: span.opened_at)
+            wake = next((w for w in self.list_wakes(root, status='active') if w.trigger_json.get('own_time')), None)
+            for span in open_spans:
+                if wake is None or span.id != survivor.id:
+                    self.span_close(span, 'folded')
+                elif span.wake_id != wake.id:
+                    occurrences = self.span_occurrences(span.id)
+                    replace_pending = False
+                    for o in occurrences:
+                        if o.state in {'pending', 'claimed'}:
+                            superseded = self.cas_occurrence(o.wake_id, o.dedupe_key, o.state, 'superseded',
+                                                             attempt=o.attempt, force_silent=True, error='folded_own_time')
+                            if superseded and o.state == 'pending':
+                                replace_pending = True
+                    self.connection.execute('UPDATE spans SET wake_id=? WHERE id=?', (wake.id, span.id))
+                    if replace_pending:
+                        self.span_add_occurrence(wake.id, span.id, occurrences)
+            if wake is not None:
+                self.span_supersede_regular(wake.id)
+        self.connection.execute('UPDATE spans SET session_key=? WHERE session_key=?', (root, child))
+
     def fold_chat(self, root, younger):
         """Move only local rows visible to this host, keeping wake/occurrence IDs."""
         from .policy import LOCAL_SURFACES
@@ -793,6 +1183,8 @@ class Store:
                     busy_since=busy.busy_since, busy_epoch=busy.busy_epoch, **latest)
                 self._fold_own_time(root, key)
                 self.connection.execute("UPDATE wakes SET session_key=?,version=version+1 WHERE session_key=?", (root,key))
+                self.span_fold(root, key)
+                self.postcard_fold(root, key)
                 self.connection.execute("UPDATE events SET session_key=? WHERE session_key=? AND consumed_at IS NULL", (root,key))
                 self._fold_chat_meta(root,key)
                 self.connection.execute("DELETE FROM sessions WHERE session_key=?", (key,))
@@ -817,7 +1209,7 @@ class Store:
             if wake.id != survivor.id and self.cas_wake(wake.id, wake.status, expected_version=wake.version,
                                                         status='cancelled', status_reason=reason):
                 for occurrence in self.list_occurrences(wake.id):
-                    if occurrence.state in {'pending', 'claimed'}:
+                    if occurrence.state in {'pending', 'claimed'} and not span_id_from_key(occurrence.dedupe_key):
                         self.cas_occurrence(wake.id, occurrence.dedupe_key, occurrence.state, 'superseded',
                                             attempt=occurrence.attempt, force_silent=True, error=reason)
 
@@ -828,6 +1220,11 @@ class Store:
         for prefix in ('human_context:', 'stop_hint_chat:', 'pending_human:key:', 'own_time_off:', 'own_time_on:'):
             before, child = pair(prefix)
             if not before and child: self.set_meta(prefix+root,child)
+        private_flags = pair('private_chat:')
+        for flag in ('0', '1'):
+            if flag in private_flags:
+                self.set_meta('private_chat:'+root, flag)
+                break
         if self.get_meta('own_time_off:'+root)=='1' and self.get_meta('own_time_on:'+root):
             self.set_meta('own_time_on:'+root,'')
         before, child = pair('quiet:')
@@ -862,7 +1259,7 @@ class Store:
             self.connection.execute("DELETE FROM meta WHERE key=?", (name,))
         prefixes = ('human_context:', 'switched_notice:', 'notice:', 'stop_hint_chat:', 'quiet:',
                     'own_time_off:', 'own_time_on:', 'stall_notice:', 'pending_human:key:',
-                    'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:')
+                    'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
         self.connection.executemany("DELETE FROM meta WHERE key=?", ((prefix+key,) for prefix in prefixes))
         nonhuman = 'nonhuman:'+key+':'
         self.connection.execute("""DELETE FROM meta WHERE key>=? AND key<? AND NOT EXISTS (

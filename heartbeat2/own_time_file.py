@@ -1,5 +1,5 @@
 """Read a bounded owner note from the Hermes workspace at dispatch."""
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -89,55 +89,127 @@ def _hermes_dir_stats(home):
                 yield info
 
 
-def read_note_file(raw, manager):
+class _PathRefused(ValueError):
+    pass
+
+
+def _playbox_comparison_path(path):
+    return Path(os.path.normpath(path).casefold())
+
+
+@contextmanager
+def _confined_target(raw, manager, *, stat_only=False, playbox=()):
     try:
         workspace = _workspace(manager)
     except (Exception, SystemExit) as exc:
         if is_config_refusal(exc):
-            return None, 'Hermes config unavailable'
+            raise _PathRefused('Hermes config unavailable') from exc
         if isinstance(exc, SystemExit):
             raise
-        return None, 'Hermes workspace unavailable'
+        raise _PathRefused('Hermes workspace unavailable') from exc
     if workspace is None:
-        return None, 'the terminal runs on another host'
+        raise _PathRefused('the terminal runs on another host')
+    ws_raw = workspace
     try:
         workspace = workspace.resolve(strict=True)
         root = workspace.stat()
-    except Exception:
-        return None, 'Hermes workspace unavailable'
-    try:
-        path = (workspace / raw).resolve(strict=True)
-        if not path.is_relative_to(workspace):
-            return None, 'outside the workspace'
-        # Only Hermes directories strictly above the workspace may contain a readable note.
-        parents = [p.stat() for p in path.parents if p.is_relative_to(workspace)]
-        if any(os.path.samestat(home, parent) for home in _hermes_dir_stats(Path(manager.home_path))
-               for parent in parents):
-            return None, 'inside the Hermes home'
-        check_file_read(path)
+    except Exception as exc:
+        raise _PathRefused('Hermes workspace unavailable') from exc
+    target = workspace / raw
+    excluded = set()
+    if playbox:
+        ws_raw = Path(os.path.normpath(ws_raw))
+        home_raw = os.path.expanduser('~')
+        home = None
+        if home_raw != '~':
+            try:
+                home = Path(home_raw).resolve()
+            except Exception:
+                pass
+        home_raw = Path(os.path.normpath(home_raw))
+        # Rebase the prefixes lexically, without resolving the configured entries.
+        for entry in playbox:
+            spelling = Path(os.path.normpath(ws_raw / os.path.expanduser(entry)))
+            comparison = _playbox_comparison_path(spelling)
+            excluded.add(comparison)
+            for raw_base, resolved_base in ((ws_raw, workspace), (home_raw, home)):
+                if resolved_base is not None and comparison.is_relative_to(_playbox_comparison_path(raw_base)):
+                    remainder = spelling.parts[len(raw_base.parts):]
+                    excluded.add(_playbox_comparison_path(resolved_base.joinpath(*remainder)))
+    if any(_playbox_comparison_path(target).is_relative_to(path) for path in excluded):
+        raise _PathRefused('playbox paths are not checked')
+    path = target.resolve(strict=not stat_only)
+    if not path.is_relative_to(workspace):
+        raise _PathRefused('outside the workspace')
+    if any(_playbox_comparison_path(path).is_relative_to(exclusion) for exclusion in excluded):
+        raise _PathRefused('playbox paths are not checked')
+    # Only Hermes directories strictly above the workspace may contain a readable note.
+    parents = []
+    candidates = (path, *path.parents) if stat_only else path.parents
+    for parent in candidates:
+        if not parent.is_relative_to(workspace):
+            break
+        try:
+            parents.append(parent.stat())
+        except FileNotFoundError:
+            if not stat_only:
+                raise
+    if any(os.path.samestat(home, parent) for home in _hermes_dir_stats(Path(manager.home_path))
+           for parent in parents):
+        raise _PathRefused('inside the Hermes home')
+    check_file_read(path)
+    before = None
+    if not stat_only:
         before = path.stat()
         if not stat.S_ISREG(before.st_mode):
-            return None, 'not a regular file'
+            raise _PathRefused('not a regular file')
         if before.st_nlink > 1:
-            return None, 'file has multiple hard links'
-        # Walk the resolved names from an open root so directory swaps can't redirect the read.
-        flags = os.O_DIRECTORY | os.O_NOFOLLOW
-        with ExitStack() as stack:
-            directory = os.open(workspace, flags)
+            raise _PathRefused('file has multiple hard links')
+    # Walk the resolved names from an open root so directory swaps can't redirect the operation.
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        directory = os.open(workspace, flags)
+        stack.callback(os.close, directory)
+        if not os.path.samestat(root, os.fstat(directory)):
+            raise _PathRefused('workspace changed before reading')
+        for part in path.relative_to(workspace).parts[:-1]:
+            directory = os.open(part, flags, dir_fd=directory)
             stack.callback(os.close, directory)
-            if not os.path.samestat(root, os.fstat(directory)):
-                return None, 'workspace changed before reading'
-            for part in path.relative_to(workspace).parts[:-1]:
-                directory = os.open(part, flags, dir_fd=directory)
-                stack.callback(os.close, directory)
-            fd = os.open(path.name, os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        yield before, directory, '.' if path == workspace and stat_only else path.name
+
+
+def stat_workspace_path(raw, manager, *, playbox=()):
+    if raw.startswith('~'):
+        return 'not_checked', "home-relative paths aren't checked"
+    try:
+        with _confined_target(raw, manager, stat_only=True, playbox=playbox) as (_, directory, name):
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
+                return 'not_checked', 'not a file or directory'
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                return 'not_checked', 'file has multiple hard links'
+    except _PathRefused as exc:
+        return 'not_checked', str(exc)
+    except FileNotFoundError:
+        return 'missing', ''
+    except (OSError, ValueError, RuntimeError):
+        return 'not_checked', 'file unreadable or protected'
+    return 'found', ''
+
+
+def read_note_file(raw, manager, *, limit=NOTE_FILE_LIMIT):
+    try:
+        with _confined_target(raw, manager) as (before, directory, name):
+            fd = os.open(name, os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             with os.fdopen(fd, 'rb', buffering=0) as source:
                 opened = os.fstat(fd)
                 if not os.path.samestat(before, opened) or opened.st_nlink != 1:
                     return None, 'file changed before reading'
-                data = source.read(NOTE_FILE_LIMIT)
-                if max(opened.st_size, os.fstat(fd).st_size) > NOTE_FILE_LIMIT:
-                    return None, 'file is larger than 8 KiB'
+                data = source.read(limit + 1)
+                if max(opened.st_size, len(data), os.fstat(fd).st_size) > limit:
+                    return None, f'file is larger than {limit // 1024} KiB'
+    except _PathRefused as exc:
+        return None, str(exc)
     except FileNotFoundError:
         return None, 'file missing'
     except (OSError, ValueError, RuntimeError):

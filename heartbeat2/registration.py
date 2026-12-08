@@ -16,7 +16,7 @@ LOG=logging.getLogger('heartbeat2')
 PLUGIN_ROOT=Path(__file__).resolve().parents[1]
 # Every module of the plugin. A runtime imports them all up front, so plugin files replaced under a running process (an
 # upgrade without a reload) stay inert until the restart instead of mixing old and new modules (#207).
-MODULES=('cache','clock','commands','desk','governor','grants','intake','model','notifier','own_time_file','policy','poller',
+MODULES=('bridge','cache','clock','commands','desk','governor','grants','intake','model','notifier','own_time_file','policy','poller',
          'probes','schedule','serving','store','tool','tui_probe','voice_bridge','wake_text')
 
 
@@ -271,8 +271,11 @@ class Runtime:
             return json.dumps({'error':'engine_unavailable'})
 
     def command(self,raw_args,*,source=None):
-        from .grants import requested_action
+        from .grants import PRIVATE_ACTIONS, PRIVATE_LOCAL_UNSUPPORTED, requested_action
         action=requested_action(raw_args)
+        if action in PRIVATE_ACTIONS:
+            from .commands import local_private_command
+            if local_private_command(): return PRIVATE_LOCAL_UNSUPPORTED
         if action: return self._grant_command(raw_args,action,source)
         return self._command(raw_args)
 

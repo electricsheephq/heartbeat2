@@ -79,6 +79,27 @@ def test_carried_flight_responds_and_finishes_after_reconcile(engine, reopen, re
     assert 'sid' not in engine.intake.flights
 
 
+def test_pre_bridge_registry_flight_survives_reload(engine, reopen, monkeypatch):
+    o = _start(engine)
+    store = engine.store
+    state = store.turn_state
+    flight = state.flights['sid']
+    vars(flight).pop('bridge_touches', None)
+    # Model the registry and flight inherited from the pre-bridge plugin.
+    monkeypatch.setattr(sys, '_heartbeat2_gateway_turn_state_v1',
+                        {(store.path.resolve(), 'gateway'): (store.thread_lock, state)}, raising=False)
+    monkeypatch.setattr(sys, '_heartbeat2_gateway_turn_state_v2', {}, raising=False)
+
+    reloaded = reopen()
+    reloaded.reconcile()
+    assert reloaded.store.get_occurrence(o.wake_id, o.dedupe_key).state == 'started'
+    assert reloaded.intake.flights['sid'] is flight
+    assert reloaded.tool.handle(RESPOND, session_id='sid')['ok']
+    reloaded.intake.on_session_end(session_id='sid', turn_id='turn', completed=True)
+    finished = reloaded.store.get_occurrence(o.wake_id, o.dedupe_key)
+    assert (finished.state, finished.attempt, finished.outcome) == ('done', 1, 'no_change')
+
+
 @pytest.mark.parametrize(('field', 'mismatch'), [('attempt', 2), ('dedupe_key', 't:other')])
 def test_carried_flight_with_wrong_attempt_or_dedupe_is_refused(engine, reopen, field, mismatch):
     o = _start(engine)

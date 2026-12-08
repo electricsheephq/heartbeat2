@@ -21,7 +21,11 @@ def obj(properties):
 STR = {'type': 'string'}
 BOOL = {'type': 'boolean'}
 PARAMETERS = obj({
-    'action': {'type': 'string', 'enum': ['create', 'list', 'desk', 'update', 'pause', 'resume', 'cancel', 'respond', 'off']},
+    'action': {'type': 'string', 'enum': ['create', 'list', 'desk', 'update', 'pause', 'resume', 'cancel', 'respond', 'off', 'span', 'bridge']},
+    'op': {'type': 'string', 'enum': ['set', 'shelve', 'switch', 'done', 'list', 'tuck', 'withdraw', 'import']},
+    'pointer': STR, 'stopped_at': STR,
+    'text': STR, 'path': STR, 'split': STR, 'state': STR, 'before': STR,
+    'minutes': {'type': 'integer', 'minimum': 1}, 'turns': {'type': 'integer', 'minimum': 1},
     'id': STR, 'title': STR, 'note': STR, 'reason': STR, 'pause_for': STR,
     'trigger': obj({**{k: STR for k in ('kind','at','every','cron','after','path','pattern','url','check_every','deadline','cwd','task_id','board','message_id')},
                     'fire_on': {'type':'string','enum':['change','success','failure','json']},
@@ -46,7 +50,11 @@ RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
 DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake; '
-               'cancel to end it; off to stop checks for this chat. During a wake turn, use respond to set '
+               'cancel to end it; off to stop checks for this chat. Use span with optional minutes and turns during own time '
+               'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
+               'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), '
+               'tuck (text), withdraw (id), list (optional before), or import (path, split, optional state). '
+               'During a wake turn, use respond to set '
                'outcome and notify, optionally scratch/next_check; outcome=progress with notify=false and a summary is real work, never counted as idle. Bounds and clamps are reported. Never type silence markers. '
                'Results include a `cache` line; pick intervals the line marks warm. '
                'Results include a receipt line; tell the owner what it says, not a promise of your own. '
@@ -225,12 +233,34 @@ class Tool:
         return (created_in == 'human_turn' and bool(session_id) and bool(turn := e.intake.turns.get(session_id))
                 and e.intake.owner_turns.get(session_id) == turn)
 
+    def open_span(self, args, session, session_id, flight, owner_evidence):
+        e = self.engine
+        intake = e.intake
+        turn = intake.turns.get(session_id)
+        own_time = (flight is not None and not flight.invalid and flight.session_id == session_id
+                    and flight.turn_id == turn and (parent := e.store.get_wake(flight.wake_id)) is not None
+                    and parent.session_key == session.session_key and parent.trigger_json.get('own_time'))
+        owner_turn = owner_evidence and intake.span_agent_turns.get(session_id) != turn
+        if (not turn or intake.bindings.get(session_id) != session.session_key
+                or intake.span_blocked_turns.get(session_id) == turn or not (own_time or owner_turn)):
+            return {'error':'not_owner_turn', 'detail':'Open a span during this chat’s own time or a confirmed owner turn.'}
+        return e.open_span(session, minutes=args.get('minutes'), turns=args.get('turns'))
+
     def _handle(self, args, *, session_id='', **kwargs):
         e = self.engine
         try:
             e.refresh()
             if not isinstance(args, dict) or set(args) - set(PARAMETERS['properties']):
                 return {'error':'unknown_parameter'}
+            action = args.get('action')
+            postcard_fields = args.keys() & {'text', 'path', 'split', 'state'}
+            if (action != 'bridge' and args.keys() & {'op', 'pointer', 'stopped_at'}
+                    or 'before' in args and (action != 'bridge' or args.get('op') != 'list')
+                    or postcard_fields and (action != 'bridge' or args.get('op') not in ('tuck', 'withdraw', 'import'))):
+                return {'error':'unknown_parameter'}
+            for name in ('minutes','turns'):
+                if name in args and (action!='span' or type(args[name]) is not int or args[name]<1):
+                    raise ValueError(f'{name} must be a positive integer and requires action: span')
             if 'owner_asked' in args and not isinstance(args['owner_asked'], bool):
                 raise ValueError('owner_asked must be a boolean')
             if 'role' in args and not isinstance(args['role'], bool):
@@ -252,12 +282,15 @@ class Tool:
                 raise ValueError(f"{', '.join(respond_only)} {'is' if len(respond_only) == 1 else 'are'} written with "
                                  "action: respond during the wake's own turn; " + '; '.join(hints))
             key = self.session_key_fn()
+            if action == 'bridge' and self.chat_platform() in LOCAL_SURFACES:
+                return {'error':'private_chat_only'}
+            if action == 'span' and (e.store.backend or self.app_backend_unavailable(key=key)):
+                return {'error':'backend_schedule_only', 'detail':BACKEND_SCHEDULE_ONLY}
             s = self.identity(key=key)
             if s is None:
                 if args.get('action') in {'create','resume','update'} and self.app_backend_unavailable(key=key):
                     return {'error':'non_gateway', 'detail':APP_BACKEND_REFUSAL}
                 return {'error':'missing_session'}
-            action = args.get('action')
             pause_seconds = None
             if 'pause_for' in args:
                 if action != 'pause' or not isinstance(args.get('id'), str) or not args['id'] or args['id'] == 'all':
@@ -272,6 +305,11 @@ class Tool:
                 flight = e.intake.flight_for(session_id, s.session_key)
                 created_in = 'wake_turn' if flight or e.intake.in_wake_turn(session_id, s.session_key) else 'human_turn'
                 evidence = self.owner_turn_evidence(session_id, created_in)
+                if action == 'span':
+                    return self.open_span(args, s, session_id, flight, evidence)
+                if action == 'bridge':
+                    from .bridge import bridge_op
+                    return bridge_op(e, args, s, flight, session_id)
                 # The turn's own flight, even after /pulse warm off or a cancel ended its occurrence mid-turn.
                 retained = flight or (e.intake.flights.get(session_id) if created_in == 'wake_turn' else None)
                 if 'handoff_to' in args:
@@ -307,6 +345,8 @@ class Tool:
                                                          policy=e.policy,turn=turn)}
                 if action == 'off':
                     e.store.cas_session(s.session_key, {'enabled':s.enabled}, enabled=False)
+                    for span in e.store.span_list(s.session_key, open_only=True):
+                        e.store.span_close(span, 'session_off')
                     return {'ok':True,'enabled':False}
                 if action == 'create':
                     if e.store.backend and not e.eligible():
