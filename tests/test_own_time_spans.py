@@ -225,7 +225,8 @@ def test_open_window_slots_and_headroom_receipt(engine, minutes, turns, spent, c
     assert span.id.startswith('sp_') and len(span.id) == 11
     assert (span.ends_at - span.opened_at, span.turns_max, span.gap_s) == (expected_minutes * 60, expected_turns, 900)
     assert (span.wake_id, span.session_key) == (w.id, KEY)
-    assert str(expected_turns) in result['receipt'] and '$0.12' in result['receipt'] and '$2.00' in result['receipt']
+    assert f'up to {expected_turns} turns' in result['receipt']
+    assert '$0.12' in result['receipt'] and '$2.00' in result['receipt']
     assert bool(result['clamped']) == ((minutes or 60, turns or 4) != (expected_minutes, expected_turns))
 
 
