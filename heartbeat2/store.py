@@ -859,13 +859,20 @@ class Store:
                 "UPDATE postcards SET state='withdrawn' WHERE id=? AND "
                 + self._host_filter('postcards.session_key'), (card_id,)).rowcount)
 
-    def postcard_reserve(self, session_id, turn, epoch):
+    def postcard_reserve(self, session_id, turn, epoch, *, line_budget):
+        """Reserve the oldest prefix that fits, including each bullet and its leading newline."""
         report_key = 'postcard_report:' + session_id
         with self.atomic():
             if self.get_meta(report_key): return []
-            ids = [row[0] for row in self.connection.execute(
-                "SELECT id FROM postcards WHERE state='tucked' AND reserved_by IS NULL AND "
-                + self._host_filter('postcards.session_key') + ' ORDER BY created_at,rowid LIMIT 3')]
+            ids = []
+            for card_id, text in self.connection.execute(
+                    "SELECT id,text FROM postcards WHERE state='tucked' AND reserved_by IS NULL AND "
+                    + self._host_filter('postcards.session_key') + ' ORDER BY created_at,rowid LIMIT 3'):
+                if line_budget is not None:
+                    line_budget -= len(text) + len('\n- ')
+                    if line_budget < 0:
+                        break
+                ids.append(card_id)
             if ids:
                 reservation = _json({'session_id': session_id, 'turn': turn, 'epoch': epoch})
                 self.connection.executemany(

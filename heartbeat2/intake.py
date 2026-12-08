@@ -876,13 +876,19 @@ class Intake:
             s.cas_session(key,{'limits_fingerprint':session.limits_fingerprint},limits_fingerprint=fingerprint)
             if (session_id and turn_id and owner_turn and can_speak and private_chat(s, session)
                     and plain_text and not user_message.startswith(ORIGIN) and not stall_notice
-                    and not any(s.get_occurrence(*item).outcome in ('needs_attention', 'blocked') for item in shown)):
+                    and not any(s.get_occurrence(*item).outcome in ('needs_attention', 'blocked') for item in shown)
+                    and not ((mid := last.get('platform_message_id'))
+                             and any(s.get_meta('nonhuman:' + d) for d in keys_for(key, mid)))):
+                from .bridge import hook_context_limit
                 self.reap_postcards()
                 epoch = self.postcard_epoch
-                ids = s.postcard_reserve(session_id, turn_id, epoch)
+                header = 'Postcards you tucked (yours; mention one only if the moment fits; never an obligation):'
+                limit = hook_context_limit()
+                budget = None if limit is None else limit - len('\n'.join([*lines, header]))
+                ids = s.postcard_reserve(session_id, turn_id, epoch, line_budget=budget)
                 if ids:
                     cards = s.postcards_text(ids=ids)
-                    lines.append('Postcards you tucked (yours; mention one only if the moment fits; never an obligation):')
+                    lines.append(header)
                     lines.extend('- ' + card['text'] for card in cards)
                     self.postcard_calls[session_id] = (turn_id, epoch, 0)
             return {'context':'\n'.join(lines)} if lines else None
@@ -1295,6 +1301,11 @@ class Intake:
         if not old or not new_session_id or old==new_session_id: return None
         self.anchors.pop(old,None)
         with s.atomic():
+            self.turns.pop(old,None)
+            self.postcard_calls.pop(old,None)
+            batch = s.postcard_batch(old)
+            if batch:
+                s.postcard_finish(old, batch['turn'], batch['epoch'], shown=False)
             # The old conversation's cache route, touch and prompt size don't describe the new one: a keep-warm ping,
             # a cache line or a learned warm/cold gap must wait for the new conversation's own first model call.
             for session in s.list_sessions():

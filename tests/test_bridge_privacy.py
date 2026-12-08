@@ -5,12 +5,13 @@ from pathlib import Path
 import re
 from types import SimpleNamespace as NS
 
-from heartbeat2 import commands, tool
+from heartbeat2 import commands, own_time_file, tool
 from heartbeat2.desk import held_report_lines
 from heartbeat2.notifier import notice_text
 from test_bridge import THREAD, bridge, mark, start_private
-from test_engine import KEY, arm, engine, pending
+from test_engine import KEY, admit, arm, end, engine, pending
 from test_own_time_spans import open_span
+from test_postcards import finish, owner
 from test_v03_u3 import own
 
 READERS = {
@@ -94,20 +95,18 @@ def test_lowercase_private_sql_mutant_is_rejected():
     assert ('private column SQL', 1) in list(violations('desk.py', tree))
 
 
-def test_thread_and_postcard_canaries_never_enter_operational_surfaces(engine, monkeypatch, caplog):
+def test_thread_and_postcard_canaries_never_enter_operational_surfaces(engine, monkeypatch, caplog, tmp_path):
     e, s = engine, engine.store
     mark(e)
     card = 'Canary postcard body'
-    # The B2 runtime never creates or reads cards. Seed the future table in this
-    # isolated fixture so the same canary catches a reader added with B3.
-    s.connection.execute("""CREATE TABLE IF NOT EXISTS postcards (
-        id TEXT PRIMARY KEY, session_key TEXT, text TEXT, text_sha256 TEXT, state TEXT,
-        thread_id TEXT, source TEXT, created_at REAL, shown_at REAL, shown_turn TEXT, archived_at REAL)""")
+    workspace = tmp_path / 'workspace'
+    workspace.mkdir()
+    source = workspace / 'postcards.md'
+    source.write_text(card + ' from import')
+    monkeypatch.setattr(own_time_file, '_workspace', lambda _: workspace)
     w = own(e)
     thread = s.bridge_set(**THREAD)
-    s.connection.execute("""INSERT INTO postcards (id,session_key,text,text_sha256,state,thread_id,source,created_at)
-                            VALUES (?,?,?,?,?,?,?,?)""",
-                         ('pc_deadbeef', KEY, card, 'synthetic-hash', 'tucked', thread, 'own_time', e.clock.now()))
+    assert s.postcard_insert(KEY, [card], state='tucked', source='own_time')['ok']
     span, span_receipt = open_span(e, turns=2)
 
     watcher = arm(e, 'file', title='Held watcher')
@@ -123,14 +122,20 @@ def test_thread_and_postcard_canaries_never_enter_operational_surfaces(engine, m
     with caplog.at_level('DEBUG', logger='heartbeat2'):
         context = start_private(e, w, f'span:{span.id}:1')
         assert all(text in context['context'] for text in THREAD.values())
+        assert card in context['context']
         assert bridge(e, 'list')['threads'][0]['title'] == THREAD['title']
         surfaces = {'wake': e.ctx.calls[-1][0], 'held': held, 'span receipt': span_receipt}
         surfaces['set'] = bridge(e, 'set', **THREAD)
         surfaces['shelve'] = bridge(e, 'shelve')
         surfaces['switch'] = bridge(e, 'switch', id=thread)
         surfaces['done'] = bridge(e, 'done', id=thread)
-        for op in ('tuck', 'withdraw', 'import'):
-            surfaces[op] = bridge(e, op)
+        surfaces['tuck'] = bridge(e, 'tuck', text=card + ' newly tucked')
+        surfaces['tuck to withdraw'] = bridge(e, 'tuck', text=card + ' to withdraw')
+        surfaces['withdraw'] = bridge(e, 'withdraw', id=surfaces['tuck to withdraw']['id'])
+        surfaces['import'] = bridge(e, 'import', path=source.name, split='rule')
+        assert surfaces['tuck']['state'] == 'tucked'
+        assert surfaces['withdraw']['state'] == 'withdrawn'
+        assert surfaces['import'] == {'ok': True, 'imported': 1, 'duplicates_skipped': 0}
         chat = s.get_session(KEY)
         e.arm_report_back(KEY)
         report = next(w for w in s.list_wakes(KEY) if w.trigger_json.get('report_back'))
@@ -151,7 +156,13 @@ def test_thread_and_postcard_canaries_never_enter_operational_surfaces(engine, m
         surfaces['respond'] = e.tool.handle({'action': 'respond', 'outcome': 'no_change',
                                              'notify': False}, session_id='sid')
         assert surfaces['respond']['ok']
+        end(e)
+        admit(e, mid='owner-canary')
+        context = owner(e, proof=False, stamp=False, mid='owner-canary')
+        assert card + ' newly tucked' in context['context']
+        finish(e)
         surfaces['logs'] = caplog.text
+        surfaces['log records'] = [record.getMessage() for record in caplog.records]
         for surface, output in surfaces.items():
             for canary in (*THREAD.values(), card):
                 assert canary not in str(output), surface

@@ -2,6 +2,7 @@
 from dataclasses import replace
 import json
 import os
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
@@ -11,7 +12,7 @@ from heartbeat2 import intake, own_time_file, serving
 from heartbeat2.model import Session, Span, Wake
 from heartbeat2.store import SPAN_FLOOR_PREFIX, Store
 from test_bridge import bridge, mark, start_private
-from test_engine import KEY, arm, end, engine, pending
+from test_engine import KEY, admit, arm, end, engine, pending
 from test_reload_midturn_262 import reopen  # noqa: F401 (fixture)
 from test_v03_u3 import own
 
@@ -42,13 +43,15 @@ def cards(engine):
 
 
 def owner(engine, *, key=KEY, sid='sid', turn='owner', message='hello', content='hello',
-          proof=True, stamp=True, agent=False, platform='telegram'):
+          proof=True, stamp=True, agent=False, platform='telegram', mid=None):
     engine.tool.session_key_fn = lambda: key
     if proof:
         engine.intake.inbounds.add(key)
     if stamp:
         engine.store.set_meta('human_context:' + key, '1')
     row = {'role': 'user', 'content': content}
+    if mid is not None:
+        row['platform_message_id'] = mid
     if agent:
         row['display_kind'] = 'internal_notification'
     return engine.intake.pre_llm_call(session_id=sid, turn_id=turn, user_message=message,
@@ -156,6 +159,51 @@ def test_private_topic_without_own_time_gets_dm_card_only_once(engine, tucked):
     assert CARD not in str(owner(engine, turn='later'))
 
 
+def test_reaction_does_not_authorize_an_admitted_bot_turn(engine, tucked):
+    s = engine.store
+    engine.intake.gateway_platform_event(platform='telegram', event_type='reaction',
+                                         payload={'chat_id': 'unit', 'message_id': 'reaction-target'})
+    assert s.get_meta('human_context:' + KEY)
+    source = NS(platform=NS(value='telegram'), chat_id='unit', chat_type='dm', is_bot=True)
+    engine.intake.pre_gateway_dispatch(event=NS(source=source, message_id='bot', text='hello'))
+    assert s.get_meta('nonhuman:' + KEY + ':bot')
+    assert CARD not in str(owner(engine, turn='bot', mid='bot', proof=False, stamp=False))
+    assert not s.postcard_batch('sid') and cards(engine)[0]['reserved_by'] is None
+
+    admit(engine, mid='human')
+    assert CARD in owner(engine, mid='human', proof=False, stamp=False)['context']
+    assert s.postcard_batch('sid')['ids'] == [tucked]
+
+
+@pytest.mark.parametrize(('enabled', 'notice_size', 'delivered'), [
+    (True, 0, 2), (True, 150, 1), (True, 1050, 0), (False, 0, 3),
+])
+def test_only_whole_postcards_that_fit_are_reserved(engine, own_turn, monkeypatch,
+                                                     enabled, notice_size, delivered):
+    monkeypatch.setitem(sys.modules, 'tools.hook_output_spill', NS(
+        get_spill_config=lambda: {'enabled': enabled, 'max_chars': 2000}))
+    texts = [char * 900 for char in '甲乙丙']
+    ids = [bridge(engine, 'tuck', text=text)['id'] for text in texts]
+    end(engine)
+    s = engine.store
+    notice = 'N' * notice_size
+    if notice:
+        s.set_meta('notice:' + KEY, json.dumps([notice]))
+    context = owner(engine)['context']
+    expected = [notice] if notice else []
+    expected.append('HeartBeat 2.0: 1 armed; /pulse shows status, /pulse off stops checks.')
+    if delivered:
+        expected += [HEADER, *['- ' + text for text in texts[:delivered]]]
+    assert context == '\n'.join(expected)
+    assert (len(context) <= 2000) == enabled
+    assert s.postcard_batch('sid').get('ids', []) == ids[:delivered]
+    assert [row['id'] for row in cards(engine) if row['reserved_by']] == ids[:delivered]
+    assert all(row['state'] == 'tucked' for row in cards(engine))
+    finish(engine)
+    assert [row['state'] for row in cards(engine)] == ['shown'] * delivered + ['tucked'] * (3 - delivered)
+    assert all(row['reserved_by'] is None for row in cards(engine))
+
+
 def test_oldest_first_with_at_most_three_cards(engine, own_turn):
     for n in range(5):
         assert bridge(engine, 'tuck', text=f'{CARD} {n}')['ok']
@@ -239,6 +287,21 @@ def test_session_moved_on_releases_only_without_live_turn(engine, tucked):
     assert CARD in owner(engine, key=TOPIC, sid='topic', turn='second')['context']
 
 
+def test_reset_releases_the_old_turn_without_session_end(engine, tucked):
+    s = engine.store
+    topic(engine)
+    engine.policy = replace(engine.policy, dm_only=False)
+    assert CARD in owner(engine)['context']
+    engine.intake.pre_api_request(session_id='sid', turn_id='owner')
+    engine.intake.on_session_reset(old_session_id='sid', new_session_id='new-sid')
+    engine.tick()
+    assert CARD in owner(engine, key=TOPIC, sid='topic', turn='second')['context']
+    assert s.postcard_batch('topic')['ids'] == [tucked]
+    assert not s.postcard_batch('sid')
+    assert 'sid' not in engine.intake.turns and 'sid' not in engine.intake.postcard_calls
+    assert cards(engine)[0]['state'] == 'tucked'
+
+
 def test_compaction_moves_report_and_settles_used_once(engine, tucked):
     assert CARD in owner(engine)['context']
     engine.compression_tip = lambda sid: 'compact' if sid == 'sid' else sid
@@ -274,6 +337,22 @@ def test_pending_cards_in_plain_own_time_but_not_multimodal(engine, tucked, own_
     assert start_private(engine, own_turn, slot='multimodal-cards', row=[
         {'role': 'user', 'content': [{'type': 'text', 'text': 'hello'}]},
     ]) is None
+
+
+def test_oversized_own_time_bridge_context_is_omitted(engine, own_turn, monkeypatch):
+    s = engine.store
+    end(engine)
+    engine.clock.advance(900)
+    s.bridge_set('Synthetic thread', None, 'X' * 2000)
+    for _ in range(3):
+        s.bridge_count_untouched(())
+    seed(engine)
+    monkeypatch.setitem(sys.modules, 'tools.hook_output_spill', NS(
+        get_spill_config=lambda: {'enabled': True, 'max_chars': 2000}))
+    assert start_private(engine, own_turn, slot='oversized-bridge') is None
+    active, _ = s.bridge_threads_text(context=True)
+    assert active['asked_shelve_at'] is None
+    assert not s.postcard_batch('sid')
 
 
 def seed(e, *, key=KEY, text=CARD, state='tucked', created=None):
@@ -321,6 +400,28 @@ def test_fold_carries_live_reservation_and_remaps_report(engine):
     assert CARD not in str(owner(engine, key=TOPIC, sid='topic'))
     finish(engine)
     assert cards(engine)[0]['state'] == 'shown'
+
+
+def test_fold_keeps_the_reservation_from_an_archived_losing_row(engine):
+    s = engine.store
+    child = seed(engine, key='child', created=engine.clock.now() - 7 * 86400)
+    mark(engine)
+    assert CARD in owner(engine)['context']
+    assert s.postcard_batch('sid')['ids'] == [child]
+    engine.tick()
+    assert cards(engine)[0]['state'] == 'archived'
+    root = seed(engine)
+    s.cas_session(KEY, {'platform': 'telegram'}, platform='desktop')
+    s.upsert_session(Session('child', 'tui', 'dm', 'child', 'child-sid'))
+    assert s.fold_chat(KEY, ['child']) == {'child'}
+    assert s.postcard_batch('sid')['ids'] == [root]
+    topic(engine)
+    engine.policy = replace(engine.policy, dm_only=False)
+    assert CARD not in str(owner(engine, key=TOPIC, sid='topic'))
+    assert not s.postcard_batch('topic')
+    finish(engine)
+    surviving, = cards(engine)
+    assert surviving['state'] == 'shown' and surviving['reserved_by'] is None
 
 
 def test_fold_of_two_live_duplicates_keeps_the_other_turns_hold(engine):

@@ -23,6 +23,15 @@ def _pointer_label(pointer, engine):
     return pointer + ' (found)'
 
 
+def hook_context_limit():
+    try:
+        from tools.hook_output_spill import get_spill_config
+    except ImportError:
+        return 10_000
+    config = get_spill_config()
+    return config['max_chars'] if config['enabled'] else None
+
+
 def bridge_context(engine, *, session_key, first_span=None):
     store = engine.store
     thread, shelf = store.bridge_threads_text(context=True)
@@ -42,15 +51,21 @@ def bridge_context(engine, *, session_key, first_span=None):
             recent = store.span_thread_history(thread['id'], now - WEEK_S, now, first_span)
         if recent >= 3:
             lines.append(f"Your last {recent} spans all went to '{title}': still this one?")
-        if shelve or recent >= 3:
-            store.bridge_record_questions(thread['id'], shelve=shelve, still=recent >= 3)
     if shelf:
         lines.append('Shelf (newest first):\n' + '\n'.join('- ' + title for title in shelf))
     cards = store.postcards_text(session_key=session_key)
     if cards:
         lines.append(f'Pending tucked cards ({len(cards)}):')
         lines.extend('- ' + card['text'] for card in cards)
-    return {'context': '\n'.join(lines)} if lines else None
+    context = '\n'.join(lines)
+    if not context:
+        return None
+    limit = hook_context_limit()
+    if limit is not None and len(context) > limit:
+        return None
+    if thread and (shelve or recent >= 3):
+        store.bridge_record_questions(thread['id'], shelve=shelve, still=recent >= 3)
+    return {'context': context}
 
 
 def _import_postcards(engine, args, session_key):

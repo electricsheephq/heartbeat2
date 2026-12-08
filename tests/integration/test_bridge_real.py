@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from types import SimpleNamespace as NS
 
+import pytest
+
 from test_real_loader import _load_hermes
 
 TITLE = 'Synthetic bridge canary title'
@@ -198,13 +200,15 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
         reset_hermes_home_override(token)
 
 
-def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock):
+@pytest.mark.parametrize('case', ['string', 'list', 'spill-limit'])
+def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock, case):
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setattr(Path, 'home', lambda: home)
-    (home / 'config.yaml').write_text('''plugins:
+    spill_config = 'hooks:\n  output_spill:\n    max_chars: 2000\n' if case == 'spill-limit' else ''
+    (home / 'config.yaml').write_text(spill_config + '''plugins:
   entries:
     heartbeat2:
       allow_gateway_injection: true
@@ -214,7 +218,9 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
 ''')
     plugins = _load_hermes()
     from agent.session_persistence import _durable_content
-    from agent.turn_context import _collect_pre_llm_call_context, _stamp_api_content_sidecar
+    from agent.turn_context import (
+        _append_multimodal_context, _collect_pre_llm_call_context, _stamp_api_content_sidecar,
+    )
     from gateway.config import Platform
     from gateway.session import SessionSource
     from gateway.session_context import clear_session_vars, set_session_vars
@@ -227,6 +233,10 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
     manager = runtime = db = None
     sid, key = 'postcard-fixture', 'agent:telegram:dm:61'
     card, text = 'Synthetic postcard canary', 'A plain owner message'
+    texts = [char * 900 for char in 'ABC'] if case == 'spill-limit' else [card]
+    content = ([{'type': 'text', 'text': text},
+                {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,fixture'}}]
+               if case == 'list' else text)
     runner = NS(_served_profile_for_home=lambda path: 'fixture' if Path(path) == home else None)
     try:
         manager = plugins.get_plugin_manager()
@@ -249,26 +259,48 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
         try:
             manager.invoke_hook('pre_gateway_dispatch', event=NS(
                 internal=False, message_id='201', text=text, source=source))
-            engine.store.set_meta('private_chat:' + key, '1')
-            engine.store.postcard_insert(key, [card], state='tucked', source='own_time')
+            s = engine.store
+            s.set_meta('private_chat:' + key, '1')
+            ids = [s.postcard_insert(key, [body], state='tucked', source='own_time')['id'] for body in texts]
             engine.tick()
             # The fixture replaces the background loop with explicit ticks.
             monkeypatch.setattr(engine, 'needs_restart', engine._needs_restart)
-            rowid = db.append_message(sid, 'user', _durable_content(text))
-            row = {'role': 'user', 'content': text, '_row_id': rowid}
+            durable_content = _durable_content(content)
+            rowid = db.append_message(sid, 'user', durable_content)
+            row = {'role': 'user', 'content': content, '_row_id': rowid}
             injected = _collect_pre_llm_call_context(
                 agent, effective_task_id='fixture', turn_id='owner', original_user_message=text,
                 messages=[row], conversation_history=[])
+            if case == 'list':
+                _append_multimodal_context(agent, row, '', injected, preflight_compressed=False)
+                saved = db.get_messages(sid)[-1]
+                assert saved['content'] == durable_content
+                assert row['content'] == content and len(row['content']) == 2
+                assert card not in (json.dumps(row['content']) + injected)
+                assert not recorder.stamps and 'api_content' not in row and not saved.get('api_content')
+                assert not s.postcard_batch(sid)
+                assert s.connection.execute('SELECT state,reserved_by FROM postcards').fetchone()[:] == ('tucked', None)
+                return
+
             _stamp_api_content_sidecar(agent, [row], 0, '', injected, preflight_compressed=False)
             saved = db.get_messages(sid)[-1]
             assert saved['content'] == row['content'] == text
             (_, durable, api_copy), = [stamp for stamp in recorder.stamps if stamp[0] == rowid]
-            assert durable == text and card in api_copy and card in row['api_content']
+            assert durable == text and api_copy == row['api_content']
+            delivered = 2 if case == 'spill-limit' else 1
+            if case == 'spill-limit':
+                from tools.hook_output_spill import get_spill_config
+                assert get_spill_config()['max_chars'] == 2000
+                assert not list((home / 'hook_outputs').rglob('*.txt'))
+                assert texts[2] not in api_copy
+            assert s.postcard_batch(sid)['ids'] == ids[:delivered]
+            assert all(body in api_copy for body in texts[:delivered])
             if recorder.forwards:
-                assert card in saved['api_content']
+                assert saved['api_content'] == api_copy
             manager.invoke_hook('pre_api_request', session_id=sid, turn_id='owner', platform='telegram')
             manager.invoke_hook('on_session_end', session_id=sid, turn_id='owner', completed=True)
-            assert engine.store.connection.execute('SELECT state FROM postcards').fetchone()[0] == 'shown'
+            states = [row[0] for row in s.connection.execute('SELECT state FROM postcards ORDER BY rowid')]
+            assert states == ['shown'] * delivered + ['tucked'] * (len(texts) - delivered)
         finally:
             reset_current_session_key(session_token)
             clear_session_vars(bound)
