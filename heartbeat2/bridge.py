@@ -2,7 +2,7 @@
 import re
 
 from .grants import private_chat
-from .own_time_file import stat_workspace_path
+from .own_time_file import read_note_file, stat_workspace_path
 from .policy import LOCAL_SURFACES
 from .store import hermes_call
 
@@ -23,7 +23,7 @@ def _pointer_label(pointer, engine):
     return pointer + ' (found)'
 
 
-def bridge_context(engine, *, first_span=None):
+def bridge_context(engine, *, session_key, first_span=None):
     store = engine.store
     thread, shelf = store.bridge_threads_text(context=True)
     lines = []
@@ -46,7 +46,40 @@ def bridge_context(engine, *, first_span=None):
             store.bridge_record_questions(thread['id'], shelve=shelve, still=recent >= 3)
     if shelf:
         lines.append('Shelf (newest first):\n' + '\n'.join('- ' + title for title in shelf))
+    cards = store.postcards_text(session_key=session_key)
+    if cards:
+        lines.append(f'Pending tucked cards ({len(cards)}):')
+        lines.extend('- ' + card['text'] for card in cards)
     return {'context': '\n'.join(lines)} if lines else None
+
+
+def _import_postcards(engine, args, session_key):
+    path, split = args.get('path'), args.get('split')
+    state = args.get('state', 'archived')
+    if (not isinstance(path, str) or not path.strip() or split not in ('rule', 'heading', 'paragraph')
+            or state not in ('archived', 'tucked')):
+        return {'error': 'invalid_import'}
+    text, reason = hermes_call('postcard_import')(read_note_file)(path, engine.ctx._manager, limit=64 * 1024)
+    if text is None:
+        return {'error': 'import_file', 'detail': reason}
+    cards, current = [], []
+    for line in text.splitlines():
+        heading = split == 'heading' and line.startswith('## ')
+        separator = (split == 'rule' and line == '---') or (split == 'paragraph' and not line.strip())
+        if heading or separator:
+            cards.append('\n'.join(current).strip())
+            current = []
+        if not separator:
+            current.append(line)
+    cards.append('\n'.join(current).strip())
+    cards = [card for card in cards if card]
+    if not cards:
+        return {'error': 'import_file', 'detail': 'file contains no cards'}
+    if too_long := [i for i, card in enumerate(cards, 1) if len(card) > 1000]:
+        return {'error': 'import_card_length', 'cards': too_long}
+    if len(cards) > 200:
+        return {'error': 'import_card_count'}
+    return engine.store.postcard_insert(session_key, cards, state=state, source='import')
 
 
 def bridge_op(engine, args, session, flight, session_id):
@@ -64,10 +97,27 @@ def bridge_op(engine, args, session, flight, session_id):
     if not private_chat(store, session):
         return {'error': 'private_chat_only'}
     op = args.get('op')
-    if op in ('tuck', 'withdraw', 'import'):
-        return {'error': 'not_yet'}
+    if op == 'tuck':
+        text = args.get('text')
+        if not isinstance(text, str) or not text.strip() or len(text) > 1000:
+            return {'error': 'invalid_postcard_text'}
+        return store.postcard_insert(session.session_key, [text], state='tucked', source='own_time')
+    if op == 'withdraw':
+        card_id = args.get('id')
+        if not isinstance(card_id, str) or not re.fullmatch(r'pc_[0-9a-f]{8}', card_id):
+            return {'error': 'postcard_id_required'}
+        if not store.postcard_withdraw(card_id):
+            return {'error': 'unknown_postcard'}
+        return {'ok': True, 'id': card_id, 'state': 'withdrawn'}
+    if op == 'import':
+        return _import_postcards(engine, args, session.session_key)
     if op == 'list':
-        return {'ok': True, 'threads': store.bridge_threads_text()}
+        before = args.get('before')
+        if before is not None and (not isinstance(before, str) or not re.fullmatch(r'pc_[0-9a-f]{8}', before)):
+            return {'error': 'postcard_id_required'}
+        return {'ok': True, 'threads': store.bridge_threads_text(),
+                'tucked': store.postcards_text(session_key=session.session_key),
+                'postcards': store.postcards_text(archive=True, before=before)}
     if op == 'set':
         title, pointer, stopped_at = args.get('title'), args.get('pointer'), args.get('stopped_at')
         if (not isinstance(title, str) or not title.strip() or len(title) > 80

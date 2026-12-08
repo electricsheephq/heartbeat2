@@ -196,3 +196,88 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
         if runner is not None:
             runner._shutdown_executor()
         reset_hermes_home_override(token)
+
+
+def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock):
+    home = tmp_path / 'home'
+    home.mkdir()
+    monkeypatch.setenv('HERMES_HOME', str(home))
+    monkeypatch.setenv('HOME', str(home))
+    monkeypatch.setattr(Path, 'home', lambda: home)
+    (home / 'config.yaml').write_text('''plugins:
+  entries:
+    heartbeat2:
+      allow_gateway_injection: true
+      settings:
+        quiet_hours: ''
+        timezone: UTC
+''')
+    plugins = _load_hermes()
+    from agent.session_persistence import _durable_content
+    from agent.turn_context import _collect_pre_llm_call_context, _stamp_api_content_sidecar
+    from gateway.config import Platform
+    from gateway.session import SessionSource
+    from gateway.session_context import clear_session_vars, set_session_vars
+    from heartbeat2 import registration
+    from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+    from hermes_state import SessionDB
+    from tools.approval_context import reset_current_session_key, set_current_session_key
+
+    token = set_hermes_home_override(home)
+    manager = runtime = db = None
+    sid, key = 'postcard-fixture', 'agent:telegram:dm:61'
+    card, text = 'Synthetic postcard canary', 'A plain owner message'
+    runner = NS(_served_profile_for_home=lambda path: 'fixture' if Path(path) == home else None)
+    try:
+        manager = plugins.get_plugin_manager()
+        manager._discovered = True
+        ctx = plugins.PluginContext(
+            plugins.PluginManifest(name='heartbeat2', key='heartbeat2', source='user'), manager)
+        manager.set_gateway_message_injector(runner, lambda **kwargs: True)
+        monkeypatch.setattr(registration.Runtime, 'start', lambda self: None)
+        runtime = registration.register(ctx, clock=clock)
+        engine = runtime.get_engine()
+        engine.paused = lambda: False
+        engine.compression_tip = lambda sid: sid
+        source = SessionSource(Platform.TELEGRAM, '61', chat_type='dm', user_id='61', message_id='201')
+        db = SessionDB(db_path=home / 'state.db')
+        db.create_session(sid, 'telegram')
+        recorder = _SidecarRecorder(db)
+        agent = NS(session_id=sid, model='fixture-model', platform='telegram', _session_db=recorder)
+        bound = set_session_vars(platform='telegram', chat_id='61', chat_type='dm', session_key=key, session_id=sid)
+        session_token = set_current_session_key(key)
+        try:
+            manager.invoke_hook('pre_gateway_dispatch', event=NS(
+                internal=False, message_id='201', text=text, source=source))
+            engine.store.set_meta('private_chat:' + key, '1')
+            engine.store.postcard_insert(key, [card], state='tucked', source='own_time')
+            engine.tick()
+            # The fixture replaces the background loop with explicit ticks.
+            monkeypatch.setattr(engine, 'needs_restart', engine._needs_restart)
+            rowid = db.append_message(sid, 'user', _durable_content(text))
+            row = {'role': 'user', 'content': text, '_row_id': rowid}
+            injected = _collect_pre_llm_call_context(
+                agent, effective_task_id='fixture', turn_id='owner', original_user_message=text,
+                messages=[row], conversation_history=[])
+            _stamp_api_content_sidecar(agent, [row], 0, '', injected, preflight_compressed=False)
+            saved = db.get_messages(sid)[-1]
+            assert saved['content'] == row['content'] == text
+            (_, durable, api_copy), = [stamp for stamp in recorder.stamps if stamp[0] == rowid]
+            assert durable == text and card in api_copy and card in row['api_content']
+            if recorder.forwards:
+                assert card in saved['api_content']
+            manager.invoke_hook('pre_api_request', session_id=sid, turn_id='owner', platform='telegram')
+            manager.invoke_hook('on_session_end', session_id=sid, turn_id='owner', completed=True)
+            assert engine.store.connection.execute('SELECT state FROM postcards').fetchone()[0] == 'shown'
+        finally:
+            reset_current_session_key(session_token)
+            clear_session_vars(bound)
+    finally:
+        if db is not None:
+            db.close()
+        if manager is not None:
+            manager.clear_gateway_message_injector(runner)
+            manager.unload()
+        if runtime is not None:
+            runtime.close()
+        reset_hermes_home_override(token)

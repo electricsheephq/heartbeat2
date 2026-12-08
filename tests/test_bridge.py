@@ -192,10 +192,13 @@ def test_unique_index_and_bridge_tool_operations(engine):
     assert bridge(e, 'switch', id='missing') == {'error': 'bridge_thread_required'}
     assert bridge(e, 'done', id='t_deadbeef') == {'error': 'unknown_thread'}
     assert bridge(e, 'bogus') == {'error': 'unknown_bridge_op'}
-    for op in ('tuck', 'withdraw', 'import'):
-        assert bridge(e, op) == {'error': 'not_yet'}
-    assert bridge(e, 'tuck', text='future card') == {'error': 'not_yet'}
-    assert bridge(e, 'import', path='./future.md', split='rule', state='archived') == {'error': 'not_yet'}
+    assert bridge(e, 'tuck') == {'error': 'invalid_postcard_text'}
+    assert bridge(e, 'withdraw') == {'error': 'postcard_id_required'}
+    assert bridge(e, 'import') == {'error': 'invalid_import'}
+    tucked = bridge(e, 'tuck', text='future card')
+    assert tucked['ok'] and tucked['state'] == 'tucked'
+    assert bridge(e, 'withdraw', id=tucked['id']) == {**tucked, 'state': 'withdrawn'}
+    assert bridge(e, 'import', path='./future.md', split='rule', state='archived')['error'] == 'import_file'
     for key, limit in [('title', 80), ('pointer', 300), ('stopped_at', 2000)]:
         assert bridge(e, 'set', **{**THREAD, key: 'x' * (limit + 1)})['error'] == 'invalid_bridge_text'
     assert not s.bridge_active_id()
@@ -482,6 +485,7 @@ def test_pointer_rebases_playbox_lexically(monkeypatch, tmp_path, workspace, use
     real_workspace = tmp_path / 'real'
     (real_workspace / directory).mkdir(parents=True)
     (real_workspace / directory / 'x').touch()
+    (real_workspace / 'public.md').touch()
     (real_workspace / 'bin').mkdir()
     for name in ('other', 'opt', 'home', '.profile'):
         (tmp_path / name).mkdir()
@@ -503,6 +507,9 @@ def test_pointer_rebases_playbox_lexically(monkeypatch, tmp_path, workspace, use
     assert own_time_file.stat_workspace_path(
         f'./{directory}/x', NS(home_path=tmp_path / '.profile'), playbox=[playbox.format(tmp=tmp_path)],
     ) == ('not_checked', 'playbox paths are not checked')
+    assert own_time_file.stat_workspace_path(
+        './public.md', NS(home_path=tmp_path / '.profile'), playbox=[playbox.format(tmp=tmp_path)],
+    ) == ('found', '')
 
 
 def test_bridge_workspace_lookup_is_named_in_slow_write(engine, write_clock, monkeypatch, tmp_path, caplog):

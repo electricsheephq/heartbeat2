@@ -17,6 +17,7 @@ READERS = {
     'bridge_threads_text': {('bridge.py', 'bridge_context'), ('bridge.py', 'bridge_op')},
     'postcards_text': {('bridge.py', 'bridge_context'), ('bridge.py', 'bridge_op'),
                        ('intake.py', 'pre_llm_call')},
+    'postcard_select': {('store.py', 'postcards_text')},
 }
 PRIVATE_KEYS = {
     ('grants.py', 'private_chat'), ('commands.py', '_grant_command'),
