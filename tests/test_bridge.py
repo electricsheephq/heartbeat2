@@ -470,6 +470,41 @@ def test_pointer_checks_playboxes_in_symlinked_workspace(monkeypatch, tmp_path, 
     ) == expected
 
 
+@pytest.mark.parametrize(('workspace', 'user_home', 'playbox', 'directory'), [
+    pytest.param('other/../linked', 'home', 'TESTS', 'TESTS', id='normalized-workspace'),
+    pytest.param('linked', 'home', '{tmp}/LINKED/TESTS', 'TESTS', id='casefolded-workspace'),
+    pytest.param('real', 'linked', '~/TESTS', 'TESTS', id='home-rebase-only'),
+    pytest.param('linked', 'home', '{tmp}/linked/TESTS', 'TESTS', id='workspace-rebase-only'),
+    pytest.param('opt/sqlite/bin/..', 'home', 'include', 'include', id='symlink-before-parent'),
+    pytest.param('opt/sqlite', 'home', '{tmp}/opt/SQLITE/include', 'include', id='casefolded-nested-symlink'),
+])
+def test_pointer_rebases_playbox_lexically(monkeypatch, tmp_path, workspace, user_home, playbox, directory):
+    real_workspace = tmp_path / 'real'
+    (real_workspace / directory).mkdir(parents=True)
+    (real_workspace / directory / 'x').touch()
+    (real_workspace / 'bin').mkdir()
+    for name in ('other', 'opt', 'home', '.profile'):
+        (tmp_path / name).mkdir()
+    aliases = ('linked', 'opt/sqlite')
+    for alias in aliases:
+        (tmp_path / alias).symlink_to(real_workspace, target_is_directory=True)
+    monkeypatch.setenv('HOME', str(tmp_path / user_home))
+    monkeypatch.setattr(own_time_file, '_workspace', lambda _: tmp_path / workspace)
+    resolve = own_time_file.Path.resolve
+    playbox_roots = tuple(str(tmp_path / base / directory).casefold() for base in ('real', *aliases))
+
+    def reject_playbox_resolve(path, *args, **kwargs):
+        spelling = os.path.normpath(path).casefold()
+        assert not any(spelling == root or spelling.startswith(root + os.sep) for root in playbox_roots), (
+            'resolved a playbox path')
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(own_time_file.Path, 'resolve', reject_playbox_resolve)
+    assert own_time_file.stat_workspace_path(
+        f'./{directory}/x', NS(home_path=tmp_path / '.profile'), playbox=[playbox.format(tmp=tmp_path)],
+    ) == ('not_checked', 'playbox paths are not checked')
+
+
 def test_bridge_workspace_lookup_is_named_in_slow_write(engine, write_clock, monkeypatch, tmp_path, caplog):
     mark(engine)
     workspace = tmp_path / 'work'

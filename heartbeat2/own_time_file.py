@@ -118,6 +118,7 @@ def _confined_target(raw, manager, *, stat_only=False, playbox=()):
     target = workspace / raw
     excluded = set()
     if playbox:
+        ws_raw = Path(os.path.normpath(ws_raw))
         home_raw = os.path.expanduser('~')
         home = None
         if home_raw != '~':
@@ -125,14 +126,16 @@ def _confined_target(raw, manager, *, stat_only=False, playbox=()):
                 home = Path(home_raw).resolve()
             except Exception:
                 pass
+        home_raw = Path(os.path.normpath(home_raw))
         # Rebase the prefixes lexically, without resolving the configured entries.
         for entry in playbox:
             spelling = Path(os.path.normpath(ws_raw / os.path.expanduser(entry)))
-            excluded.add(_playbox_comparison_path(spelling))
-            if spelling.is_relative_to(ws_raw):
-                excluded.add(_playbox_comparison_path(workspace / spelling.relative_to(ws_raw)))
-            if home is not None and spelling.is_relative_to(home_raw):
-                excluded.add(_playbox_comparison_path(home / spelling.relative_to(home_raw)))
+            comparison = _playbox_comparison_path(spelling)
+            excluded.add(comparison)
+            for raw_base, resolved_base in ((ws_raw, workspace), (home_raw, home)):
+                if resolved_base is not None and comparison.is_relative_to(_playbox_comparison_path(raw_base)):
+                    remainder = spelling.parts[len(raw_base.parts):]
+                    excluded.add(_playbox_comparison_path(resolved_base.joinpath(*remainder)))
     if any(_playbox_comparison_path(target).is_relative_to(path) for path in excluded):
         raise _PathRefused('playbox paths are not checked')
     path = target.resolve(strict=not stat_only)
