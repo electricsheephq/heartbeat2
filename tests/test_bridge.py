@@ -10,6 +10,7 @@ import pytest
 
 from conftest import clear_gateway_turn_registry
 from heartbeat2 import commands, grants, own_time_file
+from heartbeat2.bridge import hook_context_limit
 from heartbeat2.intake import Intake
 from heartbeat2.model import Session, Span, Wake
 from test_dblock_l0 import write_clock
@@ -21,6 +22,8 @@ from test_v03_u3 import own
 
 THREAD = {'title': 'Canary bridge title', 'pointer': 'https://example.invalid/bridge-canary',
           'stopped_at': 'Canary bridge stopping point'}
+THREAD_CONTEXT = '\n'.join([f"Active thread: {THREAD['title']}", f"Pointer: {THREAD['pointer']}",
+                            f"Where you stopped: {THREAD['stopped_at']}"])
 
 
 def bridge(e, op, sid='sid', **kwargs):
@@ -192,10 +195,13 @@ def test_unique_index_and_bridge_tool_operations(engine):
     assert bridge(e, 'switch', id='missing') == {'error': 'bridge_thread_required'}
     assert bridge(e, 'done', id='t_deadbeef') == {'error': 'unknown_thread'}
     assert bridge(e, 'bogus') == {'error': 'unknown_bridge_op'}
-    for op in ('tuck', 'withdraw', 'import'):
-        assert bridge(e, op) == {'error': 'not_yet'}
-    assert bridge(e, 'tuck', text='future card') == {'error': 'not_yet'}
-    assert bridge(e, 'import', path='./future.md', split='rule', state='archived') == {'error': 'not_yet'}
+    assert bridge(e, 'tuck') == {'error': 'invalid_postcard_text'}
+    assert bridge(e, 'withdraw') == {'error': 'postcard_id_required'}
+    assert bridge(e, 'import') == {'error': 'invalid_import'}
+    tucked = bridge(e, 'tuck', text='future card')
+    assert tucked['ok'] and tucked['state'] == 'tucked'
+    assert bridge(e, 'withdraw', id=tucked['id']) == {**tucked, 'state': 'withdrawn'}
+    assert bridge(e, 'import', path='./future.md', split='rule', state='archived')['error'] == 'import_file'
     for key, limit in [('title', 80), ('pointer', 300), ('stopped_at', 2000)]:
         assert bridge(e, 'set', **{**THREAD, key: 'x' * (limit + 1)})['error'] == 'invalid_bridge_text'
     assert not s.bridge_active_id()
@@ -234,6 +240,30 @@ def test_bridge_only_injects_into_plain_user_rows(engine, row):
     mark(engine)
     engine.store.bridge_set(**THREAD)
     assert start_private(engine, own(engine), row=row) is None
+
+
+@pytest.mark.parametrize('short_by', [0, 1])
+def test_bridge_context_exact_spill_limit(engine, monkeypatch, short_by):
+    mark(engine)
+    engine.store.bridge_set(**THREAD)
+    monkeypatch.setitem(sys.modules, 'tools.hook_output_spill', NS(get_spill_config=lambda: {
+        'enabled': True, 'max_chars': len(THREAD_CONTEXT) - short_by,
+    }))
+
+    result = start_private(engine, own(engine))
+    assert result == (None if short_by else {'context': THREAD_CONTEXT})
+
+
+def test_bridge_context_kept_when_spill_config_read_raises(engine, monkeypatch):
+    def broken_config():
+        raise RuntimeError('synthetic config read failure')
+
+    mark(engine)
+    engine.store.bridge_set(**THREAD)
+    monkeypatch.setitem(sys.modules, 'tools.hook_output_spill', NS(get_spill_config=broken_config))
+
+    assert start_private(engine, own(engine)) == {'context': THREAD_CONTEXT}
+    assert hook_context_limit() == 10_000
 
 
 @pytest.mark.parametrize(('platform', 'thread', 'private'), [
@@ -482,6 +512,7 @@ def test_pointer_rebases_playbox_lexically(monkeypatch, tmp_path, workspace, use
     real_workspace = tmp_path / 'real'
     (real_workspace / directory).mkdir(parents=True)
     (real_workspace / directory / 'x').touch()
+    (real_workspace / 'public.md').touch()
     (real_workspace / 'bin').mkdir()
     for name in ('other', 'opt', 'home', '.profile'):
         (tmp_path / name).mkdir()
@@ -503,6 +534,9 @@ def test_pointer_rebases_playbox_lexically(monkeypatch, tmp_path, workspace, use
     assert own_time_file.stat_workspace_path(
         f'./{directory}/x', NS(home_path=tmp_path / '.profile'), playbox=[playbox.format(tmp=tmp_path)],
     ) == ('not_checked', 'playbox paths are not checked')
+    assert own_time_file.stat_workspace_path(
+        './public.md', NS(home_path=tmp_path / '.profile'), playbox=[playbox.format(tmp=tmp_path)],
+    ) == ('found', '')
 
 
 def test_bridge_workspace_lookup_is_named_in_slow_write(engine, write_clock, monkeypatch, tmp_path, caplog):

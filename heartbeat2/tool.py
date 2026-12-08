@@ -24,7 +24,7 @@ PARAMETERS = obj({
     'action': {'type': 'string', 'enum': ['create', 'list', 'desk', 'update', 'pause', 'resume', 'cancel', 'respond', 'off', 'span', 'bridge']},
     'op': {'type': 'string', 'enum': ['set', 'shelve', 'switch', 'done', 'list', 'tuck', 'withdraw', 'import']},
     'pointer': STR, 'stopped_at': STR,
-    'text': STR, 'path': STR, 'split': STR, 'state': STR,
+    'text': STR, 'path': STR, 'split': STR, 'state': STR, 'before': STR,
     'minutes': {'type': 'integer', 'minimum': 1}, 'turns': {'type': 'integer', 'minimum': 1},
     'id': STR, 'title': STR, 'note': STR, 'reason': STR, 'pause_for': STR,
     'trigger': obj({**{k: STR for k in ('kind','at','every','cron','after','path','pattern','url','check_every','deadline','cwd','task_id','board','message_id')},
@@ -52,7 +52,8 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake; '
                'cancel to end it; off to stop checks for this chat. Use span with optional minutes and turns during own time '
                'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
-               'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), or list. '
+               'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), '
+               'tuck (text), withdraw (id), list (optional before), or import (path, split, optional state). '
                'During a wake turn, use respond to set '
                'outcome and notify, optionally scratch/next_check; outcome=progress with notify=false and a summary is real work, never counted as idle. Bounds and clamps are reported. Never type silence markers. '
                'Results include a `cache` line; pick intervals the line marks warm. '
@@ -254,6 +255,7 @@ class Tool:
             action = args.get('action')
             postcard_fields = args.keys() & {'text', 'path', 'split', 'state'}
             if (action != 'bridge' and args.keys() & {'op', 'pointer', 'stopped_at'}
+                    or 'before' in args and (action != 'bridge' or args.get('op') != 'list')
                     or postcard_fields and (action != 'bridge' or args.get('op') not in ('tuck', 'withdraw', 'import'))):
                 return {'error':'unknown_parameter'}
             for name in ('minutes','turns'):

@@ -197,7 +197,7 @@ def stat_workspace_path(raw, manager, *, playbox=()):
     return 'found', ''
 
 
-def read_note_file(raw, manager):
+def read_note_file(raw, manager, *, limit=NOTE_FILE_LIMIT):
     try:
         with _confined_target(raw, manager) as (before, directory, name):
             fd = os.open(name, os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -205,9 +205,9 @@ def read_note_file(raw, manager):
                 opened = os.fstat(fd)
                 if not os.path.samestat(before, opened) or opened.st_nlink != 1:
                     return None, 'file changed before reading'
-                data = source.read(NOTE_FILE_LIMIT)
-                if max(opened.st_size, os.fstat(fd).st_size) > NOTE_FILE_LIMIT:
-                    return None, 'file is larger than 8 KiB'
+                data = source.read(limit + 1)
+                if max(opened.st_size, len(data), os.fstat(fd).st_size) > limit:
+                    return None, f'file is larger than {limit // 1024} KiB'
     except _PathRefused as exc:
         return None, str(exc)
     except FileNotFoundError:

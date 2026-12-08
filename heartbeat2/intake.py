@@ -343,6 +343,28 @@ class Intake:
         # A reloaded gateway can be sharing the pre-span TurnState object.
         self.span_blocked_turns=vars(state).setdefault('span_blocked_turns', {})
         self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
+        self.postcard_calls=vars(state).setdefault('postcard_calls', {})
+
+    @property
+    def postcard_epoch(self):
+        # Drop the gateway engine suffix. A plugin reload keeps the process nonce.
+        return self.engine.epoch.rsplit('.', 1)[0]
+
+    def reap_postcards(self):
+        s = self.engine.store
+        if s.backend: return
+        epoch = self.postcard_epoch
+        for sid, turn, previous in s.postcard_reservations():
+            anchor = self.anchors.get(sid)
+            if anchor and anchor[0] == turn:
+                continue  # Including a turn observed resuming after restart.
+            if previous != epoch:
+                if previous.split(':', 1)[0] != epoch.split(':', 1)[0] and serving.backend_epoch_alive(previous):
+                    continue
+            elif self.turns.get(sid) in (None, '', turn):
+                continue
+            s.postcard_finish(sid, turn, previous)
+            self.postcard_calls.pop(sid, None)
 
     @fail_open
     def subagent_start(self,parent_session_id='',child_session_id='',**_):
@@ -403,7 +425,7 @@ class Intake:
                 key=self.bindings.pop(old)
                 self.bindings[sid]=key
                 self.turns[sid]=self.turns.pop(old,'')
-                for turn_map in (self.owner_turns,self.span_agent_turns,self.span_blocked_turns):
+                for turn_map in (self.owner_turns,self.span_agent_turns,self.span_blocked_turns,self.postcard_calls):
                     if old in turn_map: turn_map[sid]=turn_map.pop(old)
             if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
             f=self.flights.pop(old,None)
@@ -418,6 +440,7 @@ class Intake:
                 if batch:
                     s.set_meta('owner_report:'+sid,batch)
                     s.set_meta('owner_report:'+old,'')
+                s.postcard_follow(old, sid)
                 for w in s.list_wakes(key):
                     if w.armed_session_id==old:
                         s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=sid)
@@ -649,6 +672,9 @@ class Intake:
         last=conversation_history[-1] if conversation_history else None
         prefixed_message=isinstance(user_message,str) and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))
         last_user=isinstance(last,dict) and last.get('role')=='user'
+        # Hermes appends context durably to list content. Only a
+        # string user row has the model-only api_content channel.
+        plain_text = last_user and isinstance(last.get('content'), str) and isinstance(user_message, str)
         prefixed_history=last_user and owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,))
         agent_turn=prefixed_message or prefixed_history or (last_user and bool(last.get('display_kind')))
         if owner_seen:
@@ -767,13 +793,10 @@ class Intake:
                         span_id = span_id_from_key(dedupe)
                         if span_id:
                             s.span_record_thread(span_id, s.bridge_active_id() if private else None)
-                        # Hermes appends context durably to list content. Only a
-                        # string user row has the model-only api_content channel.
-                        if (private and last_user and isinstance(last.get('content'), str)
-                                and isinstance(user_message, str)):
+                        if private and plain_text:
                             from .bridge import bridge_context
                             first = bool(span_id and s.span_turns_used(s.span_occurrences(span_id)) == 1)
-                            return bridge_context(e, first_span=span_id if first else None)
+                            return bridge_context(e, session_key=key, first_span=span_id if first else None)
                 return None
             # Compression is a lineage continuation, including when only a
             # human turn has visited the new tip before /new arrives.
@@ -811,6 +834,7 @@ class Intake:
                 lines.append(f'{count} wakes armed in your previous conversation were stopped; /pulse list')
                 s.set_meta('switched_notice:'+key,'')
             last_tick=s.get_meta('last_tick_at')
+            stall_notice = False
             if e.needs_restart():
                 stamp='stall_notice:'+key
                 last_tick=last_tick or 'before_first_tick'
@@ -818,6 +842,7 @@ class Intake:
                     e.restart()
                     s.set_meta(stamp,last_tick)
                     lines.append('The scheduler was stalled; it is restarting. Some wakes may be late.')
+                    stall_notice = True
             notices=json.loads(s.get_meta('notice:'+key) or '[]')
             lines+=notices
             if notices: s.set_meta('notice:'+key,'[]')
@@ -849,6 +874,23 @@ class Intake:
             if session.limits_fingerprint and session.limits_fingerprint!=fingerprint:
                 lines.append('HeartBeat 2.0 limits changed outside /pulse; current bounds now apply.')
             s.cas_session(key,{'limits_fingerprint':session.limits_fingerprint},limits_fingerprint=fingerprint)
+            if (session_id and turn_id and owner_turn and can_speak and private_chat(s, session)
+                    and plain_text and not user_message.startswith(ORIGIN) and not stall_notice
+                    and not any(s.get_occurrence(*item).outcome in ('needs_attention', 'blocked') for item in shown)
+                    and not ((mid := last.get('platform_message_id'))
+                             and any(s.get_meta('nonhuman:' + d) for d in keys_for(key, mid)))):
+                from .bridge import hook_context_limit
+                self.reap_postcards()
+                epoch = self.postcard_epoch
+                header = 'Postcards you tucked (yours; mention one only if the moment fits; never an obligation):'
+                limit = hook_context_limit()
+                budget = None if limit is None else limit - len('\n'.join([*lines, header]))
+                ids = s.postcard_reserve(session_id, turn_id, epoch, line_budget=budget)
+                if ids:
+                    cards = s.postcards_text(ids=ids)
+                    lines.append(header)
+                    lines.extend('- ' + card['text'] for card in cards)
+                    self.postcard_calls[session_id] = (turn_id, epoch, 0)
             return {'context':'\n'.join(lines)} if lines else None
 
     @fail_open
@@ -856,6 +898,10 @@ class Intake:
         self._follow(session_id)
         anchor=self.anchors.get(session_id)
         if not anchor or anchor[0]!=turn_id: return None
+        with self.engine.store.thread_lock:
+            postcard = self.postcard_calls.get(session_id)
+            if postcard and postcard[:2] == (turn_id, self.postcard_epoch):
+                self.postcard_calls[session_id] = (*postcard[:2], postcard[2] + 1)
         key=self.bindings.get(session_id)
         if not key: return None
         state=anchor[1]
@@ -1137,6 +1183,14 @@ class Intake:
                 s.cas_session(key,{'busy_since':session.busy_since},busy_since=None,busy_epoch=None,**activity)
             self.flights.pop(session_id,None)
             self._drop_children(f)
+            batch = s.postcard_batch(session_id)
+            if turn_id and batch.get('turn') == turn_id:
+                calls = self.postcard_calls.pop(session_id, None)
+                epoch = batch['epoch']
+                shown_card = (f is None and completed is True and not (failed or interrupted)
+                              and calls and calls[:2] == (turn_id, epoch)
+                              and epoch == self.postcard_epoch and calls[2] > 0)
+                s.postcard_finish(session_id, turn_id, epoch, shown=shown_card)
             shown=s.get_meta('owner_report:'+session_id)
             if shown:
                 if f is None and not (failed or interrupted or completed is False):
@@ -1247,6 +1301,11 @@ class Intake:
         if not old or not new_session_id or old==new_session_id: return None
         self.anchors.pop(old,None)
         with s.atomic():
+            self.turns.pop(old,None)
+            self.postcard_calls.pop(old,None)
+            batch = s.postcard_batch(old)
+            if batch:
+                s.postcard_finish(old, batch['turn'], batch['epoch'], shown=False)
             # The old conversation's cache route, touch and prompt size don't describe the new one: a keep-warm ping,
             # a cache line or a learned warm/cold gap must wait for the new conversation's own first model call.
             for session in s.list_sessions():
