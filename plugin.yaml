@@ -1,5 +1,5 @@
 name: heartbeat2
-version: "0.5.10"
+version: "0.6.0"
 description: >-
   HeartBeat 2.0: your agent's own time between your messages. Roles it owns, follow-ups,
   own-time turns and free deterministic watchers, all in the conversation that armed them and
@@ -130,7 +130,7 @@ config_schema:
     type: str
     default: ""
     label: "Own time playbox"
-    description: "Name up to 5 comma-separated paths, up to 200 characters each, in the own-time note. HeartBeat only mentions them."
+    description: "Name up to 5 comma-separated paths, up to 200 characters each, in the own-time note. HeartBeat only mentions them; it reads a file there only when the agent imports that file by name."
   daily_cost_limit_usd:
     type: number
     default: 0
