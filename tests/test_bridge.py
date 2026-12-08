@@ -440,6 +440,36 @@ def test_pointer_refuses_playbox_spellings_before_resolving(monkeypatch, tmp_pat
         'not_checked', 'playbox paths are not checked')
 
 
+@pytest.mark.parametrize(('playbox', 'pointer', 'expected'), [
+    pytest.param('~/TESTS', './TESTS/x', ('not_checked', 'playbox paths are not checked'), id='home'),
+    pytest.param('TESTS', './TESTS/x', ('not_checked', 'playbox paths are not checked'), id='relative'),
+    pytest.param('{workspace}/TESTS', './TESTS/x', ('not_checked', 'playbox paths are not checked'), id='absolute'),
+    pytest.param('~/TESTS', './public.md', ('found', ''), id='non-playbox'),
+])
+def test_pointer_checks_playboxes_in_symlinked_workspace(monkeypatch, tmp_path, playbox, pointer, expected):
+    real_workspace = tmp_path / 'real'
+    (real_workspace / 'TESTS').mkdir(parents=True)
+    (real_workspace / 'TESTS' / 'x').touch()
+    (real_workspace / 'public.md').touch()
+    workspace = tmp_path / 'linked'
+    workspace.symlink_to(real_workspace, target_is_directory=True)
+    home = tmp_path / '.profile'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(workspace))
+    monkeypatch.setattr(own_time_file, '_workspace', lambda _: workspace)
+    resolve = own_time_file.Path.resolve
+    playbox_roots = (workspace / 'TESTS', real_workspace / 'TESTS')
+
+    def reject_playbox_resolve(path, *args, **kwargs):
+        assert not any(path.is_relative_to(root) for root in playbox_roots), 'resolved a playbox path'
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(own_time_file.Path, 'resolve', reject_playbox_resolve)
+    assert own_time_file.stat_workspace_path(
+        pointer, NS(home_path=home), playbox=[playbox.format(workspace=workspace)],
+    ) == expected
+
+
 def test_bridge_workspace_lookup_is_named_in_slow_write(engine, write_clock, monkeypatch, tmp_path, caplog):
     mark(engine)
     workspace = tmp_path / 'work'

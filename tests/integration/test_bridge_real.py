@@ -10,6 +10,25 @@ TITLE = 'Synthetic bridge canary title'
 STOP = 'Synthetic bridge canary keep'
 
 
+class _SidecarRecorder:
+    """Observes Hermes's own api_content backfill for the turn's user row.
+
+    Newer Hermes keeps that setter off the plugin-facing SessionDB, so it is
+    forwarded only where the pin still offers it there.
+    """
+
+    def __init__(self, db):
+        self._db, self.stamps = db, []
+        self.forwards = callable(getattr(db, 'set_message_api_content', None))
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+    def set_message_api_content(self, session_id, row_id, content, api_content):
+        self.stamps.append((row_id, content, api_content))
+        return self._db.set_message_api_content(session_id, row_id, content, api_content) if self.forwards else True
+
+
 def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, monkeypatch, clock):
     home = tmp_path / 'home'
     home.mkdir()
@@ -100,7 +119,8 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
         assert engine.store.get_meta('private_chat:' + key) == '1'
         db = SessionDB(db_path=home/'state.db')
         db.create_session(sid, 'telegram')
-        agent = NS(session_id=sid, model='fixture-model', platform='telegram', _session_db=db)
+        recorder = _SidecarRecorder(db)
+        agent = NS(session_id=sid, model='fixture-model', platform='telegram', _session_db=recorder)
         bound = set_session_vars(platform='telegram', chat_id='61', chat_type='dm', session_key=key, session_id=sid)
         session_token = set_current_session_key(key)
         try:
@@ -142,11 +162,19 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
                     _stamp_api_content_sidecar(agent, [row], 0, '', injected, preflight_compressed=False)
                     assert TITLE in injected and STOP in injected
                 saved = db.get_messages(sid)[-1]
+                stamps = [stamp for stamp in recorder.stamps if stamp[0] == rowid]
                 for canary in (TITLE, STOP):
                     assert canary not in saved['content']
+                    assert canary not in json.dumps(row['content'])
                     if not multimodal:
-                        assert canary in saved['api_content']
+                        # Hermes's own sidecar write: the durable copy stays clean, the API copy carries it.
+                        (_, durable, api_copy), = stamps
+                        assert canary not in json.dumps(durable) and canary in api_copy
+                        assert canary in row['api_content']
+                        if recorder.forwards:
+                            assert canary in saved['api_content']
                 if multimodal:
+                    assert not stamps and 'api_content' not in row
                     assert not saved.get('api_content')
                 verdict = json.loads(registry.dispatch('pulse', {'action': 'respond', 'outcome': 'no_change',
                                                                   'notify': False}, session_id=sid))

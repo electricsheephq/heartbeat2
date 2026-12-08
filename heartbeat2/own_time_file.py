@@ -109,13 +109,30 @@ def _confined_target(raw, manager, *, stat_only=False, playbox=()):
         raise _PathRefused('Hermes workspace unavailable') from exc
     if workspace is None:
         raise _PathRefused('the terminal runs on another host')
+    ws_raw = workspace
     try:
         workspace = workspace.resolve(strict=True)
         root = workspace.stat()
     except Exception as exc:
         raise _PathRefused('Hermes workspace unavailable') from exc
     target = workspace / raw
-    excluded = [_playbox_comparison_path(workspace / os.path.expanduser(path)) for path in playbox]
+    excluded = set()
+    if playbox:
+        home_raw = os.path.expanduser('~')
+        home = None
+        if home_raw != '~':
+            try:
+                home = Path(home_raw).resolve()
+            except Exception:
+                pass
+        # Rebase the prefixes lexically, without resolving the configured entries.
+        for entry in playbox:
+            spelling = Path(os.path.normpath(ws_raw / os.path.expanduser(entry)))
+            excluded.add(_playbox_comparison_path(spelling))
+            if spelling.is_relative_to(ws_raw):
+                excluded.add(_playbox_comparison_path(workspace / spelling.relative_to(ws_raw)))
+            if home is not None and spelling.is_relative_to(home_raw):
+                excluded.add(_playbox_comparison_path(home / spelling.relative_to(home_raw)))
     if any(_playbox_comparison_path(target).is_relative_to(path) for path in excluded):
         raise _PathRefused('playbox paths are not checked')
     path = target.resolve(strict=not stat_only)
