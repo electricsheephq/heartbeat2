@@ -1550,6 +1550,10 @@ class Poller:
         elif not message_held and o.force_silent and o.held_reason.startswith('message_held:'):
             if not s.update_occurrence(w.id,o.dedupe_key,'pending',force_silent=False,held_reason=''): return
         with s.atomic():
+            span_id=span_id_from_key(o.dedupe_key)
+            if span_id and (span:=s.span_get(span_id)) is not None and self.clock.now()>=span.ends_at:
+                s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',error='span_ended')
+                return
             if not s.claim(w.id,o.dedupe_key,epoch=self.epoch,pid=os.getpid()): return
             if self._owner_hold_since(o,session) is not None:
                 s.set_meta('accepted:'+o.id,'0')

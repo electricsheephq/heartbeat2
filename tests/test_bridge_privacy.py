@@ -22,7 +22,11 @@ PRIVATE_KEYS = {
     ('grants.py', 'private_chat'), ('commands.py', '_grant_command'),
     ('commands.py', '_private_command'), ('store.py', '_fold_chat_meta'),
 }
-SQL = re.compile(r'\b(?:SELECT|INSERT INTO|UPDATE|DELETE FROM|CREATE TABLE|CREATE (?:UNIQUE )?INDEX)\b')
+# UPDATE needs a SET clause to distinguish SQL from the tool's command help.
+SQL = re.compile(
+    r'\b(?:SELECT|INSERT INTO|UPDATE(?=[^;]*\bSET\b)|DELETE FROM|CREATE TABLE|CREATE (?:UNIQUE )?INDEX)\b',
+    re.I,
+)
 TABLES = re.compile(r'\b(?:spans|bridge_threads|postcards)\b', re.I)
 COLUMNS = re.compile(r'\b(?:stopped_at|pointer|title|text)\b', re.I)
 
@@ -76,11 +80,17 @@ def test_private_text_readers_sql_and_flag_writers_are_confined():
         'def render(store): return store.connection.execute("SELECT text FROM postcards")',
         'def render(store): return store.connection.execute("SELECT title, pointer, stopped_at FROM bridge_threads")',
         'def render(store): return store.connection.execute("SELECT id FROM spans")',
+        'def render(store): return store.connection.execute("update bridge_threads set title = ?")',
         'def tool(store): store.set_meta("private_chat:" + key, "1")',
     ]:
         assert list(violations('desk.py', ast.parse(source))), source
     assert list(violations('store.py', ast.parse('def export(): return "SELECT * FROM postcards"')))
     assert 'private' not in tool.PARAMETERS['properties']['action']['enum']
+
+
+def test_lowercase_private_sql_mutant_is_rejected():
+    tree = ast.parse('def render(store): return store.connection.execute("select title from bridge_threads")')
+    assert ('private column SQL', 1) in list(violations('desk.py', tree))
 
 
 def test_thread_and_postcard_canaries_never_enter_operational_surfaces(engine, monkeypatch, caplog):

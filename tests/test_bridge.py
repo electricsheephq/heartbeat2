@@ -12,6 +12,7 @@ from conftest import clear_gateway_turn_registry
 from heartbeat2 import commands, grants, own_time_file
 from heartbeat2.intake import Intake
 from heartbeat2.model import Session, Span, Wake
+from test_dblock_l0 import write_clock
 from test_engine import KEY, arm, end, engine, pending
 from test_own_time_spans import open_span
 from test_telegram_grants import rig
@@ -106,6 +107,28 @@ def test_private_dm_requires_affirmative_owner(rig, monkeypatch, dm, group, send
     else:
         assert "Only the owner" in result and store.get_meta(key) is None
         assert store.connection.total_changes == before
+
+
+def test_telegram_dm_old_private_command_cannot_undo_off(rig):
+    store = rig.engine.store
+    route = dict(chat='61', chat_type='dm', thread=None)
+    assert 'who reads' in rig.send('private here', mid=10, **route)
+    key = 'private_chat:' + rig.env['KEY']
+    assert store.get_meta(key) == '1'
+    assert 'off here' in rig.send('private off here', mid=11, **route)
+    before = store.connection.total_changes
+    reply = rig.send('private here', mid=10, **route)
+    assert store.get_meta(key) == '0'
+    assert 'already been handled' in reply
+    assert store.connection.total_changes == before
+
+
+def test_private_in_non_telegram_group_has_specific_refusal(rig):
+    store = rig.engine.store
+    before = store.connection.total_changes
+    assert rig.send('private here', platform='slack') == (
+        'Private marking works in a Telegram group or topic, or in a messaging DM.')
+    assert store.connection.total_changes == before
 
 
 @pytest.mark.parametrize('bad', [{'bot': True}, {'internal': True}, {'control': False}, {'ingress': False}])
@@ -284,6 +307,21 @@ def test_untouched_counts_only_settled_private_own_time_turns(engine, monkeypatc
     assert untouched() == 1
 
 
+@pytest.mark.parametrize('touch', [False, True])
+def test_legacy_flight_initializes_bridge_touches(engine, touch):
+    e, s = engine, engine.store
+    mark(e)
+    thread_id = s.bridge_set(**THREAD)
+    wake = own(e)
+    start_private(e, wake, 'legacy')
+    vars(e.intake.flights['sid']).pop('bridge_touches', None)
+    if touch:
+        assert bridge(e, 'set', **THREAD)['id'] == thread_id
+    end(e)
+    assert s.get_occurrence(wake.id, 'legacy').state == 'done'
+    assert s.bridge_threads_text(context=True)[0]['untouched_turns'] == (0 if touch else 1)
+
+
 @pytest.mark.parametrize('condition', ['ready', 'too_recent', 'only_two', 'older_than_week', 'other_thread', 'unassigned'])
 def test_still_this_one_needs_matching_recent_profile_history(engine, condition):
     e, s = engine, engine.store
@@ -381,6 +419,44 @@ def test_pointer_checks_confined_files_and_directories_without_reading(monkeypat
     assert stat('./single.md', manager) == ('not_checked', 'file unreadable or protected')
     monkeypatch.setattr(own_time_file, '_workspace', lambda _: None)
     assert stat('./absent', manager) == ('not_checked', 'the terminal runs on another host')
+
+
+@pytest.mark.parametrize(('playbox', 'directory'), [('~/mind', 'mind'), ('tests', 'TESTS')])
+def test_pointer_refuses_playbox_spellings_before_resolving(monkeypatch, tmp_path, playbox, directory):
+    (tmp_path / directory).mkdir()
+    (tmp_path / directory / 'x').touch()
+    home = tmp_path / '.profile'
+    home.mkdir()
+    monkeypatch.setenv('HOME', str(tmp_path))
+    monkeypatch.setattr(own_time_file, '_workspace', lambda _: tmp_path)
+    resolve = own_time_file.Path.resolve
+
+    def reject_playbox_resolve(path, *args, **kwargs):
+        assert path != tmp_path / directory / 'x', 'resolved a playbox pointer'
+        return resolve(path, *args, **kwargs)
+
+    monkeypatch.setattr(own_time_file.Path, 'resolve', reject_playbox_resolve)
+    assert own_time_file.stat_workspace_path(f'./{directory}/x', NS(home_path=home), playbox=[playbox]) == (
+        'not_checked', 'playbox paths are not checked')
+
+
+def test_bridge_workspace_lookup_is_named_in_slow_write(engine, write_clock, monkeypatch, tmp_path, caplog):
+    mark(engine)
+    workspace = tmp_path / 'work'
+    workspace.mkdir()
+    (workspace / 'x').touch()
+    engine.ctx._manager.home_path = tmp_path
+
+    def slow_workspace(_):
+        write_clock.advance(0.5)
+        return workspace
+
+    monkeypatch.setattr(own_time_file, '_workspace', slow_workspace)
+    engine.store.bridge_set('Active', './x', 'Continue here')
+    with caplog.at_level('INFO', logger='heartbeat2'):
+        assert 'Pointer: ./x (found)' in start_private(engine, own(engine))['context']
+    assert any(message.startswith('heartbeat2 slow write ') and 'bridge_pointer=0.500s' in message
+               for message in caplog.messages)
 
 
 def test_shelf_titles_only_newest_five_and_pointer_label(engine, monkeypatch, tmp_path):

@@ -385,6 +385,30 @@ def test_span_deadline_crossed_at_dispatch_supersedes_pending_row(engine, monkey
     assert not e.ctx.calls
 
 
+def test_span_deadline_crossed_after_gate_prevents_claim(engine, monkeypatch):
+    e = engine
+    own(e)
+    span, _ = open_span(e, minutes=1)
+    e.spans()
+    o, = rows(e, span)
+    assert o.state == 'pending'
+    e.clock.advance(59.75)
+    gate = e.gate
+
+    def cross_deadline(wake, occurrence, session):
+        assert e.clock.now() < span.ends_at
+        result = gate(wake, occurrence, session)
+        assert result == ('', False, None)
+        e.clock.advance(0.5)
+        return result
+
+    monkeypatch.setattr(e, 'gate', cross_deadline)
+    e.dispatch(o)
+    o, = rows(e, span)
+    assert (o.state, o.error, o.attempt) == ('superseded', 'span_ended', 0)
+    assert not e.ctx.calls
+
+
 @pytest.mark.parametrize('gate', ['daily_model_cap', 'daily_cost_cap'])
 def test_caps_drop_without_reusing_a_slot(engine, gate):
     e = engine

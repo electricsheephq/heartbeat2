@@ -13,6 +13,7 @@ TELEGRAM_GROUP_TYPES = frozenset({'group', 'forum', 'supergroup'})
 UNGRANTED = 'HeartBeat is off in this chat. The owner can allow it here with /pulse allow here.'
 TOOL_HINT = 'Ask the owner to type /pulse allow here in this chat.'
 GROUP_ONLY = 'Use this in the group or topic you want to allow.'
+PRIVATE_CHAT_ONLY = 'Private marking works in a Telegram group or topic, or in a messaging DM.'
 OWNER_ONLY = 'Only the owner can allow HeartBeat here.'
 ADMIN_LIST_HINT = OWNER_ONLY + " In Hermes, add the owner's Telegram id to group_allow_admin_from."
 UNKNOWN_THREAD = 'none-observed'
@@ -157,7 +158,7 @@ def authorize(action, proof, live_source, env):
     chat_type = env('HERMES_SESSION_CHAT_TYPE')
     dm = chat_type == 'dm' and action in PRIVATE_ACTIONS
     if not dm and (platform != 'telegram' or chat_type not in TELEGRAM_GROUP_TYPES):
-        return GROUP_ONLY, None
+        return (PRIVATE_CHAT_ONLY if action in PRIVATE_ACTIONS else GROUP_ONLY), None
     if proof is None or proof.action != action:
         return OWNER_ONLY, None
     source = proof.source
@@ -172,8 +173,9 @@ def authorize(action, proof, live_source, env):
                   candidate.thread_id or '', candidate.user_id, candidate.message_id or '')
         if actual != bound or candidate.is_bot:
             return OWNER_ONLY, None
+    telegram_message_id = platform == 'telegram' and mid.isascii() and mid.isdecimal()
     if not sender or not source.chat_id or (not dm and
-            (not mid.isascii() or not mid.isdecimal() or grant_scope(source) is None)):
+            (not telegram_message_id or grant_scope(source) is None)):
         return OWNER_ONLY, None
     from gateway.slash_access import policy_for_runner_source
     policy = policy_for_runner_source(proof.gateway, source)
@@ -187,7 +189,7 @@ def authorize(action, proof, live_source, env):
         return (OWNER_ONLY if dm else ADMIN_LIST_HINT), None
     if not policy.is_admin(sender):
         return OWNER_ONLY, None
-    return None, (source, None if dm else int(mid))
+    return None, (source, int(mid) if telegram_message_id else None)
 
 
 def private_chat(store, session):

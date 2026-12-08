@@ -93,6 +93,10 @@ class _PathRefused(ValueError):
     pass
 
 
+def _playbox_comparison_path(path):
+    return Path(os.path.normpath(path).casefold())
+
+
 @contextmanager
 def _confined_target(raw, manager, *, stat_only=False, playbox=()):
     try:
@@ -111,13 +115,13 @@ def _confined_target(raw, manager, *, stat_only=False, playbox=()):
     except Exception as exc:
         raise _PathRefused('Hermes workspace unavailable') from exc
     target = workspace / raw
-    excluded = [Path(os.path.abspath(workspace / path)) for path in playbox]
-    if any(Path(os.path.abspath(target)).is_relative_to(path) for path in excluded):
+    excluded = [_playbox_comparison_path(workspace / os.path.expanduser(path)) for path in playbox]
+    if any(_playbox_comparison_path(target).is_relative_to(path) for path in excluded):
         raise _PathRefused('playbox paths are not checked')
     path = target.resolve(strict=not stat_only)
     if not path.is_relative_to(workspace):
         raise _PathRefused('outside the workspace')
-    if any(path.is_relative_to(exclusion) for exclusion in excluded):
+    if any(_playbox_comparison_path(path).is_relative_to(exclusion) for exclusion in excluded):
         raise _PathRefused('playbox paths are not checked')
     # Only Hermes directories strictly above the workspace may contain a readable note.
     parents = []

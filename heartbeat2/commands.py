@@ -467,7 +467,7 @@ def _grant_command(runtime, action, proof, source):
     refusal, admitted = authorize(action, proof, source, session_env)
     if admitted is None: return refusal
     source, mid = admitted
-    scope = grant_scope(source) if mid is not None else session_env('HERMES_SESSION_KEY')
+    scope = session_env('HERMES_SESSION_KEY') if source.chat_type == 'dm' else grant_scope(source)
     if not scope or scope == 'default': return 'Error: /pulse needs the invoking gateway session.'
     engine = runtime.get_engine()
     if action not in PRIVATE_ACTIONS: engine.refresh()

@@ -98,7 +98,7 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
         asyncio.run(command_checks())
         key, sid = runner._session_key_for_source(source('61', 107)), 'bridge-fixture'
         assert engine.store.get_meta('private_chat:' + key) == '1'
-        db = SessionDB(db_path=home/'bridge-fixture.db')
+        db = SessionDB(db_path=home/'state.db')
         db.create_session(sid, 'telegram')
         agent = NS(session_id=sid, model='fixture-model', platform='telegram', _session_db=db)
         bound = set_session_vars(platform='telegram', chat_id='61', chat_type='dm', session_key=key, session_id=sid)

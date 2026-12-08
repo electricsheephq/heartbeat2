@@ -4,6 +4,7 @@ import re
 from .grants import private_chat
 from .own_time_file import stat_workspace_path
 from .policy import LOCAL_SURFACES
+from .store import hermes_call
 
 WEEK_S = 7 * 86400
 _SCHEME = re.compile(r'^[a-zA-Z][a-zA-Z\d+.-]*:')
@@ -13,7 +14,8 @@ def _pointer_label(pointer, engine):
     if _SCHEME.match(pointer) or (not pointer.startswith('~') and '/' not in pointer):
         return pointer
     playbox = [path.strip() for path in engine.policy.own_time_playbox.split(',') if path.strip()]
-    result, reason = stat_workspace_path(pointer, engine.ctx._manager, playbox=playbox)
+    result, reason = hermes_call('bridge_pointer')(stat_workspace_path)(
+        pointer, engine.ctx._manager, playbox=playbox)
     if result == 'missing':
         return pointer + " (missing: it isn't there now; say so and pick up from where you stopped)"
     if result == 'not_checked':
@@ -73,7 +75,8 @@ def bridge_op(engine, args, session, flight, session_id):
                 or not isinstance(stopped_at, str) or len(stopped_at) > 2000):
             return {'error': 'invalid_bridge_text', 'detail': 'Use a title (1–80), optional pointer (up to 300), and stopped_at (up to 2000).'}
         thread_id = store.bridge_set(title, pointer, stopped_at)
-        flight.bridge_touches.add(thread_id)
+        # A flight can have started before this bridge code was loaded.
+        vars(flight).setdefault('bridge_touches', set()).add(thread_id)
         return {'ok': True, 'id': thread_id, 'state': 'active'}
     if op in ('shelve', 'switch', 'done'):
         thread_id = args.get('id')

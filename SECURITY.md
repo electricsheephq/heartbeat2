@@ -184,7 +184,7 @@ floor and governor backoff apply to the ordinary own-time schedule.
 
 ### Own-time bridge
 
-The bridge is profile-wide. Every chat starts unmarked. An admitted human must prove admin membership in an enabled Hermes list to mark or unmark a messaging DM. Telegram groups and topics use the existing ingress, actor and enabled group admin checks. A group grant by itself leaves the chat unmarked, and revoking it clears the mark. Local Desktop and TUI chats stay unmarked (#319).
+The bridge is profile-wide. Every chat starts unmarked. Both `/pulse private here` and `/pulse private off here` require the same enabled Hermes admin list. In a messaging DM, an admitted human must belong to the enabled `allow_admin_from` list. When DM gating is off, any member of that platform's enabled `group_allow_admin_from` list can mark their own DM private, and that DM then receives the profile's bridge. Telegram groups and topics use the existing ingress, actor and enabled group admin checks. A group grant by itself leaves the chat unmarked, and revoking it clears the mark. Local Desktop and TUI chats stay unmarked (#319).
 
 HeartBeat attaches bridge text only to valid own-time wake turns in marked chats whose current user row and hook input are both strings. Hermes carries this context in `api_content`, where later turns in the same session can replay it. HeartBeat keeps it out of wake text, status, desk, logs and other operational views. Workspace pointers use the same confinement as own-time note files. The check reads metadata only.
 
