@@ -130,7 +130,7 @@ config_schema:
     type: str
     default: ""
     label: "Own time playbox"
-    description: "Name up to 5 comma-separated paths, up to 200 characters each, in the own-time note. HeartBeat only mentions them; it reads a file there only when the agent imports that file by name."
+    description: "Name up to 5 comma-separated paths, up to 200 characters each, in the own-time note. HeartBeat only mentions them and its pointer check skips them; it reads a file there only when the agent imports that file by name."
   daily_cost_limit_usd:
     type: number
     default: 0
