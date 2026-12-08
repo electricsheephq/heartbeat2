@@ -86,6 +86,13 @@ CREATE TABLE IF NOT EXISTS spans (
  thread_id TEXT, closed_at REAL, close_reason TEXT);
 CREATE UNIQUE INDEX IF NOT EXISTS spans_open ON spans(session_key) WHERE closed_at IS NULL;
 CREATE INDEX IF NOT EXISTS spans_history ON spans(session_key,opened_at);
+CREATE TABLE IF NOT EXISTS bridge_threads (
+ id TEXT PRIMARY KEY, title TEXT NOT NULL CHECK(length(title)<=80),
+ pointer TEXT CHECK(length(pointer)<=300), stopped_at TEXT NOT NULL CHECK(length(stopped_at)<=2000),
+ state TEXT NOT NULL CHECK(state IN ('active','shelved','done')),
+ created_at REAL NOT NULL, updated_at REAL NOT NULL, last_touched_at REAL NOT NULL,
+ untouched_turns INTEGER NOT NULL DEFAULT 0, asked_shelve_at REAL, asked_still_at REAL);
+CREATE UNIQUE INDEX IF NOT EXISTS bridge_one_active ON bridge_threads(state) WHERE state='active';
 CREATE TABLE IF NOT EXISTS events (
  seq INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, session_key TEXT,
  chat_id TEXT, payload_json TEXT NOT NULL CHECK(length(CAST(payload_json AS BLOB))<=4096),
@@ -809,6 +816,78 @@ class Store:
                 'SELECT * FROM spans WHERE id=? AND ' + self._host_filter('spans.session_key'),
                 (span_id,)).fetchone())
 
+    def span_record_thread(self, span_id, thread_id):
+        self.connection.execute('UPDATE spans SET thread_id=? WHERE id=?', (thread_id, span_id))
+
+    def span_thread_history(self, thread_id, since, now, current_span):
+        first = self.connection.execute('SELECT min(opened_at) FROM spans').fetchone()[0]
+        if first is None or first > since:
+            return 0
+        count, same = self.connection.execute(
+            """SELECT count(*), count(CASE WHEN thread_id=? THEN 1 END) FROM spans
+               WHERE closed_at BETWEEN ? AND ? AND id!=?""",
+            (thread_id, since, now, current_span)).fetchone()
+        return count if count == same else 0
+
+    def bridge_active_id(self):
+        row = self.connection.execute("SELECT id FROM bridge_threads WHERE state='active'").fetchone()
+        return row[0] if row else None
+
+    def bridge_threads_text(self, *, context=False):
+        with self.thread_lock:
+            if context:
+                active = self.connection.execute("SELECT * FROM bridge_threads WHERE state='active'").fetchone()
+                shelf = self.connection.execute(
+                    "SELECT title FROM bridge_threads WHERE state='shelved' ORDER BY updated_at DESC, rowid DESC LIMIT 5")
+                return active, [row[0] for row in shelf]
+            return [dict(row) for row in self.connection.execute(
+                'SELECT id,title,pointer,stopped_at,state FROM bridge_threads ORDER BY updated_at DESC,rowid DESC')]
+
+    def bridge_set(self, title, pointer, stopped_at):
+        with self.atomic():
+            now = self.clock.now()
+            thread_id = self.bridge_active_id()
+            if thread_id is None:
+                thread_id = 't_' + secrets.token_hex(4)
+                self.connection.execute(
+                    """INSERT INTO bridge_threads (id,title,pointer,stopped_at,state,created_at,updated_at,last_touched_at)
+                       VALUES (?,?,?,?,'active',?,?,?)""",
+                    (thread_id, title, pointer, stopped_at, now, now, now))
+            else:
+                self.connection.execute(
+                    """UPDATE bridge_threads SET title=?,pointer=?,stopped_at=?,updated_at=?,last_touched_at=?,
+                       untouched_turns=0,asked_shelve_at=NULL WHERE id=?""",
+                    (title, pointer, stopped_at, now, now, thread_id))
+            return thread_id
+
+    def bridge_change_state(self, op, thread_id):
+        with self.atomic():
+            active = self.bridge_active_id()
+            if op == 'shelve':
+                thread_id = active
+            row = self.connection.execute('SELECT state FROM bridge_threads WHERE id=?', (thread_id,)).fetchone()
+            if row is None:
+                return None
+            state = {'shelve': 'shelved', 'switch': 'active', 'done': 'done'}[op]
+            now = self.clock.now()
+            if op == 'switch' and active != thread_id:
+                self.connection.execute("UPDATE bridge_threads SET state='shelved',updated_at=? WHERE id=?", (now, active))
+            if row[0] != state:
+                self.connection.execute('UPDATE bridge_threads SET state=?,updated_at=? WHERE id=?', (state, now, thread_id))
+            return thread_id, state
+
+    def bridge_count_untouched(self, touched):
+        thread_id = self.bridge_active_id()
+        if thread_id and thread_id not in touched:
+            self.connection.execute('UPDATE bridge_threads SET untouched_turns=untouched_turns+1 WHERE id=?', (thread_id,))
+
+    def bridge_record_questions(self, thread_id, *, shelve, still):
+        now = self.clock.now()
+        self.connection.execute(
+            """UPDATE bridge_threads SET asked_shelve_at=coalesce(asked_shelve_at,?),
+               asked_still_at=coalesce(asked_still_at,?) WHERE id=?""",
+            (now if shelve else None, now if still else None, thread_id))
+
     def span_occurrences(self, span_id):
         # A fold can change the next turn's wake_id while keeping signed markers for old turns valid.
         with self._lock:
@@ -962,6 +1041,11 @@ class Store:
         for prefix in ('human_context:', 'stop_hint_chat:', 'pending_human:key:', 'own_time_off:', 'own_time_on:'):
             before, child = pair(prefix)
             if not before and child: self.set_meta(prefix+root,child)
+        private_flags = pair('private_chat:')
+        for flag in ('0', '1'):
+            if flag in private_flags:
+                self.set_meta('private_chat:'+root, flag)
+                break
         if self.get_meta('own_time_off:'+root)=='1' and self.get_meta('own_time_on:'+root):
             self.set_meta('own_time_on:'+root,'')
         before, child = pair('quiet:')
@@ -996,7 +1080,7 @@ class Store:
             self.connection.execute("DELETE FROM meta WHERE key=?", (name,))
         prefixes = ('human_context:', 'switched_notice:', 'notice:', 'stop_hint_chat:', 'quiet:',
                     'own_time_off:', 'own_time_on:', 'stall_notice:', 'pending_human:key:',
-                    'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:')
+                    'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
         self.connection.executemany("DELETE FROM meta WHERE key=?", ((prefix+key,) for prefix in prefixes))
         nonhuman = 'nonhuman:'+key+':'
         self.connection.execute("""DELETE FROM meta WHERE key>=? AND key<? AND NOT EXISTS (

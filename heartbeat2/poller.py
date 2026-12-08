@@ -1246,8 +1246,7 @@ class Poller:
                 s.span_close(span, reason)
                 continue
             ends_at=min(span.ends_at, span.opened_at+p.own_time_span_minutes*60)
-            gap=max(span.gap_s, p.min_interval_minutes*60, p.wake_spacing_minutes*60,
-                    p.own_time_span_minutes*60//p.own_time_span_turns)
+            gap=max(span.gap_s, p.min_interval_minutes*60, p.wake_spacing_minutes*60)
             turns_max=min(span.turns_max, p.own_time_span_turns,
                           int((ends_at-span.opened_at-1)//gap)+1)
             if (ends_at,turns_max,gap)!=(span.ends_at,span.turns_max,span.gap_s):
@@ -1380,7 +1379,11 @@ class Poller:
         return ''
 
     def gate(self,w,o,s):
+        span_id=span_id_from_key(o.dedupe_key)
+        span=self.store.span_get(span_id) if span_id else None
         now=self.clock.now()
+        if span is not None and now>=span.ends_at:
+            return 'span_ended',False,None
         if o.state=='pending' and o.held_since is not None and o.error.startswith('held_'):
             self.store.set_meta('not_before:'+o.id,'')
         if w.kind=='owner_silent' and o.dedupe_key.startswith('s:') and (s is None or o.dedupe_key!='s:'+(s.episode_id or '')):
@@ -1465,7 +1468,7 @@ class Poller:
         if o.error=='app_closed' and now<self._app_closed_until.get(o.id,0): return 'app_closed',True,None
         if s.busy_since is not None: return 'busy',True,None
         if s.last_wake_turn_at is not None and now-s.last_wake_turn_at<self.policy.wake_spacing_minutes*60: return 'wake_spacing',True,None
-        if (span_id:=span_id_from_key(o.dedupe_key)) and (span:=self.store.span_get(span_id)):
+        if span is not None:
             # A pending slot may have been queued before a settings change raised the gap.
             due=span_next_due(span,self.store.span_occurrences(span_id)[:-1])
             if now<due: return 'span_spacing',True,due
@@ -1484,6 +1487,9 @@ class Poller:
         w=s.get_wake(o.wake_id)
         session=s.get_session(w.session_key)
         reason,defer,until=self.gate(w,o,session)
+        if reason=='span_ended':
+            s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',error=reason)
+            return
         if reason:
             if defer:
                 first=o.error!=reason
@@ -1544,6 +1550,10 @@ class Poller:
         elif not message_held and o.force_silent and o.held_reason.startswith('message_held:'):
             if not s.update_occurrence(w.id,o.dedupe_key,'pending',force_silent=False,held_reason=''): return
         with s.atomic():
+            span_id=span_id_from_key(o.dedupe_key)
+            if span_id and (span:=s.span_get(span_id)) is not None and self.clock.now()>=span.ends_at:
+                s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',error='span_ended')
+                return
             if not s.claim(w.id,o.dedupe_key,epoch=self.epoch,pid=os.getpid()): return
             if self._owner_hold_since(o,session) is not None:
                 s.set_meta('accepted:'+o.id,'0')

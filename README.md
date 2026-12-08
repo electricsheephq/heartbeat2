@@ -171,6 +171,12 @@ Optional: set **Own time** (`own_time_hours`, for example 6) to give the agent r
 
 Once own time is active, ask the agent for an **own-time span**, or let it open one during its own-time turn. By default a span lasts up to an hour with at most four turns, at least 15 minutes apart. It uses the same wake and counts against your daily turn and priced-spend limits. The opening receipt reports any limits that shortened the request. HeartBeat leaves room for later wakes when a span opens. Follow-ups the agent creates during the span use the usual budgets, so they can still use that room. Ordinary own-time scheduling resumes after the span closes. Resting still uses a model turn and appears in the ledger. An own-time `no_change` does not build an idle streak, and low activity alone does not pause own time.
 
+The **bridge** keeps one active thread and a shelf across your profile's own-time turns. It is off in every chat until an owner sends `/pulse private here` there. For a messaging DM, the sender must pass Hermes slash admission and belong to its enabled `allow_admin_from` list, or the same platform's enabled `group_allow_admin_from` when the DM list is off. Telegram groups and topics use the group admin proof for `/pulse allow here`. Each topic is marked separately. Local Desktop and TUI chats cannot be marked private yet (#319).
+
+In private own-time turns, the agent can use `pulse(action="bridge", op="set")` to keep a title, an optional pointer and where it stopped. It can shelve, switch, finish or list threads. Workspace pointers are checked without reading the file. HeartBeat adds bridge context to the model's sidecar on plain-text own-time turns so wake text, status, desk and logs omit it.
+
+The agent's tool arguments and bridge `list` results are in the turn transcript and can be visible in Desktop technical mode. The agent can repeat thread text in its reply, so mark only chats whose readers may see it. Hermes JSON/JSONL session exports include the sidecar, and memory providers that receive full message rows may receive it too. Full Hermes backups and named-profile exports include the plaintext `pulse.db`. Quick snapshots and default-profile exports omit that database.
+
 A lowered span limit applies from the next turn. A turn already handed to Hermes may still run.
 
 All other settings are in **Settings ▸ Plugins** in Hermes Desktop or in `config.yaml`.
@@ -193,6 +199,7 @@ pulse tool results name the ignored setting.
 | `/pulse list` · `/pulse why <id>` | Active, proposed and paused items plus the 10 most recently created finished ones; `/pulse list all` shows everything. Why lists the last 10 trigger keys, states, reasons, matched/created and held-since times, and delivered yes/no |
 | `/pulse owntime on\|off` | Own time in this chat or topic, while `own_time_hours` is set. Messaging direct chats have it until you turn it off; a Desktop/TUI chat, group or topic only once you turn it on there |
 | `/pulse span` · `/pulse span end` | See the current own-time window, turn start times, next turn, today's span count and the last close reason. Ending the span cancels queued turns. An in-flight turn can finish |
+| `/pulse private here` · `/pulse private off here` | Owner only. Enable or disable use of the profile bridge in this messaging chat or Telegram topic. `/pulse revoke here` clears the mark in the revoked scope |
 | `/pulse run <id>` | Queue one turn of a recurring wake or role now; keeps every usual check, including busy chat, quiet hours and daily caps, and counts as one of its fires. Watchers, one-time reminders, the quiet check-in and own time fire on their own: preview those with `/pulse test` |
 | `/pulse test <id>` | Preview the checks, next fire, cache and wake text; sends nothing, calls no model and changes nothing |
 | `/pulse ledger [7d]` | Totals over the range: fires, checks, model turns, messages, replies, cache/cost and token splits |
