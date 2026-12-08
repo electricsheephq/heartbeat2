@@ -9,7 +9,7 @@ import re
 import uuid
 
 from .model import Session, reads_outside_text, span_id_from_key
-from .grants import destination_changed, observed_thread
+from .grants import destination_changed, observed_thread, private_chat
 from . import governor, serving
 from .policy import LOCAL_SURFACES, is_keep_warm
 
@@ -327,6 +327,7 @@ class Flight:
     owner_replied: bool=False
     replay: bool=False
     first_call_seen: bool=False
+    bridge_touches: set[str]=field(default_factory=set)
 
 
 class Intake:
@@ -762,6 +763,18 @@ class Intake:
                         s.cas_session(key,{'last_wake_turn_at':current.last_wake_turn_at},last_wake_turn_at=now)
                     s.cas_wake(w.id,w.status,expected_version=w.version,fires=w.fires+1,model_turns=w.model_turns+1,last_fired_at=now)
                     e.ledger(w,fires=1,model_turns=1)
+                    if w.trigger_json.get('own_time'):
+                        private = private_chat(s, session)
+                        span_id = span_id_from_key(dedupe)
+                        if span_id:
+                            s.span_record_thread(span_id, s.bridge_active_id() if private else None)
+                        # Hermes appends context durably to list content. Only a
+                        # string user row has the model-only api_content channel.
+                        if (private and last_user and isinstance(last.get('content'), str)
+                                and isinstance(user_message, str)):
+                            from .bridge import bridge_context
+                            first = bool(span_id and s.span_turns_used(s.span_occurrences(span_id)) == 1)
+                            return bridge_context(e, first_span=span_id if first else None)
                 return None
             # Compression is a lineage continuation, including when only a
             # human turn has visited the new tip before /new arrives.
@@ -1156,6 +1169,8 @@ class Intake:
             silenced=o.force_silent or not o.notify or not e.policy.enabled or not session.enabled or e.paused()
             delivered=bool(o.notify and not silenced and not f.owner_replied)
             if not s.finish(o.wake_id,o.dedupe_key,attempt=o.attempt,outcome=o.outcome or 'unreported',delivered=delivered,force_silent=silenced): return None
+            if w.trigger_json.get('own_time') and private_chat(s, session):
+                s.bridge_count_untouched(f.bridge_touches)
             from .policy import is_watcher, holds_messages
             from .store import HELD_REPORT_OUTCOMES
             if (is_watcher(w) and holds_messages(w) and o.held_reason.startswith('message_held:')

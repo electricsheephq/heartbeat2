@@ -21,7 +21,10 @@ def obj(properties):
 STR = {'type': 'string'}
 BOOL = {'type': 'boolean'}
 PARAMETERS = obj({
-    'action': {'type': 'string', 'enum': ['create', 'list', 'desk', 'update', 'pause', 'resume', 'cancel', 'respond', 'off', 'span']},
+    'action': {'type': 'string', 'enum': ['create', 'list', 'desk', 'update', 'pause', 'resume', 'cancel', 'respond', 'off', 'span', 'bridge']},
+    'op': {'type': 'string', 'enum': ['set', 'shelve', 'switch', 'done', 'list', 'tuck', 'withdraw', 'import']},
+    'pointer': STR, 'stopped_at': STR,
+    'text': STR, 'path': STR, 'split': STR, 'state': STR,
     'minutes': {'type': 'integer', 'minimum': 1}, 'turns': {'type': 'integer', 'minimum': 1},
     'id': STR, 'title': STR, 'note': STR, 'reason': STR, 'pause_for': STR,
     'trigger': obj({**{k: STR for k in ('kind','at','every','cron','after','path','pattern','url','check_every','deadline','cwd','task_id','board','message_id')},
@@ -48,7 +51,9 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake; '
                'cancel to end it; off to stop checks for this chat. Use span with optional minutes and turns during own time '
-               'or an owner turn to open a bounded series of own-time turns. During a wake turn, use respond to set '
+               'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
+               'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), or list. '
+               'During a wake turn, use respond to set '
                'outcome and notify, optionally scratch/next_check; outcome=progress with notify=false and a summary is real work, never counted as idle. Bounds and clamps are reported. Never type silence markers. '
                'Results include a `cache` line; pick intervals the line marks warm. '
                'Results include a receipt line; tell the owner what it says, not a promise of your own. '
@@ -247,6 +252,10 @@ class Tool:
             if not isinstance(args, dict) or set(args) - set(PARAMETERS['properties']):
                 return {'error':'unknown_parameter'}
             action = args.get('action')
+            postcard_fields = args.keys() & {'text', 'path', 'split', 'state'}
+            if (action != 'bridge' and args.keys() & {'op', 'pointer', 'stopped_at'}
+                    or postcard_fields and (action != 'bridge' or args.get('op') not in ('tuck', 'withdraw', 'import'))):
+                return {'error':'unknown_parameter'}
             for name in ('minutes','turns'):
                 if name in args and (action!='span' or type(args[name]) is not int or args[name]<1):
                     raise ValueError(f'{name} must be a positive integer and requires action: span')
@@ -271,6 +280,8 @@ class Tool:
                 raise ValueError(f"{', '.join(respond_only)} {'is' if len(respond_only) == 1 else 'are'} written with "
                                  "action: respond during the wake's own turn; " + '; '.join(hints))
             key = self.session_key_fn()
+            if action == 'bridge' and self.chat_platform() in LOCAL_SURFACES:
+                return {'error':'private_chat_only'}
             if action == 'span' and (e.store.backend or self.app_backend_unavailable(key=key)):
                 return {'error':'backend_schedule_only', 'detail':BACKEND_SCHEDULE_ONLY}
             s = self.identity(key=key)
@@ -294,6 +305,9 @@ class Tool:
                 evidence = self.owner_turn_evidence(session_id, created_in)
                 if action == 'span':
                     return self.open_span(args, s, session_id, flight, evidence)
+                if action == 'bridge':
+                    from .bridge import bridge_op
+                    return bridge_op(e, args, s, flight, session_id)
                 # The turn's own flight, even after /pulse warm off or a cancel ended its occurrence mid-turn.
                 retained = flight or (e.intake.flights.get(session_id) if created_in == 'wake_turn' else None)
                 if 'handoff_to' in args:

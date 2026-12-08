@@ -134,6 +134,22 @@ def test_open_inside_own_time_does_not_count_parent_or_create_a_wake(engine, dis
     assert e.store.span_turns_used(rows(e, span)) == 1
 
 
+@pytest.mark.parametrize('prefix', [GOAL_PREFIXES[0], HB_PREFIX])
+def test_span_prefix_refusal_follows_own_time_flight_across_compaction(engine, prefix):
+    e = engine
+    w = own(e)
+    e.dispatch(pending(e, w, 'regular'))
+    e.intake.pre_llm_call(session_id='sid', turn_id='turn', platform='telegram',
+                          user_message=e.ctx.calls[-1][0],
+                          conversation_history=[{'role': 'user', 'content': prefix}])
+    assert not e.intake.flights['sid'].invalid
+    assert e.tool.handle({'action': 'span'}, session_id='sid')['error'] == 'not_owner_turn'
+    e.compression_tip = lambda sid: 'compressed' if sid == 'sid' else sid
+    assert e.tool.handle({'action': 'span'}, session_id='compressed')['error'] == 'not_owner_turn'
+    assert e.intake.flights['compressed'].turn_id == 'turn'
+    assert not e.store.span_list(KEY)
+
+
 def test_open_span_preserves_queued_owner_run(engine, monkeypatch):
     e = engine
     wake = own(e)
@@ -331,6 +347,42 @@ def test_raised_minimum_interval_applies_to_next_span_turn(engine, already_pendi
     e.clock.advance(1)
     e.tick()
     assert len(e.ctx.calls) == 2 and rows(e, span)[-1].state == 'claimed'
+
+
+@pytest.mark.parametrize('settings', [{'own_time_span_minutes': 180}, {'own_time_span_turns': 2}])
+def test_open_span_keeps_its_length_based_gap(engine, settings):
+    e = engine
+    own(e)
+    span, _ = open_span(e)
+    e.tick()
+    start(e)
+    end(e)
+    e.policy = replace(e.policy, **settings)
+    e.clock.advance(900)
+    e.tick()
+    assert e.store.span_get(span.id).gap_s == 900
+    assert rows(e, span)[-1].state == 'claimed'
+
+
+def test_span_deadline_crossed_at_dispatch_supersedes_pending_row(engine, monkeypatch):
+    e = engine
+    own(e)
+    span, _ = open_span(e, minutes=1)
+    e.spans()
+    o, = rows(e, span)
+    assert o.state == 'pending'
+    original_lookup = e.store.span_get
+
+    def lookup_at_deadline(span_id):
+        e.clock.advance(60)
+        assert e.clock.now() == span.ends_at
+        return original_lookup(span_id)
+
+    monkeypatch.setattr(e.store, 'span_get', lookup_at_deadline)
+    e.dispatch(o)
+    o, = rows(e, span)
+    assert (o.state, o.error) == ('superseded', 'span_ended')
+    assert not e.ctx.calls
 
 
 @pytest.mark.parametrize('gate', ['daily_model_cap', 'daily_cost_cap'])

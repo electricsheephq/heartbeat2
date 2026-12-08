@@ -181,6 +181,14 @@ their window, turn count and daily count and checks model-turn headroom at open.
 Each turn still goes through the normal dispatch, consent and spend checks.
 The owner's minimum interval and wake spacing apply within the span. The agent
 floor and governor backoff apply to the ordinary own-time schedule.
+
+### Own-time bridge
+
+The bridge is profile-wide. Every chat starts unmarked. An admitted human must prove admin membership in an enabled Hermes list to mark or unmark a messaging DM. Telegram groups and topics use the existing ingress, actor and enabled group admin checks. A group grant by itself leaves the chat unmarked, and revoking it clears the mark. Local Desktop and TUI chats stay unmarked (#319).
+
+HeartBeat attaches bridge text only to valid own-time wake turns in marked chats whose current user row and hook input are both strings. Hermes carries this context in `api_content`, where later turns in the same session can replay it. HeartBeat keeps it out of wake text, status, desk, logs and other operational views. Workspace pointers use the same confinement as own-time note files. The check reads metadata only.
+
+Hermes includes `api_content` in JSON/JSONL session exports and the raw Desktop session API. A memory provider that receives full message rows may see it. The agent's tool-call arguments and bridge `list` results appear in its transcript, including Desktop technical mode, and the model may repeat text in a reply. Full `hermes backup` and named-profile exports include the plaintext `pulse.db`. Quick snapshots and default-profile exports omit that database. Turning private mode off stops new bridge access in that chat. Copies already in Hermes session data and backups follow their existing retention.
 `/pulse span`, `/pulse status` and `/pulse why` show span timing and counts.
 A deadline reports that nothing happened; it does not assert success.
 Hermes may auto-resume a wake turn interrupted by a crash; heartbeat2 keeps the

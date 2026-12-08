@@ -8,8 +8,9 @@ import re
 from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
 from . import governor
 from . import cache
-from .grants import (UNGRANTED, TELEGRAM_GROUP_TYPES, armed_thread, authorize, dm_only_refuses,
-                     event_route_refuses, grant_scope, observed_thread, requested_action, thread_unknown)
+from .grants import (UNGRANTED, PRIVATE_ACTIONS, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
+                     armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope,
+                     observed_thread, private_chat, requested_action, thread_unknown)
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
 from .schedule import parse_duration, quiet_end, local_day, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice
@@ -444,18 +445,38 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                       *([cache_line] if cache_line else []),'Wake text:',_clip(text,1500)])
 
 
+def local_private_command():
+    return (session_env('HERMES_SESSION_PLATFORM') in LOCAL_SURFACES | {'local'}
+            or session_env('HERMES_SESSION_SOURCE') in LOCAL_SURFACES)
+
+
+def _private_command(store, scope, action, mid, revoked):
+    if mid is not None:
+        latest = int(store.get_meta('private_message:' + scope) or 0)
+        if mid <= max(latest, revoked.get('message_id', 0)):
+            return 'This command has already been handled or predates the last revoke. Send a new /pulse command.'
+        store.set_meta('private_message:' + scope, str(mid))
+    store.set_meta('private_chat:' + scope, '1' if action == 'private' else '0')
+    if action == 'private off': return 'Private: off here.'
+    return ("HeartBeat can't see who reads this chat. Your agent's private thread and postcards will come into "
+            "its own-time turns and your conversations here. Anyone who can read this chat may see what the agent says about them.")
+
+
 def _grant_command(runtime, action, proof, source):
+    if action in PRIVATE_ACTIONS and local_private_command(): return PRIVATE_LOCAL_UNSUPPORTED
     refusal, admitted = authorize(action, proof, source, session_env)
     if admitted is None: return refusal
     source, mid = admitted
-    scope = grant_scope(source)
+    scope = grant_scope(source) if mid is not None else session_env('HERMES_SESSION_KEY')
+    if not scope or scope == 'default': return 'Error: /pulse needs the invoking gateway session.'
     engine = runtime.get_engine()
-    engine.refresh()
+    if action not in PRIVATE_ACTIONS: engine.refresh()
     store = engine.store
     key, revoked = 'grant:' + scope, 'grant_revoked:' + scope
     with store.atomic():
         existing = store.get_meta(key)
-        receipt = json.loads(store.get_meta(revoked) or '{}')
+        receipt = json.loads(store.get_meta(revoked) or '{}') if mid is not None else {}
+        if action in PRIVATE_ACTIONS: return _private_command(store, scope, action, mid, receipt)
         if mid <= receipt.get('message_id', 0):
             return 'This command predates the last revoke. Send a new /pulse command.'
         if action == 'allow':
@@ -469,6 +490,7 @@ def _grant_command(runtime, action, proof, source):
             store.backfill_grant_threads(scope, session_key, thread_id)
         else:
             store.set_meta(revoked, json.dumps({'at': engine.clock.now(), 'message_id': mid}))
+            store.set_meta('private_chat:' + scope, '0')
             store.connection.execute('DELETE FROM meta WHERE key=?', (key,))
             def in_revoked_scope(route):
                 return (grant_scope(route) == scope or
@@ -651,6 +673,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                                  'and own time are not running and its watchers hold their results; all resume when you write '
                                  '(any message, not a /pulse command).')
                 if engine.policy.timezone_pin_notice(): lines.append(engine.policy.timezone_pin_notice())
+                if private_chat(engine.store, session): lines.append('private: on (set by the owner)')
                 from .registration import version_skew
                 if skew := version_skew(): lines.append(skew)
                 bridge_id=getattr(runtime,'voice_bridge_id',engine.policy.voice_bridge)

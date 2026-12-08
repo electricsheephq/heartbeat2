@@ -1,6 +1,7 @@
 """Telegram slash-command provenance and per-destination grant policy."""
 import asyncio
 from contextvars import ContextVar
+from copy import copy
 from dataclasses import dataclass
 import re
 import uuid
@@ -15,7 +16,10 @@ GROUP_ONLY = 'Use this in the group or topic you want to allow.'
 OWNER_ONLY = 'Only the owner can allow HeartBeat here.'
 ADMIN_LIST_HINT = OWNER_ONLY + " In Hermes, add the owner's Telegram id to group_allow_admin_from."
 UNKNOWN_THREAD = 'none-observed'
-_COMMAND = re.compile(r'^/pulse(?:@([a-z0-9_]+))?\s+(allow|revoke)\s+here\s*$', re.I)
+PRIVATE_ACTIONS = {'private', 'private off'}
+PRIVATE_LOCAL_UNSUPPORTED = ("private_local_unsupported: Local app chats can't be marked private yet: "
+                             "Hermes doesn't tell plugins who sent a local command (#319)")
+_COMMAND = re.compile(r'^/pulse(?:@([a-z0-9_]+))?\s+(allow|revoke|private(?:\s+off)?)\s+here\s*$', re.I)
 _invocation = ContextVar('heartbeat2_grant_invocation', default=None)
 
 
@@ -75,8 +79,8 @@ def requested_action(args):
     proof = _invocation.get()
     if proof and proof.args == args:
         return proof.action
-    words = (args or '').lower().split()
-    return words[0] if words in (['allow', 'here'], ['revoke', 'here']) else None
+    action, _, where = ' '.join((args or '').lower().split()).rpartition(' ')
+    return action if where == 'here' and action in PRIVATE_ACTIONS | {'allow', 'revoke'} else None
 
 
 @dataclass(frozen=True)
@@ -94,15 +98,25 @@ def capture_invocation(profile, event, gateway):
     _invocation.set(None)
     source = getattr(event, 'source', None)
     raw = getattr(event, 'raw_message', None)
-    if source is None or getattr(source.platform, 'value', '') != 'telegram':
-        return None
-    match = _COMMAND.fullmatch(getattr(raw, 'text', None) or '')
-    if not match or getattr(getattr(event, 'message_type', None), 'value', None) != 'command':
-        return None
-    if getattr(event, 'internal', False) or not event.allow_gateway_control:
+    if source is None or getattr(event, 'internal', False) or not getattr(event, 'allow_gateway_control', False):
         return None
     # Defense in depth: Hermes puts the internal flag on MessageEvent, not SessionSource.
     if getattr(source, 'internal', False):
+        return None
+    platform = getattr(source.platform, 'value', '')
+    telegram = platform == 'telegram'
+    dm = source.chat_type == 'dm'
+    text = getattr(raw, 'text', None) if telegram and not dm else getattr(raw, 'text', None) or event.text
+    match = _COMMAND.fullmatch(text or '')
+    if not match:
+        return None
+    suffix, action = match.groups()
+    action = ' '.join(action.lower().split())
+    if dm and action in PRIVATE_ACTIONS:
+        from .policy import MESSAGING_PLATFORMS
+        if platform not in MESSAGING_PLATFORMS or (suffix and not telegram):
+            return None
+    elif not telegram or getattr(getattr(event, 'message_type', None), 'value', None) != 'command':
         return None
     try:
         task = asyncio.current_task()
@@ -110,9 +124,8 @@ def capture_invocation(profile, event, gateway):
         return None
     if task is None:
         return None
-    suffix, action = match.groups()
-    action = action.lower()
-    glued = suffix and event.text.lower().split() == [f'/pulse{action}', 'here']
+    first, *rest = action.split()
+    glued = suffix and event.text.lower().split() == [f'/pulse{first}', *rest, 'here']
     if event.get_command() != 'pulse' and not glued:
         return None
     if suffix:
@@ -120,7 +133,7 @@ def capture_invocation(profile, event, gateway):
         if receiver is None or receiver._current_bot_username().lower() != suffix.lower():
             return {'action': 'skip', 'reason': 'pulse_addressed_elsewhere'}
     args = f'{action} here'
-    if grant_scope(source):
+    if grant_scope(source) or (dm and action in PRIVATE_ACTIONS):
         # A task may process an internal event after a human event skipped
         # dispatch. Match the rewritten args as well as the bound route so that
         # a later event sharing the task and message ID cannot use its proof.
@@ -142,7 +155,8 @@ def authorize(action, proof, live_source, env):
     """Return a refusal or the proven source and numeric Telegram message id."""
     platform = env('HERMES_SESSION_PLATFORM')
     chat_type = env('HERMES_SESSION_CHAT_TYPE')
-    if platform != 'telegram' or chat_type not in TELEGRAM_GROUP_TYPES:
+    dm = chat_type == 'dm' and action in PRIVATE_ACTIONS
+    if not dm and (platform != 'telegram' or chat_type not in TELEGRAM_GROUP_TYPES):
         return GROUP_ONLY, None
     if proof is None or proof.action != action:
         return OWNER_ONLY, None
@@ -155,15 +169,33 @@ def authorize(action, proof, live_source, env):
     bound = (platform, env('HERMES_SESSION_CHAT_ID'), chat_type, env('HERMES_SESSION_THREAD_ID'), sender, mid)
     for candidate in (source, live_source) if live_source is not None else (source,):
         actual = (candidate.platform.value, candidate.chat_id, candidate.chat_type,
-                  candidate.thread_id or '', candidate.user_id, candidate.message_id)
+                  candidate.thread_id or '', candidate.user_id, candidate.message_id or '')
         if actual != bound or candidate.is_bot:
             return OWNER_ONLY, None
-    if not sender or not mid.isascii() or not mid.isdecimal() or grant_scope(source) is None:
+    if not sender or not source.chat_id or (not dm and
+            (not mid.isascii() or not mid.isdecimal() or grant_scope(source) is None)):
         return OWNER_ONLY, None
     from gateway.slash_access import policy_for_runner_source
     policy = policy_for_runner_source(proof.gateway, source)
+    if dm and not policy.enabled:
+        # Preserve the source's pinned transport identity under multiplexing. Select only
+        # the same platform's group policy, leaving the dispatched route untouched.
+        group = copy(source)
+        group.chat_type = 'group'
+        policy = policy_for_runner_source(proof.gateway, group)
     if not policy.enabled:
-        return ADMIN_LIST_HINT, None
+        return (OWNER_ONLY if dm else ADMIN_LIST_HINT), None
     if not policy.is_admin(sender):
         return OWNER_ONLY, None
-    return None, (source, int(mid))
+    return None, (source, None if dm else int(mid))
+
+
+def private_chat(store, session):
+    from .policy import MESSAGING_PLATFORMS
+
+    if session is None or session.platform not in MESSAGING_PLATFORMS:
+        return False
+    scope = session.session_key
+    if session.platform == 'telegram' and session.chat_type in TELEGRAM_GROUP_TYPES:
+        scope = grant_scope(session)
+    return bool(scope and store.get_meta('private_chat:' + scope) == '1')
