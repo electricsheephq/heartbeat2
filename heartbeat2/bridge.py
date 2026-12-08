@@ -26,10 +26,10 @@ def _pointer_label(pointer, engine):
 def hook_context_limit():
     try:
         from tools.hook_output_spill import get_spill_config
-    except ImportError:
+        config = hermes_call('config')(get_spill_config)()
+        return config['max_chars'] if config['enabled'] else None
+    except Exception:
         return 10_000
-    config = get_spill_config()
-    return config['max_chars'] if config['enabled'] else None
 
 
 def bridge_context(engine, *, session_key, first_span=None):

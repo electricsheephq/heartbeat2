@@ -200,14 +200,15 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
         reset_hermes_home_override(token)
 
 
-@pytest.mark.parametrize('case', ['string', 'list', 'spill-limit'])
+@pytest.mark.parametrize('case', ['string', 'list', 'spill-limit', 'infinite-spill-limit'])
 def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock, case):
     home = tmp_path / 'home'
     home.mkdir()
     monkeypatch.setenv('HERMES_HOME', str(home))
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setattr(Path, 'home', lambda: home)
-    spill_config = 'hooks:\n  output_spill:\n    max_chars: 2000\n' if case == 'spill-limit' else ''
+    max_chars = {'spill-limit': '2000', 'infinite-spill-limit': '.inf'}.get(case)
+    spill_config = f'hooks:\n  output_spill:\n    max_chars: {max_chars}\n' if max_chars else ''
     (home / 'config.yaml').write_text(spill_config + '''plugins:
   entries:
     heartbeat2:
@@ -271,6 +272,11 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
             injected = _collect_pre_llm_call_context(
                 agent, effective_task_id='fixture', turn_id='owner', original_user_message=text,
                 messages=[row], conversation_history=[])
+            if case == 'infinite-spill-limit':
+                from heartbeat2.bridge import hook_context_limit
+
+                assert card in injected
+                assert hook_context_limit() == 10_000
             if case == 'list':
                 _append_multimodal_context(agent, row, '', injected, preflight_compressed=False)
                 saved = db.get_messages(sid)[-1]

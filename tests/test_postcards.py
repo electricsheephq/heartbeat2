@@ -204,6 +204,22 @@ def test_only_whole_postcards_that_fit_are_reserved(engine, own_turn, monkeypatc
     assert all(row['reserved_by'] is None for row in cards(engine))
 
 
+@pytest.mark.parametrize(('short_by', 'delivered'), [(0, 2), (1, 1)])
+def test_postcard_context_exact_spill_limit(engine, own_turn, monkeypatch, short_by, delivered):
+    texts = ['甲' * 900, '乙' * 900]
+    ids = [bridge(engine, 'tuck', text=text)['id'] for text in texts]
+    end(engine)
+    prefix = 'HeartBeat 2.0: 1 armed; /pulse shows status, /pulse off stops checks.\n' + HEADER
+    bullets = ['\n- ' + text for text in texts]
+    limit = len(prefix + ''.join(bullets)) - short_by
+    monkeypatch.setitem(sys.modules, 'tools.hook_output_spill', NS(
+        get_spill_config=lambda: {'enabled': True, 'max_chars': limit}))
+
+    assert owner(engine)['context'] == prefix + ''.join(bullets[:delivered])
+    assert engine.store.postcard_batch('sid')['ids'] == ids[:delivered]
+    assert [row['id'] for row in cards(engine) if row['reserved_by']] == ids[:delivered]
+
+
 def test_oldest_first_with_at_most_three_cards(engine, own_turn):
     for n in range(5):
         assert bridge(engine, 'tuck', text=f'{CARD} {n}')['ok']

@@ -10,6 +10,7 @@ import pytest
 
 from conftest import clear_gateway_turn_registry
 from heartbeat2 import commands, grants, own_time_file
+from heartbeat2.bridge import hook_context_limit
 from heartbeat2.intake import Intake
 from heartbeat2.model import Session, Span, Wake
 from test_dblock_l0 import write_clock
@@ -21,6 +22,8 @@ from test_v03_u3 import own
 
 THREAD = {'title': 'Canary bridge title', 'pointer': 'https://example.invalid/bridge-canary',
           'stopped_at': 'Canary bridge stopping point'}
+THREAD_CONTEXT = '\n'.join([f"Active thread: {THREAD['title']}", f"Pointer: {THREAD['pointer']}",
+                            f"Where you stopped: {THREAD['stopped_at']}"])
 
 
 def bridge(e, op, sid='sid', **kwargs):
@@ -237,6 +240,30 @@ def test_bridge_only_injects_into_plain_user_rows(engine, row):
     mark(engine)
     engine.store.bridge_set(**THREAD)
     assert start_private(engine, own(engine), row=row) is None
+
+
+@pytest.mark.parametrize('short_by', [0, 1])
+def test_bridge_context_exact_spill_limit(engine, monkeypatch, short_by):
+    mark(engine)
+    engine.store.bridge_set(**THREAD)
+    monkeypatch.setitem(sys.modules, 'tools.hook_output_spill', NS(get_spill_config=lambda: {
+        'enabled': True, 'max_chars': len(THREAD_CONTEXT) - short_by,
+    }))
+
+    result = start_private(engine, own(engine))
+    assert result == (None if short_by else {'context': THREAD_CONTEXT})
+
+
+def test_bridge_context_kept_when_spill_config_read_raises(engine, monkeypatch):
+    def broken_config():
+        raise RuntimeError('synthetic config read failure')
+
+    mark(engine)
+    engine.store.bridge_set(**THREAD)
+    monkeypatch.setitem(sys.modules, 'tools.hook_output_spill', NS(get_spill_config=broken_config))
+
+    assert start_private(engine, own(engine)) == {'context': THREAD_CONTEXT}
+    assert hook_context_limit() == 10_000
 
 
 @pytest.mark.parametrize(('platform', 'thread', 'private'), [
