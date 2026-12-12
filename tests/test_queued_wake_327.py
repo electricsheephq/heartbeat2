@@ -140,14 +140,16 @@ def test_quiet_hours_that_begin_while_a_reminder_is_queued_hold_it(engine):
     assert row(e, w).state == 'started'
 
 
+@pytest.mark.parametrize('age', [ACK_TIMEOUT_S - 1, ACK_TIMEOUT_S + 1], ids=['before-the-limit', 'before-the-next-poll'])
 @pytest.mark.parametrize('kind,creator', [('at', 'user'), ('every', 'user'), ('every', 'agent')])
-def test_a_start_before_the_plain_limit_is_unchanged_in_quiet_hours(engine, kind, creator):
+def test_a_start_no_poll_kept_waiting_is_unchanged_in_quiet_hours(engine, kind, creator, age):
     # As before #327: one copy, one turn. Refusing it here would skip a recurring wake and run a task twice.
     e = engine
     w = arm(e, kind, creator=creator)
     e.tick()
-    other_turn(e, 'before', ACK_TIMEOUT_S - 1)
+    other_turn(e, 'before', ACK_TIMEOUT_S - 2)  # The last poll before the limit.
     e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * 3600}))
+    e.clock.advance(age - (ACK_TIMEOUT_S - 2))
     start(e)
     assert not e.intake.flights['sid'].invalid
     assert (row(e, w).state, row(e, w).force_silent) == ('started', False)

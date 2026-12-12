@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
-from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_USED_PREFIX,
+from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
 from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
@@ -738,21 +738,25 @@ class Poller:
         route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227). A wake
         gets the full wait once, so one Hermes really lost doesn't block the DM for hours.
         """
-        if chat is None or self._shared_route(chat) or self.store.get_meta(LONG_WAIT_USED_PREFIX+o.id): return False
+        key=LONG_WAIT_PREFIX+o.id
+        kept=self.store.get_meta(key)
+        if chat is None or self._shared_route(chat) or kept=='used': return False
         if now-o.claimed_at>=ACK_QUEUED_MAX_S:
-            self.store.set_meta(LONG_WAIT_USED_PREFIX+o.id,'1')
+            self.store.set_meta(key,'used')
             return False
-        return chat.busy_since is not None or now-(chat.last_activity_at or 0)<ACK_TIMEOUT_S
+        if chat.busy_since is None and now-(chat.last_activity_at or 0)>=ACK_TIMEOUT_S: return False
+        if kept!=str(o.claimed_at): self.store.set_meta(key,str(o.claimed_at))
+        return True
 
     def quiet_began_while_queued(self,w,o,now):
         """Apply quiet hours that began during the long wait, as the wake's turn starts (#327).
 
         Without that wait the wake would already be back in pending, where its gate decides. So work
         that may run in quiet hours runs silently, and anything else returns True and goes back there.
-        A start before the plain limit runs as it always has.
+        A claim no poll has kept past the plain limit starts as it always has.
         """
         if (self.store.backend or o.state!='claimed' or o.force_silent
-                or now-o.claimed_at<ACK_TIMEOUT_S): return False
+                or self.store.get_meta(LONG_WAIT_PREFIX+o.id)!=str(o.claimed_at)): return False
         from .commands import quiet_until
         if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is None: return False
         if holds_messages(w):
