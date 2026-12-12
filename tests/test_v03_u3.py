@@ -138,7 +138,7 @@ def test_own_time_holds_messages_and_model_cap_drops(engine, hold):
     assert o.state == 'claimed' and o.force_silent and o.held_reason == 'message_held:' + hold
     start(e)
     assert end(e, 'no_change', True, summary='rested') == '[SILENT]'
-    assert e.store.get_wake(w.id).noop_streak == 1
+    assert e.store.get_wake(w.id).noop_streak == 0
     e.ledger(w, model_turns=e.policy.max_model_wakes_per_day)
     e.dispatch(pending(e, e.store.get_wake(w.id), 'model-cap'))
     assert e.store.get_occurrence(w.id, 'model-cap').error == 'daily_model_cap'

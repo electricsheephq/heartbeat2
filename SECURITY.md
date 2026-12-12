@@ -174,6 +174,24 @@ reminders the agent arms for the owner and the built-in check-in sleep too.
 Roles and own-time turns are full model turns with the conversation's normal tools;
 turn them on only in conversations whose tools you are happy to have run on their
 own.
+
+A span opens only in the chat's own-time wake or a turn with current owner evidence.
+Goal turns, heartbeat turns and app backends cannot open spans. HeartBeat limits
+their window, turn count and daily count and checks model-turn headroom at open.
+Each turn still goes through the normal dispatch, consent and spend checks.
+The owner's minimum interval and wake spacing apply within the span. The agent
+floor and governor backoff apply to the ordinary own-time schedule.
+
+### Own-time bridge
+
+The bridge is profile-wide. Every chat starts unmarked. Both `/pulse private here` and `/pulse private off here` require the same enabled Hermes admin list. In a messaging DM, an admitted human must belong to the enabled `allow_admin_from` list. When DM gating is off, any member of that platform's enabled `group_allow_admin_from` list can mark their own DM private, and that DM then receives the profile's bridge. Telegram groups and topics use the existing ingress, actor and enabled group admin checks. A group grant by itself leaves the chat unmarked, and revoking it clears the mark. Local Desktop and TUI chats stay unmarked (#319).
+
+HeartBeat attaches bridge text to valid own-time wake turns in marked chats. Postcards can also reach eligible owner turns in any marked chat of the profile. Both paths require a string current user row and string hook input. Hermes carries this context in `api_content`, where later turns in the same session can replay it. HeartBeat keeps it out of wake text, status, desk, logs and other operational views. Carried-over gateway steers, stall notices and selected held reports with outcome `blocked` or `needs_attention` suppress postcard delivery. An idle gateway `/steer`, a message queued behind a wake, and a carried-over local steer have ordinary owner-turn provenance. Local Desktop and TUI chats stay ineligible while private marking is unavailable.
+
+Pointer checks read workspace metadata under the same confinement as own-time note files. The pointer check skips paths matched by the playbox setting, and the own-time note lists those paths without opening them or reading their metadata. The pointer check matches path spelling after expanding `~` and normalizing case and `..`. A symlinked alias of a playbox folder can escape that spelling check, so the pointer check may report a file exists there without reading it. `bridge op=import` uses the confined reader to read only the file the agent names, including a file inside the playbox, and leaves it for its owner to manage.
+
+Hermes includes `api_content` in JSON/JSONL session exports and the raw Desktop session API. A memory provider that receives full message rows may see it. The agent's `set` and `tuck` tool-call arguments and bridge `list` results appear in its transcript, including Desktop technical mode, and the model may repeat text in a reply. Full `hermes backup` and named-profile exports include the plaintext `pulse.db`. Quick snapshots and default-profile exports omit that database. Turning private mode off stops new bridge and postcard access in that chat. Copies already in Hermes session data and backups follow their existing retention.
+`/pulse span`, `/pulse status` and `/pulse why` show span timing and counts.
 A deadline reports that nothing happened; it does not assert success.
 Hermes may auto-resume a wake turn interrupted by a crash; heartbeat2 keeps the
 replay silent, never counts it as a fire or delivery, and counts it as a model
