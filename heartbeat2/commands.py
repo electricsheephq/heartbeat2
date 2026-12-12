@@ -459,7 +459,8 @@ def _private_command(store, scope, action, mid, revoked):
     store.set_meta('private_chat:' + scope, '1' if action == 'private' else '0')
     if action == 'private off': return 'Private: off here.'
     return ("HeartBeat can't see who reads this chat. Your agent's private thread and postcards will come into "
-            "its own-time turns and your conversations here. Anyone who can read this chat may see what the agent says about them.")
+            "its own-time turns and your conversations here. Anyone who can read this chat may see what the agent says about them. "
+            "In a group, other members' messages can bring them in too, so keep this to chats where you are the only other person.")
 
 
 def _grant_command(runtime, action, proof, source):
