@@ -284,6 +284,37 @@ def test_restart_with_pending_wake(make_rig):
     assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 1
 
 
+def test_planned_restart_during_a_silent_wake(make_rig):
+    """A planned stop marks the chat for resuming; the crash above doesn't get that far (#328)."""
+    from tests.fakes.fake_llm_provider import Hang
+
+    rig = make_rig()
+    arrived = threading.Event()
+
+    def hanging(record):
+        arrived.set()
+        return Hang(seconds=40)
+
+    rig.director.action = hanging
+    rig.director.notify = False
+    wid = rig.arm("planned-restart", delay="5s")
+    assert arrived.wait(60), "wake never reached provider"
+    assert rig.occurrence(wid)["state"] == "started"
+    visible_before, requests_before = rig.visible_ids(), len(rig.llm.main_requests())
+    rig.gateway.stop(timeout=30)
+    rig.gateway.start(timeout=50)
+    rig.wait(lambda: (o := rig.occurrence(wid)) and o["state"] == "interrupted", "wake recovers as interrupted", 30)
+    rig.tick_barrier(seconds=20)
+    # Hermes tells the chat itself that it is shutting down. Anything else visible is a plugin leak.
+    shown = [t for t in rig.new_visible(visible_before)
+             if t != HERMES_INTERRUPTED_NOTICE and not (t.startswith("⚠️") and "shutting down" in t)]
+    assert not shown, "restart-resumed wake turn emitted visible text"
+    assert rig.occurrence(wid)["delivered"] == 0
+    if rig.session_authority():
+        # Hermes settles the lost wake itself. If it ever runs it again, its resume note must match RESUME_NOTE.
+        assert len(rig.llm.main_requests()) == requests_before, "Hermes replayed the interrupted wake"
+
+
 @pytest.mark.xfail(strict=True, raises=Finding,
                    reason="provider error leaves occurrence started and busy after gateway idle (#136749)")
 def test_provider_error_backoff(make_rig):
