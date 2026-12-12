@@ -762,6 +762,7 @@ class Intake:
                 if w.status!='active': invalid=True
                 if w.cancel_on_reply and session.last_human_at is not None and o.claimed_at is not None and session.last_human_at>o.claimed_at:
                     invalid=True
+                if not invalid and e.quiet_began_while_queued(w,o,now): invalid=True
                 # A report-back relays watcher results, which come from outside text, so it is fenced like the watcher turns
                 # that wrote them; role and own-time turns are never shown those reports (#137).
                 untrusted=reads_outside_text(o) or bool(w.trigger_json.get('report_back'))

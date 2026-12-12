@@ -117,32 +117,41 @@ def test_a_busy_topic_keeps_the_plain_limit(topic):
     assert (only_row(e, w).state, only_row(e, w).error) == ('pending', 'ack_timeout')
 
 
-def test_quiet_hours_that_begin_while_the_wake_is_queued_hold_it(engine):
+@pytest.mark.parametrize('delay', [100, 2 * ACK_TIMEOUT_S], ids=['before-the-plain-limit', 'in-the-long-wait'])
+def test_quiet_hours_that_begin_while_a_reminder_is_queued_hold_it(engine, delay):
     # The owner sets quiet time after Hermes accepted a one-time reminder that is still queued.
     e = engine
     w = arm(e, 'at', creator='user')
     e.tick()
-    o = row(e, w)
-    assert o.state == 'claimed'
+    other_turn(e, 'before', delay)
     e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * 3600}))
-    e.clock.advance(ACK_TIMEOUT_S)
-    keep_active(e, KEY)
-    e.tick()
-    held = row(e, w)
-    assert (held.state, held.error, len(e.ctx.calls)) == ('pending', 'quiet_hours', 1)
-    start(e)  # The queued copy arrives during quiet time: it stays silent and settles nothing.
+    start(e)  # Its turn starts before the next poll.
     assert e.intake.flights['sid'].invalid
     assert e.intake.transform_llm_output(response_text='Reminder text', session_id='sid', turn_id='turn') == '[SILENT]'
     e.intake.on_session_end(session_id='sid', turn_id='turn', completed=True, failed=False, interrupted=False)
-    assert row(e, w).state == 'pending'
+    e.tick()
+    assert (row(e, w).state, row(e, w).error, len(e.ctx.calls)) == ('pending', 'quiet_hours', 1)
+    assert e.store.get_meta('accepted:' + row(e, w).id) == '0'
     e.clock.advance(3 * 3600)
     e.tick()
     assert (row(e, w).state, len(e.ctx.calls)) == ('claimed', 2)
-    # The DM is still busy after quiet time. The first copy never used up the long wait, so this one gets it.
-    other_turn(e, 'late', 2 * ACK_TIMEOUT_S)
+    # The DM is still busy after quiet time; the long wait was never used up, so this copy gets it.
+    other_turn(e, 'after', 2 * ACK_TIMEOUT_S)
     assert (row(e, w).state, len(e.ctx.calls)) == ('claimed', 2)
     start(e)
     assert row(e, w).state == 'started'
+
+
+def test_agent_work_queued_into_quiet_hours_runs_silently(engine):
+    e = engine
+    w = arm(e, 'every', creator='agent')
+    e.tick()
+    assert (row(e, w).state, row(e, w).force_silent) == ('claimed', False)
+    e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 8 * 3600}))
+    start(e)
+    assert end(e, 'progress', notify=True) == '[SILENT]'
+    o = row(e, w)
+    assert (o.state, o.attempt, o.force_silent, o.held_reason) == ('done', 1, True, 'message_held:quiet_hours')
 
 
 def test_a_silent_agent_wake_keeps_waiting_in_quiet_hours(engine):

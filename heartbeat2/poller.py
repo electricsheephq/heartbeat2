@@ -718,7 +718,7 @@ class Poller:
             if o.claimed_at is None or now-o.claimed_at<ACK_TIMEOUT_S: continue
             w=s.get_wake(o.wake_id)
             chat=s.get_session(w.session_key)
-            if self._queued_behind_turns(w,o,chat,now): continue
+            if self._queued_behind_turns(o,chat,now): continue
             reason=self.ack_timeout_reason(o,chat)
             if reason:
                 if self.supersede_claimed(o): continue
@@ -731,22 +731,36 @@ class Poller:
                 governor.error(self,s.get_wake(o.wake_id))
             else: self.refund_claimed(o,'ack_timeout')
 
-    def _queued_behind_turns(self,w,o,chat,now):
+    def _queued_behind_turns(self,o,chat,now):
         """Hermes keeps an accepted wake in the chat's queue, so it can start long after the claim.
 
         While a DM runs other turns, a second copy would only queue behind the first (#327). A shared
         route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227). A wake
         gets the full wait once, so one Hermes really lost doesn't block the DM for hours.
-        Quiet hours end the wait for a wake that could speak: it goes back to the queue, where its gate
-        holds it. A claim that is already silent runs in quiet hours, so it keeps waiting.
         """
         if chat is None or self._shared_route(chat) or self.store.get_meta(LONG_WAIT_USED_PREFIX+o.id): return False
         if now-o.claimed_at>=ACK_QUEUED_MAX_S:
             self.store.set_meta(LONG_WAIT_USED_PREFIX+o.id,'1')
             return False
-        from .commands import quiet_until
-        if not o.force_silent and quiet_until(self,w.session_key,urgent=w.urgent,now=now) is not None: return False
         return chat.busy_since is not None or now-(chat.last_activity_at or 0)<ACK_TIMEOUT_S
+
+    def quiet_began_while_queued(self,w,o,now):
+        """Apply quiet hours that began after Hermes accepted this claim, as its turn starts (#327).
+
+        Dispatch checks them only once, before the wait in Hermes' queue. Work that may run in quiet
+        hours runs silently. Anything else returns True: it goes back to pending, where its gate decides.
+        """
+        s=self.store
+        if s.backend or o.state!='claimed' or o.force_silent: return False
+        from .commands import quiet_until
+        if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is None: return False
+        if holds_messages(w):
+            s.update_occurrence(o.wake_id,o.dedupe_key,'claimed',attempt=o.attempt,force_silent=True,
+                                held_reason='message_held:quiet_hours')
+            return False
+        # This copy did start, so it doesn't count toward the three Hermes never started.
+        if self.refund_claimed(o,'quiet_hours'): s.set_meta('accepted:'+o.id,'0')
+        return True
 
     def _backend_ack(self,w,o,now,previous_missing):
         s=self.store
