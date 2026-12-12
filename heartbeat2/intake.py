@@ -1181,8 +1181,8 @@ class Intake:
             # Clear only this engine's busy mark: a late end in a gateway that lost the profile
             # must not free a turn its successor is running.
             if session and session.busy_epoch in (None,'',e.epoch):
-                activity={'last_activity_at':e.clock.now()} if s.backend else {}
-                s.cas_session(key,{'busy_since':session.busy_since},busy_since=None,busy_epoch=None,**activity)
+                s.cas_session(key,{'busy_since':session.busy_since},busy_since=None,busy_epoch=None,
+                              last_activity_at=e.clock.now())
             self.flights.pop(session_id,None)
             self._drop_children(f)
             batch = s.postcard_batch(session_id)

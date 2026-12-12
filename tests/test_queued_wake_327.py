@@ -1,0 +1,83 @@
+"""A wake Hermes accepted can wait behind other turns in a busy DM; it is not lost (#327)."""
+import json
+
+import pytest
+
+from heartbeat2.poller import ACK_QUEUED_MAX_S, ACK_TIMEOUT_S
+from test_engine import KEY, arm, end, engine, start
+
+
+def other_turn(e, tid, seconds):
+    """Another queued message runs as its own turn in the same chat."""
+    e.intake.pre_llm_call(session_id='sid', turn_id=tid, user_message='[board] card moved', platform='telegram')
+    assert e.store.get_session(KEY).busy_since is not None
+    while seconds > 0:
+        step = min(seconds, 300)
+        e.clock.advance(step)
+        e.tick()
+        seconds -= step
+    e.intake.on_session_end(session_id='sid', turn_id=tid, completed=True, failed=False, interrupted=False)
+    assert e.store.get_session(KEY).busy_since is None
+
+
+def row(e, w):
+    o, = e.store.list_occurrences(w.id)
+    return o
+
+
+def test_a_wake_queued_behind_long_turns_is_sent_once_and_settles(engine):
+    e = engine
+    w = arm(e, 'every')
+    e.tick()
+    assert (row(e, w).state, row(e, w).attempt, len(e.ctx.calls)) == ('claimed', 1, 1)
+    for n in range(3):
+        other_turn(e, f'other-{n}', ACK_TIMEOUT_S + 60)
+        assert (row(e, w).state, row(e, w).attempt, len(e.ctx.calls)) == ('claimed', 1, 1)
+    start(e)
+    assert row(e, w).state == 'started'
+    end(e)
+    assert (row(e, w).state, row(e, w).attempt, row(e, w).outcome) == ('done', 1, 'no_change')
+    assert not json.loads(e.store.get_meta('notice:' + KEY) or '[]')
+
+
+def test_a_chat_that_goes_quiet_without_starting_the_wake_retries(engine):
+    e = engine
+    w = arm(e, 'every')
+    e.tick()
+    other_turn(e, 'other', ACK_TIMEOUT_S + 60)
+    e.clock.advance(ACK_TIMEOUT_S - 1)
+    e.tick()
+    assert (row(e, w).attempt, len(e.ctx.calls)) == (1, 1)
+    e.clock.advance(1)
+    e.tick()
+    assert (row(e, w).state, row(e, w).attempt, len(e.ctx.calls)) == ('claimed', 2, 2)
+
+
+def test_an_idle_chat_keeps_the_plain_limit(engine):
+    e = engine
+    other_turn(e, 'before', 30)  # Activity before the claim buys no extra time.
+    w = arm(e, 'every')
+    e.tick()
+    claimed = row(e, w).claimed_at
+    assert claimed is not None
+    e.clock.advance(ACK_TIMEOUT_S)
+    e.tick()
+    assert (row(e, w).attempt, len(e.ctx.calls)) == (2, 2)
+
+
+@pytest.mark.parametrize('busy', [True, False], ids=['running', 'between-turns'])
+def test_a_busy_chat_stretches_the_wait_only_up_to_the_cap(engine, busy):
+    e = engine
+    w = arm(e, 'every')
+    e.tick()
+    o = row(e, w)
+    now = o.claimed_at + ACK_QUEUED_MAX_S - 1
+    e.clock.advance(ACK_QUEUED_MAX_S - 1)
+    session = e.store.get_session(KEY)
+    assert e.store.cas_session(KEY, {'current_session_id': session.current_session_id}, last_activity_at=now,
+                               busy_since=now if busy else None, busy_epoch=e.epoch if busy else None)
+    e.acks()
+    assert (row(e, w).state, row(e, w).attempt) == ('claimed', 1)
+    e.clock.advance(1)
+    e.acks()
+    assert (row(e, w).state, row(e, w).error) == ('pending', 'ack_timeout')
