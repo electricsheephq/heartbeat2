@@ -6,6 +6,7 @@ import pytest
 
 from heartbeat2 import commands, policy
 from heartbeat2.model import Wake
+from heartbeat2.poller import ACK_QUEUED_MAX_S
 from test_app_sessions import bind
 from test_engine import KEY, arm, engine, session
 from test_shared_route_hold_227 import HOLD, TOPIC, WAIT_NOTICE, inject_three, notices, only_row, topic
@@ -36,6 +37,9 @@ def tick_during_refund(engine, accepted_run):
 
 def advance_to_due(engine, wake):
     engine.clock.advance(wake.next_due_at-engine.clock.now())
+    # The run was accepted longer ago than a busy DM may stretch the wait (#327), so this poll refunds it.
+    engine.store.connection.execute('UPDATE occurrences SET claimed_at=claimed_at-? WHERE state=?',
+                                    (ACK_QUEUED_MAX_S, 'claimed'))
 
 
 def scheduled_key(wake):

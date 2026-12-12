@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
-from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
+from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
 from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
@@ -35,6 +35,8 @@ RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
 OUTAGES_KEPT = 50
+ACK_TIMEOUT_S = 600      # an accepted gateway wake that hasn't started after this much quiet is sent again
+ACK_QUEUED_MAX_S = 3600  # other turns in the chat can stretch that wait to this long after the claim (#327)
 KEEP_WARM_NOTICE_AFTER = 7200  # keep-warm unable to ping this long is worth one line to the owner (#234)
 BACKEND_RESEND_MIN_AGE_S = 30
 BACKEND_RESEND_SAMPLE_GAP_S = 5  # One default Runtime tick, measured on the monotonic clock.
@@ -713,9 +715,11 @@ class Poller:
                                       busy_since=None,busy_epoch=None)
                 continue
             if own_only and not self._own_claim(o): continue
-            if o.claimed_at is None or self.clock.now()-o.claimed_at<600: continue
+            if o.claimed_at is None or now-o.claimed_at<ACK_TIMEOUT_S: continue
             w=s.get_wake(o.wake_id)
-            reason=self.ack_timeout_reason(o,s.get_session(w.session_key))
+            chat=s.get_session(w.session_key)
+            if self._queued_behind_turns(o,chat,now): continue
+            reason=self.ack_timeout_reason(o,chat)
             if reason:
                 if self.supersede_claimed(o): continue
                 if reason==AWAITING_OWNER:
@@ -726,6 +730,41 @@ class Poller:
                 self.terminal_one_shot(w)
                 governor.error(self,s.get_wake(o.wake_id))
             else: self.refund_claimed(o,'ack_timeout')
+
+    def _queued_behind_turns(self,o,chat,now):
+        """Hermes keeps an accepted wake in the chat's queue, so it can start long after the claim.
+
+        While a DM runs other turns, a second copy would only queue behind the first (#327). A shared
+        route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227). A wake
+        gets the full wait once, so one Hermes really lost doesn't block the DM for hours.
+        """
+        key=LONG_WAIT_PREFIX+o.id
+        kept=self.store.get_meta(key)
+        if chat is None or self._shared_route(chat) or kept=='used': return False
+        if now-o.claimed_at>=ACK_QUEUED_MAX_S:
+            self.store.set_meta(key,'used')
+            return False
+        if chat.busy_since is None and now-(chat.last_activity_at or 0)>=ACK_TIMEOUT_S: return False
+        if kept!=str(o.claimed_at): self.store.set_meta(key,str(o.claimed_at))
+        return True
+
+    def quiet_began_while_queued(self,w,o,now):
+        """Apply quiet hours that began during the long wait, as the wake's turn starts (#327).
+
+        Without that wait the wake would already be back in pending, where its gate decides. So work
+        that may run in quiet hours runs silently, and anything else returns True and goes back there.
+        A claim no poll has kept past the plain limit starts as it always has.
+        """
+        if (self.store.backend or o.state!='claimed' or o.force_silent
+                or self.store.get_meta(LONG_WAIT_PREFIX+o.id)!=str(o.claimed_at)): return False
+        from .commands import quiet_until
+        if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is None: return False
+        if holds_messages(w):
+            self.store.update_occurrence(o.wake_id,o.dedupe_key,'claimed',attempt=o.attempt,force_silent=True,
+                                         held_reason='message_held:quiet_hours')
+            return False
+        self.refund_claimed(o,'quiet_hours')
+        return True
 
     def _backend_ack(self,w,o,now,previous_missing):
         s=self.store
