@@ -18,6 +18,7 @@
 - `unknown_parameter` errors name the field. The `own_time_playbox` description says that a file watcher also reads a file inside a listed path. HeartBeat uses the new name of Hermes's hook output limit module (v0.23.6 and later).
 
   (#324; PR #334)
+- Docs and the `/pulse private here` reply: mark a chat private only if you are the only other person in it. Messages from other authorized members count as the owner's there, and turning private mode off doesn't remove private text already in the chat's history (#330; PR #331).
 - CI restarts a real gateway in the middle of a silent wake, on six Hermes versions (PR #333).
 - Rolling back to 0.6.0 needs no database step.
 
