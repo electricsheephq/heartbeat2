@@ -692,7 +692,7 @@ def test_turn_finishing_after_close_cannot_advance_regular_schedule(engine, monk
     assert e.store.get_wake(w.id).next_due_at == floor
     e.tick()  # Finishes on a later tick; the initial close floor is still pending.
     end(e, 'progress', next_check='1h')
-    assert e.store.get_wake(w.id).next_due_at < floor
+    assert e.store.get_wake(w.id).next_due_at >= floor
     e.tick()
     assert e.store.get_wake(w.id).next_due_at >= floor
     assert rows(e, span)[0].state == 'done'

@@ -25,7 +25,8 @@ def _pointer_label(pointer, engine):
 
 def hook_context_limit():
     try:
-        from tools.hook_output_spill import get_spill_config
+        try: from agent.hook_output_spill import get_spill_config  # Hermes v0.23.6+
+        except ImportError: from tools.hook_output_spill import get_spill_config
         config = hermes_call('config')(get_spill_config)()
         return config['max_chars'] if config['enabled'] else None
     except Exception:
