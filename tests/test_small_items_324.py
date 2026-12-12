@@ -7,6 +7,7 @@ import pytest
 
 from heartbeat2 import bridge as bridge_module
 from heartbeat2.intake import VOID_TURN
+from test_backend_wakes import CHAT, arm_backend_wake, hosts
 from test_engine import KEY, arm, end, engine, start
 from test_own_time_spans import command, open_span, rows
 from test_postcards import bridge, own_turn, seed, tucked, owner as owner_turn
@@ -131,18 +132,24 @@ def test_a_void_wake_turn_is_told_to_do_nothing(engine):
                                  platform='telegram') is None
 
 
-def test_a_void_turn_that_already_holds_the_owners_words_gets_no_note(engine):
-    e = engine
-    w = arm(e, 'at', creator='user')
-    e.tick()
-    o, = e.store.list_occurrences(w.id)
-    assert e.refund_claimed(o, 'ack_timeout')
-    merged = e.ctx.calls[0][0] + '\n\nWhat does this mean?'
-    result = e.intake.pre_llm_call(session_id='sid', turn_id='late', user_message=merged, platform='telegram')
-    assert VOID_TURN not in str(result)
-    flight = e.intake.flights['sid']
-    assert flight.invalid and flight.owner_replied
-    assert e.intake.transform_llm_output(session_id='sid', turn_id='late', response_text='It means X.') is None
+@pytest.mark.parametrize('owner_text', [True, False], ids=['merged', 'wake-only'])
+def test_no_void_note_when_the_app_merged_the_owners_words_into_the_turn(hosts, monkeypatch, owner_text):
+    _, backend = hosts
+    wid = arm_backend_wake(backend, monkeypatch)
+    backend.clock.advance(61)
+    backend.tick()
+    (prompt, _), = backend.ctx.calls
+    # The chat moved to a session that the wake can't be traced to, so its turn is void.
+    w = backend.store.get_wake(wid)
+    assert backend.store.cas_wake(wid, w.status, expected_version=w.version, armed_session_id='earlier')
+    monkeypatch.setattr(backend, 'compression_tip', lambda sid: None)
+    result = backend.intake.pre_llm_call(
+        session_id=CHAT, turn_id='wake', user_message=prompt + ('\n\nWhat does this mean?' if owner_text else ''))
+    flight = backend.intake.flights[CHAT]
+    assert flight.invalid and flight.owner_replied == owner_text
+    assert result == (None if owner_text else {'context': VOID_TURN})
+    reply = backend.intake.transform_llm_output(session_id=CHAT, turn_id='wake', response_text='It means X.')
+    assert reply == (None if owner_text else '[SILENT]')
 
 
 def test_the_void_note_still_lets_the_agent_answer_the_owner(engine):
