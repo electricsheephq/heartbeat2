@@ -32,6 +32,8 @@ RESUME_NOTE = re.compile(
     r'Review the conversation history and CONTINUE the interrupted task to completion\. '
     r'Do NOT re-run tool calls whose results already appear in the history — resume from the '
     r'first step that has no recorded result\.)\]')
+VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it will run again later. '
+             'Do not act on its note or call tools. Reply only [SILENT].')
 BARE_SILENCE = {'[silent]','silent','no_reply','[no_reply]','heartbeat_ok','no changes',
                 'no changes.','no change','no change.','nothing to report','nothing to report.'}
 
@@ -424,28 +426,29 @@ class Intake:
         for old in list(self.bindings):
             if e.compression_tip(old)!=sid: continue
             with s.thread_lock:
-                key=self.bindings.pop(old)
-                self.bindings[sid]=key
+                key=self.bindings[old]
+                with s.atomic():
+                    session=s.get_session(key)
+                    s.cas_session(key,{'current_session_id':old},current_session_id=sid)
+                    # The owner-turn list moves with its turn, so the compressed reply can still acknowledge it.
+                    batch=s.get_meta('owner_report:'+old)
+                    if batch:
+                        s.set_meta('owner_report:'+sid,batch)
+                        s.set_meta('owner_report:'+old,'')
+                    s.postcard_follow(old, sid)
+                    for w in s.list_wakes(key):
+                        if w.armed_session_id==old:
+                            s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=sid)
+                # Only after the commit: a failed write leaves the old turn whole, so the next hook can retry the move.
+                self.bindings[sid]=self.bindings.pop(old)
                 self.turns[sid]=self.turns.pop(old,'')
                 for turn_map in (self.owner_turns,self.span_agent_turns,self.span_blocked_turns,self.postcard_calls):
                     if old in turn_map: turn_map[sid]=turn_map.pop(old)
-            if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
-            f=self.flights.pop(old,None)
-            if f:
-                f.session_id=sid
-                self.flights[sid]=f
-            with s.atomic():
-                session=s.get_session(key)
-                s.cas_session(key,{'current_session_id':old},current_session_id=sid)
-                # The owner-turn list moves with its turn, so the compressed reply can still acknowledge it.
-                batch=s.get_meta('owner_report:'+old)
-                if batch:
-                    s.set_meta('owner_report:'+sid,batch)
-                    s.set_meta('owner_report:'+old,'')
-                s.postcard_follow(old, sid)
-                for w in s.list_wakes(key):
-                    if w.armed_session_id==old:
-                        s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=sid)
+                if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
+                f=self.flights.pop(old,None)
+                if f:
+                    f.session_id=sid
+                    self.flights[sid]=f
             return
 
     def remap_chat_keys(self,root,younger):
@@ -776,7 +779,7 @@ class Intake:
                 if invalid:
                     if o.attempt==attempt and o.state in {'claimed','started'}:
                         s.cas_occurrence(wid,dedupe,o.state,'superseded',attempt=o.attempt,force_silent=True,error='stale_turn')
-                    return None
+                    return {'context':VOID_TURN}
                 if o.state=='claimed' and s.start(wid,dedupe,attempt=attempt):
                     e.note_provider_attempt(w)
                     # A backend transport can accept without ever starting a wake turn.

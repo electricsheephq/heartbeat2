@@ -231,6 +231,8 @@ def finish(engine,wake,occurrence):
         if babysit_done or w.kind=='at' or occurrence.outcome=='done':
             w=s.get_wake(w.id)
             if w.status in {'active','paused'}: s.cas_wake(w.id,w.status,status='done',status_reason='completed')
+        if w.trigger_json.get('own_time'):
+            for span in s.span_list(wake_id=w.id,floor_pending=True): s.span_reapply_floor(span)
 
 
 def error(engine,wake):

@@ -820,7 +820,7 @@ class Store:
             order = 'created_at DESC, rowid DESC LIMIT 20'
             if before is not None:
                 where += (" AND (created_at,rowid) < (SELECT created_at,rowid FROM postcards"
-                          " WHERE id=? AND state IN ('shown','archived') AND "
+                          " WHERE id=? AND "  # A card withdrawn since the last page still marks its place.
                           + self._host_filter('postcards.session_key') + ')')
                 params = (before,)
         else:
@@ -836,13 +836,15 @@ class Store:
         digests = {hashlib.sha256(text.encode()).hexdigest(): text for text in texts}
         with self.atomic():
             existing = {row['text_sha256']: row for row in self.connection.execute(
-                'SELECT id,text_sha256,state FROM postcards WHERE session_key=?', (session_key,))}
+                'SELECT id,text_sha256,state FROM postcards WHERE session_key=? AND text_sha256 IN ('
+                + ','.join('?' for _ in digests) + ')', (session_key, *digests))}
             pending = [(digest, text) for digest, text in digests.items() if digest not in existing]
             if source == 'own_time' and not pending:
                 row = existing[next(iter(digests))]
                 return {'ok': True, 'id': row['id'], 'state': row['state']}
-            if state == 'tucked' and pending and (
-                    sum(row['state'] == 'tucked' for row in existing.values()) + len(pending) > 5):
+            if state == 'tucked' and pending and self.connection.execute(
+                    "SELECT COUNT(*) FROM postcards WHERE session_key=? AND state='tucked'",
+                    (session_key,)).fetchone()[0] + len(pending) > 5:
                 return {'error': 'tucked_cap'}
             now, thread = self.clock.now(), self.bridge_active_id()
             rows = [('pc_' + secrets.token_hex(4), session_key, text, digest, state, thread, source, now,
@@ -1124,12 +1126,17 @@ class Store:
                     cancelled += self.cas_occurrence(o.wake_id, o.dedupe_key, 'pending', 'superseded',
                                                      force_silent=True, error=error)
             floor = self.span_schedule_floor(closed)
-            if any(o.state in SPAN_IN_FLIGHT for o in occurrences):
+            if self._span_turn_in_flight(span):
                 self.set_meta(SPAN_FLOOR_PREFIX + span.id, str(floor))
             return cancelled
 
+    def _span_turn_in_flight(self, span):
+        """A span turn, or the regular own-time turn that opened the span, can still move the next due time."""
+        return any(o.state in SPAN_IN_FLIGHT
+                   for o in (*self.span_occurrences(span.id), *self.list_occurrences(span.wake_id)))
+
     def span_reapply_floor(self, span):
-        if any(o.state in SPAN_IN_FLIGHT for o in self.span_occurrences(span.id)): return
+        if self._span_turn_in_flight(span): return
         key = SPAN_FLOOR_PREFIX + span.id
         recorded = self.get_meta(key)
         if recorded is not None:

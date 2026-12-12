@@ -172,15 +172,15 @@ def _span_command(engine, key, rest):
         occurrences = store.span_occurrences(current.id)
         lines.append(_span_line(engine, current, occurrences))
         latest = occurrences[-1] if occurrences else None
-        due = span_next_due(current, occurrences)
+        due = max(engine.clock.now(), span_next_due(current, occurrences))
         if latest and latest.state in {'claimed','started'}:
             next_turn = 'in flight'
-        elif latest and latest.state == 'pending':
+        elif latest and latest.state == 'pending' and engine.clock.now() < current.ends_at:
             next_turn = 'queued' + (f' ({latest.error})' if latest.error else '')
         elif store.span_turns_used(occurrences) >= current.turns_max or due >= current.ends_at:
             next_turn = 'none'
         else:
-            next_turn = _time(engine, max(engine.clock.now(), due), compact=True)
+            next_turn = _time(engine, due, compact=True)
         lines.append(f'Next: {next_turn}')
     last_closed = max((span for span in spans if span.closed_at is not None),
                       key=lambda span: span.closed_at, default=None)

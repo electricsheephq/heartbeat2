@@ -155,6 +155,10 @@ def backend_delivery_note(store, wake):
     return resend
 
 
+def unknown_parameter(names):
+    return {'error':'unknown_parameter', 'detail':('Not accepted here: '+', '.join(sorted(map(str,names))))[:200]+'. Leave unused fields out.'}
+
+
 def refusal_detail(detail, platform):
     """#233: in the Desktop app's own chat backend (hermes serve) Hermes gives plugin tools no platform and no surface, only the
     session's source, and HeartBeat's scheduler only runs in a messaging gateway, so a wake armed there would never fire. The
@@ -244,20 +248,23 @@ class Tool:
         if (not turn or intake.bindings.get(session_id) != session.session_key
                 or intake.span_blocked_turns.get(session_id) == turn or not (own_time or owner_turn)):
             return {'error':'not_owner_turn', 'detail':'Open a span during this chat’s own time or a confirmed owner turn.'}
-        return e.open_span(session, minutes=args.get('minutes'), turns=args.get('turns'))
+        result = e.open_span(session, minutes=args.get('minutes'), turns=args.get('turns'))
+        if own_time and result.get('ok'):
+            result['receipt'] += ' Ending this turn with outcome=done closes the span before its first turn.'
+        return result
 
     def _handle(self, args, *, session_id='', **kwargs):
         e = self.engine
         try:
             e.refresh()
-            if not isinstance(args, dict) or set(args) - set(PARAMETERS['properties']):
-                return {'error':'unknown_parameter'}
+            if not isinstance(args, dict): return {'error':'unknown_parameter'}
+            if unknown := set(args) - set(PARAMETERS['properties']): return unknown_parameter(unknown)
             action = args.get('action')
-            postcard_fields = args.keys() & {'text', 'path', 'split', 'state'}
-            if (action != 'bridge' and args.keys() & {'op', 'pointer', 'stopped_at'}
-                    or 'before' in args and (action != 'bridge' or args.get('op') != 'list')
-                    or postcard_fields and (action != 'bridge' or args.get('op') not in ('tuck', 'withdraw', 'import'))):
-                return {'error':'unknown_parameter'}
+            op = args.get('op') if action == 'bridge' else None
+            misplaced = set() if action == 'bridge' else args.keys() & {'op', 'pointer', 'stopped_at'}
+            if op != 'list': misplaced |= args.keys() & {'before'}
+            if op not in ('tuck', 'withdraw', 'import'): misplaced |= args.keys() & {'text', 'path', 'split', 'state'}
+            if misplaced: return unknown_parameter(misplaced)
             for name in ('minutes','turns'):
                 if name in args and (action!='span' or type(args[name]) is not int or args[name]<1):
                     raise ValueError(f'{name} must be a positive integer and requires action: span')
