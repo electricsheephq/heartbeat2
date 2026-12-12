@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
-from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX,
+from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_USED_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
 from . import governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
@@ -735,14 +735,17 @@ class Poller:
         """Hermes keeps an accepted wake in the chat's queue, so it can start long after the claim.
 
         While a DM runs other turns, a second copy would only queue behind the first (#327). A shared
-        route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227). Only the
-        first accepted copy gets the long wait, so a wake Hermes really lost doesn't block the DM for hours.
-        Quiet hours end the long wait too: the wake goes back to the queue, where its gate holds it.
+        route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227). A wake
+        gets the full wait once, so one Hermes really lost doesn't block the DM for hours.
+        Quiet hours end the wait for a wake that could speak: it goes back to the queue, where its gate
+        holds it. A claim that is already silent runs in quiet hours, so it keeps waiting.
         """
-        if chat is None or self._shared_route(chat) or now-o.claimed_at>=ACK_QUEUED_MAX_S: return False
-        if int(self.store.get_meta('accepted:'+o.id) or 0)>1: return False
+        if chat is None or self._shared_route(chat) or self.store.get_meta(LONG_WAIT_USED_PREFIX+o.id): return False
+        if now-o.claimed_at>=ACK_QUEUED_MAX_S:
+            self.store.set_meta(LONG_WAIT_USED_PREFIX+o.id,'1')
+            return False
         from .commands import quiet_until
-        if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is not None: return False
+        if not o.force_silent and quiet_until(self,w.session_key,urgent=w.urgent,now=now) is not None: return False
         return chat.busy_since is not None or now-(chat.last_activity_at or 0)<ACK_TIMEOUT_S
 
     def _backend_ack(self,w,o,now,previous_missing):

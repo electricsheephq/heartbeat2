@@ -90,7 +90,7 @@ def keep_active(e, key):
                                last_activity_at=e.clock.now())
 
 
-def test_only_the_first_accepted_copy_gets_the_long_wait(engine):
+def test_a_lost_wake_gets_the_long_wait_once(engine):
     # Hermes lost the wake, and the DM never goes quiet.
     e = engine
     w = arm(e, 'every')
@@ -138,3 +138,24 @@ def test_quiet_hours_that_begin_while_the_wake_is_queued_hold_it(engine):
     e.clock.advance(3 * 3600)
     e.tick()
     assert (row(e, w).state, len(e.ctx.calls)) == ('claimed', 2)
+    # The DM is still busy after quiet time. The first copy never used up the long wait, so this one gets it.
+    other_turn(e, 'late', 2 * ACK_TIMEOUT_S)
+    assert (row(e, w).state, len(e.ctx.calls)) == ('claimed', 2)
+    start(e)
+    assert row(e, w).state == 'started'
+
+
+def test_a_silent_agent_wake_keeps_waiting_in_quiet_hours(engine):
+    # Agent recurring wakes run silently in quiet hours, so sending another copy is the #327 bug again.
+    e = engine
+    w = arm(e, 'every', creator='agent')
+    e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 8 * 3600}))
+    e.tick()
+    o = row(e, w)
+    assert (o.state, o.force_silent) == ('claimed', True)
+    for n in range(3):
+        other_turn(e, f'night-{n}', ACK_TIMEOUT_S + 60)
+    assert (row(e, w).state, row(e, w).attempt, len(e.ctx.calls)) == ('claimed', 1, 1)
+    start(e)
+    assert end(e) == '[SILENT]'
+    assert (row(e, w).state, row(e, w).attempt) == ('done', 1)
