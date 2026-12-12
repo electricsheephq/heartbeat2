@@ -3,15 +3,15 @@
 ## 0.6.1 — 2026-12-13
 
 - **Wakes are no longer lost in a busy one-to-one chat.** Hermes v1.0 can start a wake 20 to 30 minutes after accepting it, when other turns are queued first. HeartBeat sent it again after 10 minutes and gave up after three tries, although every copy ran. In a direct chat it now keeps waiting, for up to an hour, while other turns are running or ended less than 10 minutes ago.
-  - If quiet hours begin during that longer wait, agent work runs silently and anything else goes back to its normal quiet-hours handling.
-  - If Hermes really loses the first copy in a chat that never goes quiet, the next try comes after an hour instead of 10 minutes.
-  - Not fixed yet: busy groups and topics, queues longer than an hour, and quiet hours that begin within about 10 minutes of sending.
+  - If quiet hours begin during that longer wait, the agent's recurring wakes and watchers run silently, and anything else goes back to its normal quiet-hours handling.
+  - If Hermes really loses the first copy in a chat that never goes quiet, the next try comes after an hour instead of 10 minutes. Other wakes in that chat wait too.
+  - Not fixed yet: busy groups and topics, and queues longer than an hour. A wake whose turn starts within about 10 minutes of sending doesn't notice quiet hours that began in between.
 
   (#327; PR #332)
-- **A wake turn that no longer counts is told to stop.** When a late copy of a wake arrives, or a wake is put back for quiet hours as its turn starts, the agent gets a short note not to act on it, so a task is less likely to run twice. If the owner writes in that turn, the agent is told to answer normally.
+- **A wake turn that no longer counts is told to stop.** When a late copy of a wake arrives, or a wake is put back for quiet hours as its turn starts, the agent gets a short note not to act on it, so a task is less likely to run twice. If the owner writes in that turn, the agent is told to answer normally. On the messaging gateway, an owner message that Hermes merges into such a wake before its turn starts still gets no reply (#336).
 - Own-time spans:
   - After `/pulse span end`, a turn that was still running can't move the next regular own-time turn earlier.
-  - `/pulse span` shows "none" as the next turn once the span's time is up.
+  - `/pulse span` shows "none" as the next turn once the span's time is up and no turn is running.
   - When the agent opens a span in its own time, the receipt says that ending that turn with `outcome=done` closes the span.
 - Postcards: the archive list continues correctly after a withdrawn card, and checking for duplicates no longer reads the whole archive.
 - If the database is busy while Hermes compacts a chat, HeartBeat can retry the move to the new session, so a postcard isn't held until a restart.
