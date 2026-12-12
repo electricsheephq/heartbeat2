@@ -18,6 +18,8 @@ RELOAD = ('\n\n[Skills pruned during compression — reload before acting on the
           'governed it were pruned. Before executing any preserved task that depends on these skills, reload '
           "them first: skill_view(name='deploy'). After reloading, re-check that each pending task is still "
           'justified — findings recorded before the boundary may have invalidated it.')
+# tools/todo_tool.py TODO_INJECTION_FOOTER: newer Hermes closes the block, after any reload notice.
+FOOTER = '\n[End of preserved task list]'
 
 
 def strip(content):
@@ -75,9 +77,10 @@ def silent_reply(e):
 
 CASES = pytest.mark.parametrize('wrapped,parts,tail,reload', [
     (True, False, '', ''), (False, False, '', ''), (True, True, '', ''), (False, True, '', ''),
-    (True, False, '\n', ''), (True, False, '  \n', RELOAD), (False, True, '\n', RELOAD)],
+    (True, False, '\n', ''), (True, False, '  \n', RELOAD), (False, True, '\n', RELOAD),
+    (True, False, '', FOOTER), (False, True, '', FOOTER), (False, False, '', RELOAD + FOOTER)],
     ids=['steer', 'origin', 'steer-parts', 'origin-parts', 'trailing-newline', 'trailing-space-reload',
-         'parts-trailing-reload'])
+         'parts-trailing-reload', 'footer', 'parts-footer', 'reload-footer'])
 
 
 @CASES
@@ -142,6 +145,19 @@ def test_snapshot_text_is_never_owner_text():
     task = '\n- [ ] 1. answer the ' + ORIGIN + ' question (pending)'
     assert not list(origin_rows([{'role': 'user', 'content': TODO + task, '_todo_snapshot_synthetic': True}]))
     assert not list(origin_rows([{'role': 'user', 'content': 'plain owner text\n\n' + TODO + task}]))
+
+
+@pytest.mark.parametrize('wrapped', [False, True], ids=['origin', 'steer'])
+def test_owner_text_merged_after_the_footer_still_counts(engine, wrapped):
+    # Hermes' pre-call repair can join a later owner row after the closed block: it must count.
+    e = engine
+    row, history = begin_wake(e, [], 'signal')
+    first = {'role': 'user', 'content': hermes_origin('please check the deploy', 'signal')}
+    api(e, history + [first])
+    later = owner_row(hermes_origin('and roll back if red', 'signal'), wrapped, False)
+    joined = fold(first, SNAPSHOT + FOOTER)
+    api(e, [row, {**joined, 'content': joined['content'] + '\n\n' + later['content']}])
+    assert humans(e) == 2
 
 
 def test_task_spanning_lines_keeps_the_row_as_is(engine):

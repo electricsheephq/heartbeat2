@@ -42,6 +42,8 @@ jobs:
             sha: 04eb00cef7d9ac2730ed5fd9039a6f3287eb49ca
           - target: v0.23.5
             sha: a428f5344f777ccafe389c79d5b09384abef1437
+          - target: v1.0.2
+            sha: 750c82d8c6ea29fe0d431cd71d4baef86692eb64
     env:
       HERMES_HOME: ${{ github.workspace }}/hermes-home
       HERMES_DISABLE_LAZY_INSTALLS: '1'
