@@ -735,9 +735,11 @@ class Poller:
         """Hermes keeps an accepted wake in the chat's queue, so it can start long after the claim.
 
         While a DM runs other turns, a second copy would only queue behind the first (#327). A shared
-        route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227).
+        route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227). Only the
+        first accepted copy gets the long wait, so a wake Hermes really lost doesn't block the DM for hours.
         """
         if chat is None or self._shared_route(chat) or now-o.claimed_at>=ACK_QUEUED_MAX_S: return False
+        if int(self.store.get_meta('accepted:'+o.id) or 0)>1: return False
         return chat.busy_since is not None or now-(chat.last_activity_at or 0)<ACK_TIMEOUT_S
 
     def _backend_ack(self,w,o,now,previous_missing):

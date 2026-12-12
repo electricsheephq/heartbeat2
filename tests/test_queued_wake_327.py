@@ -5,6 +5,7 @@ import pytest
 
 from heartbeat2.poller import ACK_QUEUED_MAX_S, ACK_TIMEOUT_S
 from test_engine import KEY, arm, end, engine, start
+from test_shared_route_hold_227 import TOPIC, only_row, topic, topic_wake
 
 
 def other_turn(e, tid, seconds):
@@ -81,3 +82,36 @@ def test_a_busy_chat_stretches_the_wait_only_up_to_the_cap(engine, busy):
     e.clock.advance(1)
     e.acks()
     assert (row(e, w).state, row(e, w).error) == ('pending', 'ack_timeout')
+
+
+def keep_active(e, key):
+    session = e.store.get_session(key)
+    assert e.store.cas_session(key, {'current_session_id': session.current_session_id},
+                               last_activity_at=e.clock.now())
+
+
+def test_only_the_first_accepted_copy_gets_the_long_wait(engine):
+    # Hermes lost the wake, and the DM never goes quiet.
+    e = engine
+    w = arm(e, 'every')
+    e.tick()
+    for attempt, wait in ((1, ACK_QUEUED_MAX_S), (2, ACK_TIMEOUT_S), (3, ACK_TIMEOUT_S)):
+        assert (row(e, w).state, row(e, w).attempt) == ('claimed', attempt)
+        e.clock.advance(wait - 1)
+        keep_active(e, KEY)
+        e.acks()
+        assert (row(e, w).state, row(e, w).attempt) == ('claimed', attempt)
+        e.clock.advance(1)
+        e.tick()
+    assert (row(e, w).state, row(e, w).error) == ('dead', 'ack_timeout')
+
+
+def test_a_busy_topic_keeps_the_plain_limit(topic):
+    e = topic
+    w = topic_wake(e)
+    e.tick()
+    assert only_row(e, w).state == 'claimed'
+    e.clock.advance(ACK_TIMEOUT_S)
+    keep_active(e, TOPIC)
+    e.acks()
+    assert (only_row(e, w).state, only_row(e, w).error) == ('pending', 'ack_timeout')
