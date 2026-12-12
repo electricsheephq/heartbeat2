@@ -33,7 +33,8 @@ RESUME_NOTE = re.compile(
     r'Do NOT re-run tool calls whose results already appear in the history — resume from the '
     r'first step that has no recorded result\.)\]')
 VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it will run again later. '
-             'Do not act on its note or call tools. Reply only [SILENT].')
+             'Do not act on its note or call tools for it. Reply only [SILENT]. '
+             'If the owner also writes in this turn, answer them normally instead.')
 BARE_SILENCE = {'[silent]','silent','no_reply','[no_reply]','heartbeat_ok','no changes',
                 'no changes.','no change','no change.','nothing to report','nothing to report.'}
 
@@ -779,7 +780,7 @@ class Intake:
                 if invalid:
                     if o.attempt==attempt and o.state in {'claimed','started'}:
                         s.cas_occurrence(wid,dedupe,o.state,'superseded',attempt=o.attempt,force_silent=True,error='stale_turn')
-                    return {'context':VOID_TURN}
+                    return None if owner_folded else {'context':VOID_TURN}  # The owner's own words come first.
                 if o.state=='claimed' and s.start(wid,dedupe,attempt=attempt):
                     e.note_provider_attempt(w)
                     # A backend transport can accept without ever starting a wake turn.

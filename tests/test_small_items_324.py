@@ -129,3 +129,22 @@ def test_a_void_wake_turn_is_told_to_do_nothing(engine):
     assert len(e.ctx.calls) == 2
     assert e.intake.pre_llm_call(session_id='sid', turn_id='next', user_message=e.ctx.calls[-1][0],
                                  platform='telegram') is None
+
+
+def test_a_void_turn_that_already_holds_the_owners_words_gets_no_note(engine):
+    e = engine
+    w = arm(e, 'at', creator='user')
+    e.tick()
+    o, = e.store.list_occurrences(w.id)
+    assert e.refund_claimed(o, 'ack_timeout')
+    merged = e.ctx.calls[0][0] + '\n\nWhat does this mean?'
+    result = e.intake.pre_llm_call(session_id='sid', turn_id='late', user_message=merged, platform='telegram')
+    assert VOID_TURN not in str(result)
+    flight = e.intake.flights['sid']
+    assert flight.invalid and flight.owner_replied
+    assert e.intake.transform_llm_output(session_id='sid', turn_id='late', response_text='It means X.') is None
+
+
+def test_the_void_note_still_lets_the_agent_answer_the_owner(engine):
+    # The owner can write into the turn after the note was given, and that reply is delivered.
+    assert 'If the owner also writes in this turn, answer them normally' in VOID_TURN
