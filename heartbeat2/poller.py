@@ -718,7 +718,7 @@ class Poller:
             if o.claimed_at is None or now-o.claimed_at<ACK_TIMEOUT_S: continue
             w=s.get_wake(o.wake_id)
             chat=s.get_session(w.session_key)
-            if self._queued_behind_turns(o,chat,now): continue
+            if self._queued_behind_turns(w,o,chat,now): continue
             reason=self.ack_timeout_reason(o,chat)
             if reason:
                 if self.supersede_claimed(o): continue
@@ -731,15 +731,18 @@ class Poller:
                 governor.error(self,s.get_wake(o.wake_id))
             else: self.refund_claimed(o,'ack_timeout')
 
-    def _queued_behind_turns(self,o,chat,now):
+    def _queued_behind_turns(self,w,o,chat,now):
         """Hermes keeps an accepted wake in the chat's queue, so it can start long after the claim.
 
         While a DM runs other turns, a second copy would only queue behind the first (#327). A shared
         route keeps the plain limit: there Hermes can accept a wake and then refuse it (#227). Only the
         first accepted copy gets the long wait, so a wake Hermes really lost doesn't block the DM for hours.
+        Quiet hours end the long wait too: the wake goes back to the queue, where its gate holds it.
         """
         if chat is None or self._shared_route(chat) or now-o.claimed_at>=ACK_QUEUED_MAX_S: return False
         if int(self.store.get_meta('accepted:'+o.id) or 0)>1: return False
+        from .commands import quiet_until
+        if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is not None: return False
         return chat.busy_since is not None or now-(chat.last_activity_at or 0)<ACK_TIMEOUT_S
 
     def _backend_ack(self,w,o,now,previous_missing):

@@ -115,3 +115,26 @@ def test_a_busy_topic_keeps_the_plain_limit(topic):
     keep_active(e, TOPIC)
     e.acks()
     assert (only_row(e, w).state, only_row(e, w).error) == ('pending', 'ack_timeout')
+
+
+def test_quiet_hours_that_begin_while_the_wake_is_queued_hold_it(engine):
+    # The owner sets quiet time after Hermes accepted a one-time reminder that is still queued.
+    e = engine
+    w = arm(e, 'at', creator='user')
+    e.tick()
+    o = row(e, w)
+    assert o.state == 'claimed'
+    e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * 3600}))
+    e.clock.advance(ACK_TIMEOUT_S)
+    keep_active(e, KEY)
+    e.tick()
+    held = row(e, w)
+    assert (held.state, held.error, len(e.ctx.calls)) == ('pending', 'quiet_hours', 1)
+    start(e)  # The queued copy arrives during quiet time: it stays silent and settles nothing.
+    assert e.intake.flights['sid'].invalid
+    assert e.intake.transform_llm_output(response_text='Reminder text', session_id='sid', turn_id='turn') == '[SILENT]'
+    e.intake.on_session_end(session_id='sid', turn_id='turn', completed=True, failed=False, interrupted=False)
+    assert row(e, w).state == 'pending'
+    e.clock.advance(3 * 3600)
+    e.tick()
+    assert (row(e, w).state, len(e.ctx.calls)) == ('claimed', 2)
