@@ -11,7 +11,7 @@
 - **A wake turn that no longer counts is told to stop.** When a late copy of a wake arrives, or a wake is put back for quiet hours as its turn starts, the agent gets a short note not to act on it, so a task is less likely to run twice. If the owner writes in that turn, the agent is told to answer normally. On the messaging gateway, an owner message that Hermes merges into such a wake before its turn starts still gets no reply (#336).
 - Own-time spans:
   - After `/pulse span end`, a turn that was still running can't move the next regular own-time turn earlier.
-  - `/pulse span` shows "none" as the next turn once the span's time is up and no turn is running.
+  - `/pulse span` shows "none" as the next turn once the span's time is up and no span turn is queued in Hermes or running.
   - When the agent opens a span in its own time, the receipt says that ending that turn with `outcome=done` closes the span.
 - Postcards: the archive list continues correctly after a withdrawn card, and checking for duplicates no longer reads the whole archive.
 - If the database is busy while Hermes compacts a chat, HeartBeat can retry the move to the new session, so a postcard isn't held until a restart.
