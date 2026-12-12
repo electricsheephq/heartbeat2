@@ -117,13 +117,12 @@ def test_a_busy_topic_keeps_the_plain_limit(topic):
     assert (only_row(e, w).state, only_row(e, w).error) == ('pending', 'ack_timeout')
 
 
-@pytest.mark.parametrize('delay', [100, 2 * ACK_TIMEOUT_S], ids=['before-the-plain-limit', 'in-the-long-wait'])
-def test_quiet_hours_that_begin_while_a_reminder_is_queued_hold_it(engine, delay):
+def test_quiet_hours_that_begin_while_a_reminder_is_queued_hold_it(engine):
     # The owner sets quiet time after Hermes accepted a one-time reminder that is still queued.
     e = engine
     w = arm(e, 'at', creator='user')
     e.tick()
-    other_turn(e, 'before', delay)
+    other_turn(e, 'before', 2 * ACK_TIMEOUT_S)
     e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * 3600}))
     start(e)  # Its turn starts before the next poll.
     assert e.intake.flights['sid'].invalid
@@ -131,7 +130,6 @@ def test_quiet_hours_that_begin_while_a_reminder_is_queued_hold_it(engine, delay
     e.intake.on_session_end(session_id='sid', turn_id='turn', completed=True, failed=False, interrupted=False)
     e.tick()
     assert (row(e, w).state, row(e, w).error, len(e.ctx.calls)) == ('pending', 'quiet_hours', 1)
-    assert e.store.get_meta('accepted:' + row(e, w).id) == '0'
     e.clock.advance(3 * 3600)
     e.tick()
     assert (row(e, w).state, len(e.ctx.calls)) == ('claimed', 2)
@@ -142,11 +140,27 @@ def test_quiet_hours_that_begin_while_a_reminder_is_queued_hold_it(engine, delay
     assert row(e, w).state == 'started'
 
 
+@pytest.mark.parametrize('kind,creator', [('at', 'user'), ('every', 'user'), ('every', 'agent')])
+def test_a_start_before_the_plain_limit_is_unchanged_in_quiet_hours(engine, kind, creator):
+    # As before #327: one copy, one turn. Refusing it here would skip a recurring wake and run a task twice.
+    e = engine
+    w = arm(e, kind, creator=creator)
+    e.tick()
+    other_turn(e, 'before', ACK_TIMEOUT_S - 1)
+    e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * 3600}))
+    start(e)
+    assert not e.intake.flights['sid'].invalid
+    assert (row(e, w).state, row(e, w).force_silent) == ('started', False)
+    end(e, 'progress')
+    assert (row(e, w).state, row(e, w).attempt, len(e.ctx.calls)) == ('done', 1, 1)
+
+
 def test_agent_work_queued_into_quiet_hours_runs_silently(engine):
     e = engine
     w = arm(e, 'every', creator='agent')
     e.tick()
     assert (row(e, w).state, row(e, w).force_silent) == ('claimed', False)
+    other_turn(e, 'before', 2 * ACK_TIMEOUT_S)
     e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 8 * 3600}))
     start(e)
     assert end(e, 'progress', notify=True) == '[SILENT]'

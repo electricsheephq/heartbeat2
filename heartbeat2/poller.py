@@ -745,21 +745,21 @@ class Poller:
         return chat.busy_since is not None or now-(chat.last_activity_at or 0)<ACK_TIMEOUT_S
 
     def quiet_began_while_queued(self,w,o,now):
-        """Apply quiet hours that began after Hermes accepted this claim, as its turn starts (#327).
+        """Apply quiet hours that began during the long wait, as the wake's turn starts (#327).
 
-        Dispatch checks them only once, before the wait in Hermes' queue. Work that may run in quiet
-        hours runs silently. Anything else returns True: it goes back to pending, where its gate decides.
+        Without that wait the wake would already be back in pending, where its gate decides. So work
+        that may run in quiet hours runs silently, and anything else returns True and goes back there.
+        A start before the plain limit runs as it always has.
         """
-        s=self.store
-        if s.backend or o.state!='claimed' or o.force_silent: return False
+        if (self.store.backend or o.state!='claimed' or o.force_silent
+                or now-o.claimed_at<ACK_TIMEOUT_S): return False
         from .commands import quiet_until
         if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is None: return False
         if holds_messages(w):
-            s.update_occurrence(o.wake_id,o.dedupe_key,'claimed',attempt=o.attempt,force_silent=True,
-                                held_reason='message_held:quiet_hours')
+            self.store.update_occurrence(o.wake_id,o.dedupe_key,'claimed',attempt=o.attempt,force_silent=True,
+                                         held_reason='message_held:quiet_hours')
             return False
-        # This copy did start, so it doesn't count toward the three Hermes never started.
-        if self.refund_claimed(o,'quiet_hours'): s.set_meta('accepted:'+o.id,'0')
+        self.refund_claimed(o,'quiet_hours')
         return True
 
     def _backend_ack(self,w,o,now,previous_missing):
