@@ -177,7 +177,8 @@ def cluster(tmp_path, clock, monkeypatch):
                     parent.send(('exit', ()))
             finally:
                 parent.close()
-                proc.join(5)
+                # Interpreter exit alone can take over 10 s with Hermes v1.0 loaded on a busy machine.
+                proc.join(60)
 
     def rows(sql, *params):
         import sqlite3

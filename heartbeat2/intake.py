@@ -160,9 +160,11 @@ def row_text(content, kinds=('text',)):
 # 04eb00c. After a compaction Hermes appends the live task list to the end of the
 # trailing real user row (conversation_compression._fold_todo_snapshot: a blank line,
 # this header, one line per task from TodoStore.format_for_injection, maybe the
-# skill-reload notice) and strips it again at the next boundary. The snapshot is
-# never what the owner wrote, so a row ending in one is fingerprinted without it.
+# skill-reload notice) and strips it again at the next boundary. Hermes v0.23.6
+# and later close the snapshot with TODO_INJECTION_FOOTER on its own line. The snapshot is never what
+# the owner wrote, so a row ending in one is fingerprinted without it.
 TODO_HEADER='[Your active task list was preserved across context compression]'
+TODO_FOOTER='[End of preserved task list]'
 TODO_START=re.compile(r'(?:\n\n|^)'+re.escape(TODO_HEADER)+r'\n')
 TODO_ITEM=re.compile(r'(?:  )*- \[[^\]\n]\] [^\n]* \((?:pending|in_progress|completed|cancelled)\)')
 RELOAD_NOTICE=re.compile(re.escape('[Skills pruned during compression — reload before acting on these tasks]')+
@@ -170,7 +172,7 @@ RELOAD_NOTICE=re.compile(re.escape('[Skills pruned during compression — reload
 
 
 def is_snapshot(text):
-    items,_,notice=text.partition('\n\n')
+    items,_,notice=text.removesuffix('\n'+TODO_FOOTER).partition('\n\n')
     lines=items.split('\n')
     return (all(TODO_ITEM.fullmatch(line) for line in lines) and
             (not notice or bool(RELOAD_NOTICE.fullmatch(notice))))
