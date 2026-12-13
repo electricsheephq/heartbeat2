@@ -25,7 +25,7 @@ from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, o
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
-from . import governor, serving, tui_probe
+from . import delivery, governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
 LOG = logging.getLogger('heartbeat2')
@@ -97,6 +97,8 @@ class Poller:
         self.epoch=serving.backend_epoch(self.epoch if store.backend else f'{serving.process_nonce()}.{self.epoch}')
         self._app_closed_until={}
         self._backend_missing={}
+        self._next_delivery_check=float('-inf')
+        self._delivery_cursor=0
         LOCAL_EPOCHS.add(self.epoch)
         CREATED_EPOCHS.add(self.epoch)
         self.log=LOG
@@ -564,6 +566,7 @@ class Poller:
                 return
             s,now=self.store,self.clock.now()
             self._tick_started_wall=now
+            delivery.reconcile(self)
             first_transaction=True
             with s.atomic():
                 previous=float(s.get_meta('last_tick_at') or now)

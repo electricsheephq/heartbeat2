@@ -6,7 +6,7 @@ import json
 import re
 
 from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
-from . import governor
+from . import delivery, governor
 from . import cache
 from .grants import (UNGRANTED, PRIVATE_ACTIONS, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope,
@@ -263,7 +263,7 @@ def _occurrences(engine, wake):
         if not held or held == o.error: return ''
         if held in {'held_unanswered','held_daily_cap','held_paused','held_asleep',AWAITING_OWNER}:
             return ' · was '+reasons[held]
-        if held.startswith(('message_held:', 'reported:')):
+        if held.startswith(('message_held:', 'reported:', 'attempted:')):
             code = held.split(':', 1)[1]
             label = {'quiet_hours':'quiet hours', 'daily_message_cap':'daily message cap',
                      'unanswered':'unanswered mute'}.get(code, code.replace('_', ' '))
@@ -272,8 +272,12 @@ def _occurrences(engine, wake):
     def held_since(o):
         stamp = engine.store.get_meta('held_since:'+o.id)
         return float(stamp) if stamp else o.held_since
+    def delivered_label(o):
+        if o.delivered: return 'yes'
+        reason = delivery.reason_for(engine.store,o)
+        return f'no ({reason})' if reason else 'no'
     return '\n'.join(f'{o.dedupe_key} · {o.state} · {reasons.get(o.error,o.error.replace("_"," ") or o.outcome or "none")} · '
-        f'matched/created {_time(engine,o.matched_at) if o.matched_at is not None else _time(engine,o.created_at) if o.created_at else "before v0.1.2"} · held-since {_time(engine,held_since(o))} · delivered {"yes" if o.delivered else "no"}'+held_clause(o)
+        f'matched/created {_time(engine,o.matched_at) if o.matched_at is not None else _time(engine,o.created_at) if o.created_at else "before v0.1.2"} · held-since {_time(engine,held_since(o))} · delivered {delivered_label(o)}'+held_clause(o)
         for o in engine.store.list_occurrences(wake.id)[-10:])
 
 
@@ -669,6 +673,10 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                          # What the create limits count: active and proposed items, not the check-in, own time or keep-warm (#171).
                          f'Limits: {used} of {engine.policy.max_active} items in this chat, {profile_used} of {engine.policy.max_active_profile} in this profile '
                          "(check-in, own time and keep-warm don't count; the owner can raise max_active / max_active_profile in settings)"]
+                finished = engine.store.list_occurrences(session_key=key,state='done')
+                latest = max((o for o in reversed(finished) if o.ended_at is not None),key=lambda o:o.ended_at,default=None)
+                if latest and (reason := delivery.reason_for(engine.store,latest)):
+                    lines.append(f'Last message not delivered: {reason}.')
                 if engine.policy.asleep(session,engine.clock.now()):
                     lines.append(f'Asleep: no message from you for {engine.policy.sleep_after_days}+ days, so your agent\'s own wakes, roles '
                                  'and own time are not running and its watchers hold their results; all resume when you write '

@@ -16,7 +16,7 @@ LOG=logging.getLogger('heartbeat2')
 PLUGIN_ROOT=Path(__file__).resolve().parents[1]
 # Every module of the plugin. A runtime imports them all up front, so plugin files replaced under a running process (an
 # upgrade without a reload) stay inert until the restart instead of mixing old and new modules (#207).
-MODULES=('bridge','cache','clock','commands','desk','governor','grants','intake','model','notifier','own_time_file','policy','poller',
+MODULES=('bridge','cache','clock','commands','delivery','desk','governor','grants','intake','model','notifier','own_time_file','policy','poller',
          'probes','schedule','serving','store','tool','tui_probe','voice_bridge','wake_text')
 
 
