@@ -22,6 +22,8 @@ READERS = {
 }
 PRIVATE_KEYS = {
     ('grants.py', 'private_chat'), ('commands.py', '_grant_command'),
+    ('grants.py', 'close_private_group'),  # It only ever turns the mark off.
+    ('grants.py', 'private_status'),  # It reads the flag, never private text.
     ('commands.py', '_private_command'), ('store.py', '_fold_chat_meta'),
 }
 # UPDATE needs a SET clause to distinguish SQL from the tool's command help.

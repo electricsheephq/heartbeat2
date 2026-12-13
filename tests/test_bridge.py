@@ -75,17 +75,17 @@ def test_private_group_scope_actor_suffix_and_redelivery(rig):
     assert 'group_allow_admin_from' in rig.send('private here', mid=11)
     assert store.connection.total_changes == before
     rig.gating = True
-    assert "can't see who reads" in rig.send('private here', mid=11, sender='', actor='61',
-                                            raw='/pulse@Ownbot private here', text='/pulseprivate here')
+    assert "can't see who reads" in rig.send('private here alone', mid=11, sender='', actor='61',
+                                            raw='/pulse@Ownbot private here alone', text='/pulseprivate here alone')
     assert 'private: on (set by the owner)' in rig.status()
     assert 'private: on' not in rig.status(thread='12')
     assert 'off here' in rig.send('private off here', mid=12)
-    assert 'already been handled' in rig.send('private here', mid=11)
+    assert 'already been handled' in rig.send('private here alone', mid=11)
     assert 'private: on' not in rig.status()
-    assert 'who reads' in rig.send('private here', mid=13)
+    assert 'who reads' in rig.send('private here alone', mid=13)
     assert 'revoked here' in rig.send('revoke here', mid=14)
     assert store.get_meta('private_chat:telegram:-10001234:11') == '0'
-    assert 'predates' in rig.send('private here', mid=13)
+    assert 'predates' in rig.send('private here alone', mid=13)
 
 
 @pytest.mark.parametrize('platform', ['telegram', 'slack'])
@@ -278,7 +278,7 @@ def test_bridge_context_and_ops_are_scoped(engine, platform, thread, private):
                   chat_id=chat_id, thread_id=thread)
     s.set_meta('grant:telegram:-10001234:11', '{}')
     s.set_meta('grant:telegram:-10001234:12', '{}')
-    s.set_meta('private_chat:telegram:-10001234:11', '1')
+    s.set_meta('private_chat:telegram:-10001234:11', 'alone')
     e.policy = replace(e.policy, own_time_hours=2)
     s.set_meta('own_time_on:' + KEY, '1')
     s.bridge_set(**THREAD)

@@ -9,7 +9,7 @@ import re
 import uuid
 
 from .model import Session, reads_outside_text, span_id_from_key
-from .grants import destination_changed, observed_thread, private_chat
+from .grants import PRIVATE_CLOSED, close_private_group, destination_changed, grant_scope, observed_thread, private_chat
 from . import delivery, governor, serving
 from .policy import LOCAL_SURFACES, is_keep_warm
 
@@ -551,9 +551,11 @@ class Intake:
 
     @fail_open
     def pre_gateway_dispatch(self,event=None,gateway=None,**kwargs):
-        if event is None or getattr(event,'internal',False) or pulse_command(getattr(event,'text','')): return None
+        if event is None or getattr(event,'internal',False): return None
         text=getattr(event,'text','') or ''
-        if getattr(event,'_heartbeat_session_id',None) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES): return None
+        if getattr(event,'_heartbeat_session_id',None): return None
+        self.close_private(event,gateway)
+        if pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES): return None
         source=getattr(event,'source',None)
         platform=getattr(getattr(source,'platform',None),'value','')
         chat_id=str(getattr(source,'chat_id','') or '')
@@ -599,6 +601,13 @@ class Intake:
         return None
 
     @fail_open
+    def close_private(self,event,gateway):
+        s=self.engine.store
+        if closed:=close_private_group(s,gateway,event):
+            for session in s.list_sessions():
+                if grant_scope(session)==closed: self.engine.notice(session.session_key,PRIVATE_CLOSED)
+
+    @fail_open
     def gateway_platform_event(self,platform='',event_type='',payload=None,**kwargs):
         if event_type not in {'reaction','message_edited'} or not isinstance(payload,dict): return None
         s=self.engine.store
@@ -640,6 +649,11 @@ class Intake:
                     route={'thread_id':pending['thread_id']} if 'thread_id' in pending else None
                     self.count(key,pending.get('mid'),identity.platform,route)
                 s.set_meta(stamp,'')
+        # Hermes can start a turn from a message it never showed the dispatch hook, such as a skill command sent while
+        # the chat is busy. Read this before anything below counts the message (#330).
+        row=conversation_history[-1] if conversation_history else None
+        mid=row.get('platform_message_id') if isinstance(row,dict) else None
+        message_seen=bool(mid) and any(s.get_meta('human:'+d) for d in keys_for(key,mid))
         secret=s.get_meta('marker_secret')
         require_tag=identity.chat_type!='dm'
         previous=self.flights.get(session_id)
@@ -887,6 +901,7 @@ class Intake:
                 lines.append('HeartBeat 2.0 limits changed outside /pulse; current bounds now apply.')
             s.cas_session(key,{'limits_fingerprint':session.limits_fingerprint},limits_fingerprint=fingerprint)
             if (session_id and turn_id and owner_turn and can_speak and private_chat(s, session)
+                    and (session.chat_type == 'dm' or message_seen)
                     and plain_text and not user_message.startswith(ORIGIN) and not stall_notice
                     and not any(s.get_occurrence(*item).outcome in ('needs_attention', 'blocked') for item in shown)
                     and not ((mid := last.get('platform_message_id'))

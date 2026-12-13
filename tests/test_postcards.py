@@ -47,6 +47,9 @@ def owner(engine, *, key=KEY, sid='sid', turn='owner', message='hello', content=
     engine.tool.session_key_fn = lambda: key
     if proof:
         engine.intake.inbounds.add(key)
+        if key != KEY and mid is None:  # A shared chat also needs a message the dispatch hook has seen.
+            mid = '500'
+            engine.store.set_meta(f'human:{key}:{mid}', '1')
     if stamp:
         engine.store.set_meta('human_context:' + key, '1')
     row = {'role': 'user', 'content': content}
@@ -70,7 +73,7 @@ def topic(engine, key=TOPIC, *, private=True, sid='topic'):
     scope = 'telegram:-10001234:' + thread
     engine.store.set_meta('grant:' + scope, '{}')
     if private:
-        engine.store.set_meta('private_chat:' + scope, '1')
+        engine.store.set_meta('private_chat:' + scope, 'alone')
 
 
 def test_tuck_cap_duplicate_and_withdraw(engine, own_turn):
