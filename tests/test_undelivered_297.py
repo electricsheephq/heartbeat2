@@ -115,7 +115,7 @@ def test_refused_reply_reports_fixed_reason(engine, ledger, monkeypatch, state, 
     insert(ledger, o, state=state, error=f'{error} {DETAIL}')
     advance(e)
     assert not stored(e, o).delivered
-    assert receipt(e, o) == {'at': e.clock.now(), 'reason': reason}
+    assert receipt(e, o) == {'at': e.clock.now(), 'reason': reason, 'uncounted': True}
     assert e.store.get_session(KEY).unanswered_count == 0
     why = command(e, monkeypatch, f'why {o.wake_id}')
     assert f'delivered no ({reason})' in why
@@ -269,7 +269,7 @@ def test_idempotence_and_redelivery_settle_the_original_row(engine, ledger, monk
         set_state(ledger, o, 'delivered')
         runner.tick()
         assert stored(runner, o).delivered and not receipt(runner, o)
-        assert e.store.get_session(KEY).unanswered_count == 1
+        assert e.store.get_session(KEY).unanswered_count == 2  # It reached the owner after all.
         set_state(ledger, o, 'failed')
         monkeypatch.setattr(delivery, '_read_ledger', lambda *_: pytest.fail('settled obligation checked again'))
         advance(runner, 60)
@@ -493,3 +493,19 @@ def test_a_failed_check_never_costs_a_tick(engine, ledger, monkeypatch, caplog):
     assert engine.store.list_occurrences(w.id)[0].state == 'claimed'
     assert 'skipped a delivery check (OperationalError)' in caplog.text
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.parametrize('case', ['owner wrote since', 'never counted'])
+def test_a_late_delivery_raises_the_count_only_if_the_refusal_lowered_it(engine, ledger, case):
+    e = engine
+    o = wake_reply(e)
+    insert(ledger, o)
+    if case == 'never counted':
+        session(e, unanswered_count=0)
+    advance(e)
+    assert receipt(e, o)['uncounted'] is (case != 'never counted')
+    if case == 'owner wrote since':
+        e.intake.human(KEY, 'telegram')
+    set_state(ledger, o, 'delivered')
+    advance(e, 60)
+    assert stored(e, o).delivered and e.store.get_session(KEY).unanswered_count == 0

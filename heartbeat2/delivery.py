@@ -89,8 +89,13 @@ def _settle(store, candidate, obligation, now):
         checked = store.get_meta(OBLIGATION+o.id)
         if checked == 'settled' or (checked and checked != obligation_id) or _ambiguous(store, session, o):
             return
+        # Intake increments only when the owner hasn't written since the wake started.
+        silent = o.started_at is not None and (session.last_human_at is None or session.last_human_at <= o.started_at)
         if state == 'delivered':
             if not delivered:
+                if silent and json.loads(store.get_meta(UNDELIVERED+o.id) or '{}').get('uncounted'):
+                    store.cas_session(key, {'unanswered_count': session.unanswered_count},
+                                      unanswered_count=session.unanswered_count+1)
                 store.connection.execute(
                     "UPDATE occurrences SET delivered=1 WHERE wake_id=? AND dedupe_key=? AND state='done' AND delivered=0",
                     (wid, dedupe))
@@ -103,10 +108,9 @@ def _settle(store, candidate, obligation, now):
                     WHERE wake_id=? AND dedupe_key=? AND state='done' AND delivered=1""",
                 (wid, dedupe)).rowcount:
             store.set_meta(OBLIGATION+o.id, obligation_id)
-            store.set_meta(UNDELIVERED+o.id, json.dumps({'at': now, 'reason': _reason(state, error)}))
-            # Intake increments only when the owner hasn't written since the wake started.
-            if (session.unanswered_count and o.started_at is not None
-                    and (session.last_human_at is None or session.last_human_at <= o.started_at)):
+            uncounted = bool(silent and session.unanswered_count)
+            store.set_meta(UNDELIVERED+o.id, json.dumps({'at': now, 'reason': _reason(state, error), 'uncounted': uncounted}))
+            if uncounted:
                 store.cas_session(key, {'unanswered_count': session.unanswered_count},
                                   unanswered_count=session.unanswered_count-1)
 
