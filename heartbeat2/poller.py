@@ -566,7 +566,9 @@ class Poller:
                 return
             s,now=self.store,self.clock.now()
             self._tick_started_wall=now
-            delivery.reconcile(self)
+            try: delivery.reconcile(self)
+            except Exception as exc:  # Only a report about past replies: it must never cost a tick.
+                LOG.info('heartbeat2 skipped a delivery check (%s)',type(exc).__name__)
             first_transaction=True
             with s.atomic():
                 previous=float(s.get_meta('last_tick_at') or now)

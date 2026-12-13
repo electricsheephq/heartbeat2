@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from heartbeat2 import commands, governor
+from heartbeat2 import commands, delivery, governor
 from heartbeat2.model import Session, Wake
 from heartbeat2.poller import Poller
 from heartbeat2.store import Store
@@ -142,7 +142,7 @@ def test_status_only_latest_finished_wake_in_visible_chat(engine, ledger, monkey
     assert 'delivered no (' in command(e, monkeypatch, f'why {o.wake_id}')
 
 
-@pytest.mark.parametrize(('offset', 'settles'), [(-6, False), (-5, True), (60, True), (61, False)])
+@pytest.mark.parametrize(('offset', 'settles'), [(-1, False), (0, True), (60, True), (61, False)])
 def test_matching_window_includes_its_endpoints(engine, ledger, offset, settles):
     o = wake_reply(engine)
     insert(ledger, o, offset=offset)
@@ -467,3 +467,29 @@ def test_a_later_turn_leaves_the_check_alone(engine, ledger):
     assert e.store.connection.execute('SELECT count(*) FROM events').fetchone()[0] == before  # No row per turn.
     advance(e)
     assert receipt(e, o) and not stored(e, o).delivered
+
+
+@pytest.mark.parametrize('error', ['send_path_degraded', 'flood_control:900'])
+def test_a_reply_hermes_will_resend_itself_is_not_called_refused(engine, ledger, error):
+    o = wake_reply(engine)
+    insert(ledger, o, error=error)
+    unanswered = engine.store.get_session(KEY).unanswered_count
+    advance(engine)
+    assert not receipt(engine, o) and stored(engine, o).delivered
+    assert engine.store.get_session(KEY).unanswered_count == unanswered
+    set_state(ledger, o, 'abandoned')  # Hermes gave up on it after all.
+    advance(engine, 60)
+    assert receipt(engine, o)['reason'] == 'Hermes gave up after several tries'
+
+
+def test_a_failed_check_never_costs_a_tick(engine, ledger, monkeypatch, caplog):
+    def locked(_):
+        raise sqlite3.OperationalError('database is locked')
+
+    monkeypatch.setattr(delivery, 'reconcile', locked)
+    w = arm(engine)
+    with caplog.at_level(logging.INFO, logger='heartbeat2'):
+        engine.tick()
+    assert engine.store.list_occurrences(w.id)[0].state == 'claimed'
+    assert 'skipped a delivery check (OperationalError)' in caplog.text
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]

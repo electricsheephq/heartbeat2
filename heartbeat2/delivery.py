@@ -9,6 +9,8 @@ from .policy import MESSAGING_PLATFORMS
 UNDELIVERED = 'undelivered:'
 OBLIGATION = 'delivery_obligation:'
 WINDOW_S = 60  # Hermes records a reply right after the turn ends.
+# Hermes resends these itself once the connection or the rate limit recovers, so they aren't a refusal.
+WAITING = ('send_path_degraded', 'flood_control:')
 
 
 def reason_for(store, occurrence):
@@ -55,7 +57,7 @@ def _read_ledger(engine, candidates):
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
             return [db.execute("""SELECT obligation_id, state, last_error FROM delivery_obligations
                 WHERE session_key=? AND created_at BETWEEN ? AND ? ORDER BY created_at LIMIT 2""",
-                (key, ended-5, ended+WINDOW_S)).fetchall() for _, _, _, key, ended, _ in candidates]
+                (key, ended, ended+WINDOW_S)).fetchall() for _, _, _, key, ended, _ in candidates]
     except Exception as exc:
         engine.log.debug('Hermes delivery ledger unavailable (%s)', type(exc).__name__)
         return []
@@ -120,5 +122,8 @@ def reconcile(engine):
         return
     engine._delivery_cursor = candidates[-1][0]
     for candidate, rows in zip(candidates, _read_ledger(engine, candidates)):
-        if len(rows) == 1 and rows[0][1] in {'failed', 'abandoned', 'delivered'}:
+        if len(rows) != 1:
+            continue
+        _, state, error = rows[0]
+        if state in {'abandoned', 'delivered'} or (state == 'failed' and not (error or '').startswith(WAITING)):
             _settle(store, candidate, rows[0], now)
