@@ -469,7 +469,7 @@ def test_a_later_turn_leaves_the_check_alone(engine, ledger):
     assert receipt(e, o) and not stored(e, o).delivered
 
 
-@pytest.mark.parametrize('error', ['send_path_degraded', 'flood_control:900'])
+@pytest.mark.parametrize('error', ['send_path_degraded', 'flood_control:900', 'Flood control exceeded. Retry in 900 seconds'])
 def test_a_reply_hermes_will_resend_itself_is_not_called_refused(engine, ledger, error):
     o = wake_reply(engine)
     insert(ledger, o, error=error)

@@ -10,7 +10,7 @@ UNDELIVERED = 'undelivered:'
 OBLIGATION = 'delivery_obligation:'
 WINDOW_S = 60  # Hermes records a reply right after the turn ends.
 # Hermes resends these itself once the connection or the rate limit recovers, so they aren't a refusal.
-WAITING = ('send_path_degraded', 'flood_control:')
+WAITING = ('send_path_degraded', 'flood_control:', 'flood control exceeded')
 
 
 def reason_for(store, occurrence):
@@ -125,5 +125,5 @@ def reconcile(engine):
         if len(rows) != 1:
             continue
         _, state, error = rows[0]
-        if state in {'abandoned', 'delivered'} or (state == 'failed' and not (error or '').startswith(WAITING)):
+        if state in {'abandoned', 'delivered'} or (state == 'failed' and not (error or '').lower().startswith(WAITING)):
             _settle(store, candidate, rows[0], now)
