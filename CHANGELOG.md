@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.6.2 — 2026-12-14
+
+- **A group or topic is private only on the owner's word that nobody else is in it.** No check inside HeartBeat can keep private text out of a group where others write: Hermes drops, buffers or queues some messages before a plugin sees them, and a member who only reads is invisible.
+  - In a Telegram group or topic, `/pulse private here` now changes nothing. It explains the risk and names the command for a group where the owner is the only other person: `/pulse private here alone`.
+  - Groups and topics marked under 0.6.0 or 0.6.1 are no longer private until the owner sends the new command. `/pulse status` says so.
+  - One-to-one chats work as before and accept both forms.
+  - As a best-effort extra, HeartBeat turns private mode off in a group or topic when it sees a message from anyone who isn't on Hermes' enabled group admin list, or whose sender it can't check. Messages from other bots don't count. `/pulse status` says why. This is not protection: someone who writes without addressing the bot, or whose message is still in Hermes' buffer, isn't seen.
+  - Private groups need Hermes v1.0.2 or later. On older versions, which can join two members' messages into one turn, the command refuses.
+  - Known limits: private text already in a chat's history stays there, and saved cards are not withdrawn. If the owner turns private mode on again while another member's message is still queued, that message's turn can bring in a postcard.
+
+  (#330; PR #335)
+- **A wake reply the chat refused is no longer called delivered.** About five minutes after a wake's turn, HeartBeat looks the reply up in Hermes' own delivery record. If the chat refused it:
+  - `/pulse why` shows `delivered no` with a reason, and `/pulse status` shows one line while it is the chat's latest finished wake;
+  - the wake doesn't count as unanswered, and doesn't count as ignored if HeartBeat sees the refusal within the reply window (6 hours by default), so later wakes aren't muted because of it; it still uses its slot of the daily message cap;
+  - if Hermes delivers it later after all, within 24 hours, it counts as unanswered again, unless the owner has written since.
+
+  When HeartBeat can't tell (no record, a locked database, a lost connection or rate limit that Hermes retries itself, or another turn within a minute of the wake's end), nothing changes. It never reads the message text. Not covered: a deleted Telegram topic, where Hermes sends the reply to the group's General topic (#338), and sending to another chat instead (step 2 of #297).
+
+  (#297; PR #339)
+- **Command watchers work with gh 2.107 again.** Since gh 2.107.0 a successful `gh pr view` also prints a hint on stderr. HeartBeat read it as part of the output, so `fire_on: json` watchers failed and paused. Now only stdout counts when a command succeeds; when it fails, stderr is still added to the output. `fire_on: change` watchers keep matching what they stored before the update, so they don't report a false change; one stored before the update whose command wrote stdout and stderr lines interleaved, or whose stderr wording has changed, can report one change. A command that reports only on stderr (none of the default ones does) shows nothing to its watcher when it succeeds. Resume watchers that paused.
+
+  (#342; PR #343)
+- `/pulse why` in the README: a refused reply shows as `no` with its reason.
+- Rolling back to 0.6.1 or 0.6.0 needs no database step. Those versions don't know the new group mark, so a group marked with `/pulse private here alone` isn't private there. A group marked under 0.6.0 or 0.6.1 becomes private again on those versions unless the owner sent `/pulse private off here`, `/pulse revoke here` or the new command since. A `fire_on: change` watcher whose command prints to stderr can report one change after the rollback.
+
 ## 0.6.1 — 2026-12-13
 
 - **Wakes are no longer lost in a busy one-to-one chat.** Hermes v1.0 can start a wake 20 to 30 minutes after accepting it, when other turns are queued first. HeartBeat sent it again after 10 minutes and gave up after three tries, although every copy ran. In a direct chat it now keeps waiting, for up to an hour, while other turns are running or ended less than 10 minutes ago.
