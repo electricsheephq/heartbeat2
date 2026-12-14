@@ -125,7 +125,7 @@ def test_R6_E15_command_contract_mutants(tmp_path,mutant):
     driver='''import json,sys,tempfile
 from heartbeat2 import probes
 with tempfile.TemporaryDirectory() as home:
-    rc,body=probes._run_command([sys.executable,'-c','import sys,json;print(json.dumps(sys.argv[1:]))','a b'],home)
+    rc,body,_=probes._run_command([sys.executable,'-c','import sys,json;print(json.dumps(sys.argv[1:]))','a b'],home)
 print(json.dumps(probes.COMMAND_DEADLINE_S==30 and rc==0 and body.strip()==b'["a b"]'))
 '''
     assert scratch_run(tmp_path,[mutation],driver) is False

@@ -180,7 +180,7 @@ def test_R6_E15_command_no_shell_and_deadline(tmp_path,monkeypatch):
         seen.append(kw); return real(argv,**kw)
     monkeypatch.setattr(probes.subprocess,'Popen',spy)
     # Direct runner exercises argv boundaries, including literal shell syntax.
-    rc,body=probes._run_command([sys.executable,'-c','import sys,json;print(json.dumps(sys.argv[1:]))','a b','$HOME;echo x'],tmp_path)
+    rc,body,_=probes._run_command([sys.executable,'-c','import sys,json;print(json.dumps(sys.argv[1:]))','a b','$HOME;echo x'],tmp_path)
     assert seen[0]['shell'] is False
     assert rc==0 and json.loads(body)==['a b','$HOME;echo x']
 

@@ -161,7 +161,7 @@ def test_command_modes_json_state_and_cwd(tmp_path, monkeypatch):
     def run(argv, cwd, secrets=()):
         assert not secrets
         calls.append((argv, {'cwd':cwd}))
-        return output[1],output[0]
+        return output[1],output[0],b''
     monkeypatch.setattr(probes, '_run_command', run)
     w = wake('command', command=['git','status'], fire_on='change')
     first = probes.check(w, policy=Policy(), home=tmp_path)

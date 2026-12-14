@@ -46,7 +46,7 @@ def test_real_subprocess_env_builder(real_helpers, tmp_path, monkeypatch):
         'OPENAI_API_KEY': 'fixture-only', 'TELEGRAM_BOT_TOKEN': 'fixture-only'})
     assert not {'OPENAI_API_KEY', 'TELEGRAM_BOT_TOKEN'} & cleaned.keys()
     with home_scope(tmp_path):
-        assert probes._run_command([sys.executable, '-I', '-c', "print('ok')"], tmp_path) == (0, b'ok\n')
+        assert probes._run_command([sys.executable, '-I', '-c', "print('ok')"], tmp_path) == (0, b'ok\n', b'')
     assert len(calls) == 1 and calls[0]['inherit_credentials'] is False
     assert not {'OPENAI_API_KEY', 'TELEGRAM_BOT_TOKEN', 'GH_TOKEN'} & calls[0]['base_env'].keys()
     assert not {'OPENAI_API_KEY', 'TELEGRAM_BOT_TOKEN', 'GH_TOKEN'} & environments[0].keys()

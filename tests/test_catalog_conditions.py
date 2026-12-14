@@ -100,7 +100,7 @@ def test_command_env_allowlisted_and_sanitized(tmp_path, monkeypatch, helper):
         children.append(dict(kwargs['env']))
         return popen(*args, **kwargs)
     monkeypatch.setattr(subprocess, 'Popen', capture)
-    assert probes._run_command([sys.executable, '-I', '-c', "print('ok')"], tmp_path) == (0, b'ok\n')
+    assert probes._run_command([sys.executable, '-I', '-c', "print('ok')"], tmp_path) == (0, b'ok\n', b'')
     child = children[0]
     assert not set(SECRETS) & child.keys()
     assert child['PATH'] == '/bin' and child['HOME'] == str(tmp_path)
