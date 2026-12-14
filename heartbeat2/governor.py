@@ -216,6 +216,7 @@ def finish(engine,wake,occurrence):
             return
         useful=value(engine,occurrence)
         rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change'
+        # Wake totals and ledger message slots count attempts, even if the gateway later refuses delivery.
         s.cas_wake(w.id,w.status,expected_version=w.version,
             noop_streak=0 if useful else w.noop_streak+int(not rest),
             error_streak=0,delivered=w.delivered+int(occurrence.delivered),

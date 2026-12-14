@@ -10,7 +10,7 @@ import uuid
 
 from .model import Session, reads_outside_text, span_id_from_key
 from .grants import destination_changed, observed_thread, private_chat
-from . import governor, serving
+from . import delivery, governor, serving
 from .policy import LOCAL_SURFACES, is_keep_warm
 
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
@@ -349,6 +349,7 @@ class Intake:
         self.span_blocked_turns=vars(state).setdefault('span_blocked_turns', {})
         self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
+        self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
 
     @property
     def postcard_epoch(self):
@@ -704,6 +705,10 @@ class Intake:
         now=e.clock.now()
         with s.atomic():
             session=s.get_session(key)
+            replied=self.reply_ended.pop(key,None)
+            if replied and now-replied[1]<=delivery.WINDOW_S:
+                # Hermes' ledger can't tell this turn's reply from the wake's, so leave that wake as it is (#297).
+                s.set_meta(delivery.OBLIGATION+replied[0],'settled')
             s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=session_id,busy_since=now,busy_epoch=e.epoch,last_activity_at=now)
             if not parsed and not owner_seen and isinstance(user_message,str) and RESUME_NOTE.fullmatch(user_message.strip()):
                 history=list(conversation_history or [])
@@ -1229,6 +1234,7 @@ class Intake:
             silenced=o.force_silent or not o.notify or not e.policy.enabled or not session.enabled or e.paused()
             delivered=bool(o.notify and not silenced and not f.owner_replied)
             if not s.finish(o.wake_id,o.dedupe_key,attempt=o.attempt,outcome=o.outcome or 'unreported',delivered=delivered,force_silent=silenced): return None
+            if delivered and not s.backend: self.reply_ended[key]=(o.id,e.clock.now())
             if w.trigger_json.get('own_time') and private_chat(s, session):
                 s.bridge_count_untouched(vars(f).setdefault('bridge_touches', set()))
             from .policy import is_watcher, holds_messages
