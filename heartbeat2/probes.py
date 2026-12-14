@@ -452,32 +452,47 @@ def _command_env(secrets=()):
 
 
 def _run_command(argv, cwd, secrets=()):
-    """Capture while reading; both the pipe and process lifetime have one deadline."""
+    """Capture while reading; both pipes and the process lifetime have one deadline.
+
+    Returns (returncode, stdout, stderr). Both streams together stay under MAX_BODY."""
     deadline = time.monotonic() + COMMAND_DEADLINE_S
     env = _command_env(secrets)
     proc = subprocess.Popen(argv, shell=False, cwd=cwd, stdin=subprocess.DEVNULL,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env=env, start_new_session=True)
-    body = bytearray()
+    out, err = bytearray(), bytearray()
     try:
         with selectors.DefaultSelector() as selector:
-            selector.register(proc.stdout, selectors.EVENT_READ)
+            selector.register(proc.stdout, selectors.EVENT_READ, out)
+            selector.register(proc.stderr, selectors.EVENT_READ, err)
             while selector.get_map():
                 remaining = deadline-time.monotonic()
                 if remaining <= 0: raise subprocess.TimeoutExpired(argv, COMMAND_DEADLINE_S)
-                if not selector.select(remaining): raise subprocess.TimeoutExpired(argv, COMMAND_DEADLINE_S)
-                chunk = os.read(proc.stdout.fileno(), min(65536, MAX_BODY+1-len(body)))
-                if not chunk: selector.unregister(proc.stdout); break
-                body.extend(chunk)
-                if len(body) > MAX_BODY: raise ValueError('command output exceeds 256 KB')
+                ready = selector.select(remaining)
+                if not ready: raise subprocess.TimeoutExpired(argv, COMMAND_DEADLINE_S)
+                for key, _ in ready:
+                    chunk = os.read(key.fileobj.fileno(), min(65536, MAX_BODY+1-len(out)-len(err)))
+                    if not chunk: selector.unregister(key.fileobj); continue
+                    key.data.extend(chunk)
+                    if len(out)+len(err) > MAX_BODY: raise ValueError('command output exceeds 256 KB')
         remaining = deadline-time.monotonic()
         if remaining <= 0: raise subprocess.TimeoutExpired(argv, COMMAND_DEADLINE_S)
-        return proc.wait(timeout=remaining), bytes(body)
+        return proc.wait(timeout=remaining), bytes(out), bytes(err)
     except BaseException:
         _kill_group(proc)
         raise
     finally:
         proc.stdout.close()
+        proc.stderr.close()
+
+
+def _fingerprints(returncode, out, err):
+    """The output's fingerprint, plus the forms stored before 0.6.2, when stderr was mixed in.
+
+    Without them, a watcher whose command printed to stderr would report one false change after
+    the update; its stored state only changes when it fires."""
+    forms = [out] + ([out+err, err+out] if err else [])
+    return {_hash([returncode, f.decode('utf-8', errors='replace')]) for f in forms}
 
 
 def _command(wake, policy, home):
@@ -492,10 +507,12 @@ def _command(wake, policy, home):
     cwd = Path(trigger.get('cwd') or home).expanduser()
     if not cwd.is_absolute(): cwd = Path(home) / cwd
     secrets = command_env_names(argv, policy.probe_commands, policy.probe_command_env)
-    returncode, body = _run_command(resolve_program(argv), cwd, secrets)
+    returncode, out, err = _run_command(resolve_program(argv), cwd, secrets)
     success = returncode == 0
     if mode in {'change','json'} and not success:
         raise ValueError('command failed')
+    # A successful command's stderr is advice, not output (gh 2.107 adds a hint there, #342).
+    body = out if success else out+err
     state = {'fingerprint':_hash([returncode, body.decode('utf-8', errors='replace')])}
     message = body.decode('utf-8', errors='replace')[:2000]
     if mode == 'json':
@@ -505,7 +522,7 @@ def _command(wake, policy, home):
         state['value'] = contract['state']
         fire, message = contract['fire'], contract['message']
     else:
-        fire = (bool(old) and state['fingerprint'] != old.get('fingerprint') if mode == 'change' else
+        fire = (bool(old) and old.get('fingerprint') not in _fingerprints(returncode, out, err) if mode == 'change' else
                 success if mode == 'success' else not success)
     response = _result(wake, state, fire, message)
     if len(json.dumps(response['state'], allow_nan=False).encode()) > MAX_STATE:
