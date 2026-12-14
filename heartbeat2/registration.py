@@ -247,7 +247,13 @@ class Runtime:
             if name=='pre_gateway_dispatch':
                 from .grants import capture_invocation
                 rewrite=capture_invocation(self.scope,kwargs.get('event'),kwargs.get('gateway'))
-                if rewrite is not None: return rewrite
+                if rewrite is not None:
+                    try:
+                        with home_scope(self.home):
+                            self._hook_engine('').intake.close_private(kwargs.get('event'),kwargs.get('gateway'))
+                    except Exception:  # The command's own handling must not depend on this.
+                        LOG.warning('heartbeat2 could not check who wrote in a private group',exc_info=True)
+                    return rewrite
             with home_scope(self.home):
                 if name=='pre_llm_call':
                     from .intake import delegated_child
@@ -283,9 +289,9 @@ class Runtime:
         # Hermes awaits a handler's coroutine on the dispatch task on all pins.
         # Consume the ingress proof there before moving SQLite work off-loop.
         import asyncio
-        from .grants import take_invocation
+        from .grants import command_words, take_invocation
         proof=take_invocation(self.scope,raw_args)
-        return await asyncio.to_thread(self._command,f'{action} here',proof=proof,source=source)
+        return await asyncio.to_thread(self._command,command_words(action),proof=proof,source=source)
 
     def _command(self,raw_args,*,proof=None,source=None):
         reason=self.inactive()

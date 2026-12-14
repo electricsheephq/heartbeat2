@@ -35,8 +35,8 @@ promised. Most of that work is silent. The agent speaks when it has something wo
 - Stabilization first: fixes and reliability for what already ships. The owned bugs #227 (HeartBeat side), #260 and #275
   shipped in v0.5.9; #227 stays open for its Hermes half (upstream NousResearch/hermes-agent#157810). v0.5.10 logs slow
   database writes and lock waits (#310); those logs decide the lock fix. Next: a wake queued behind other turns in
-  a busy direct chat is sent once and counts when it runs (#327), and private context in groups reaches only the owner's
-  own turns (#330).
+  a busy direct chat is sent once and counts when it runs (#327), and a group is private only on the owner's word
+  that nobody else is in it (#330).
 - Own time that keeps a thought across turns: the agent carries one chosen unfinished thread into its next own time and
   decides by judgement whether to keep it to itself, save it for the next conversation, or say it now, inside the owner's
   caps. Rest counts as a choice, not an empty run. v0.6.0 shipped the base: own-time spans, a private

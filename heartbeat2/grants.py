@@ -10,6 +10,7 @@ import weakref
 from .model import Wake, Session
 
 TELEGRAM_GROUP_TYPES = frozenset({'group', 'forum', 'supergroup'})
+GROUP_ALONE = 'alone'  # The owner said nobody else is in this group.
 UNGRANTED = 'HeartBeat is off in this chat. The owner can allow it here with /pulse allow here.'
 TOOL_HINT = 'Ask the owner to type /pulse allow here in this chat.'
 GROUP_ONLY = 'Use this in the group or topic you want to allow.'
@@ -17,10 +18,18 @@ PRIVATE_CHAT_ONLY = 'Private marking works in a Telegram group or topic, or in a
 OWNER_ONLY = 'Only the owner can allow HeartBeat here.'
 ADMIN_LIST_HINT = OWNER_ONLY + " In Hermes, add the owner's Telegram id to group_allow_admin_from."
 UNKNOWN_THREAD = 'none-observed'
-PRIVATE_ACTIONS = {'private', 'private off'}
+PRIVATE_ACTIONS = {'private', 'private alone', 'private off'}
+PRIVATE_GROUP_UNSUPPORTED = 'Private marking in a group or topic needs Hermes v1.0.2 or later.'
+PRIVATE_CLOSED = ('HeartBeat 2.0: private mode was turned off in this chat, because someone other than the owner wrote here or '
+                  'the sender could not be checked. The owner can turn it on again with /pulse private here alone, if nobody else is in the group.')
+PRIVATE_BEST_EFFORT = ('HeartBeat turns private mode off if it sees someone else write here, but it doesn\'t see every message, '
+                       'so don\'t rely on that.')
+PRIVATE_GROUP_CONFIRM = ('Nothing changed. In a group or topic, anyone in the group may see what the agent says about its private thread '
+                         'and postcards, and HeartBeat can\'t see who reads it. If you are the only other person in this group, '
+                         'send /pulse private here alone. ' + PRIVATE_BEST_EFFORT)
 PRIVATE_LOCAL_UNSUPPORTED = ("private_local_unsupported: Local app chats can't be marked private yet: "
                              "Hermes doesn't tell plugins who sent a local command (#319)")
-_COMMAND = re.compile(r'^/pulse(?:@([a-z0-9_]+))?\s+(allow|revoke|private(?:\s+off)?)\s+here\s*$', re.I)
+_COMMAND = re.compile(r'^/pulse(?:@([a-z0-9_]+))?\s+(?:(allow|revoke|private(?:\s+off)?)\s+here|(private)\s+here\s+alone)\s*$', re.I)
 _invocation = ContextVar('heartbeat2_grant_invocation', default=None)
 
 
@@ -76,12 +85,16 @@ def event_route_refuses(kind, session):
     return session.thread_id != '' or not session.session_key.endswith(f':telegram:group:{session.chat_id}')
 
 
+def command_words(action):
+    return 'private here alone' if action == 'private alone' else f'{action} here'
+
+
 def requested_action(args):
     proof = _invocation.get()
     if proof and proof.args == args:
         return proof.action
-    action, _, where = ' '.join((args or '').lower().split()).rpartition(' ')
-    return action if where == 'here' and action in PRIVATE_ACTIONS | {'allow', 'revoke'} else None
+    words = ' '.join((args or '').lower().split())
+    return next((action for action in PRIVATE_ACTIONS | {'allow', 'revoke'} if command_words(action) == words), None)
 
 
 @dataclass(frozen=True)
@@ -111,8 +124,8 @@ def capture_invocation(profile, event, gateway):
     match = _COMMAND.fullmatch(text or '')
     if not match:
         return None
-    suffix, action = match.groups()
-    action = ' '.join(action.lower().split())
+    suffix, action, alone = match.groups()
+    action = 'private alone' if alone else ' '.join(action.lower().split())
     if dm and action in PRIVATE_ACTIONS:
         from .policy import MESSAGING_PLATFORMS
         if platform not in MESSAGING_PLATFORMS or (suffix and not telegram):
@@ -125,15 +138,15 @@ def capture_invocation(profile, event, gateway):
         return None
     if task is None:
         return None
-    first, *rest = action.split()
-    glued = suffix and event.text.lower().split() == [f'/pulse{first}', *rest, 'here']
+    first, *rest = command_words(action).split()
+    glued = suffix and event.text.lower().split() == [f'/pulse{first}', *rest]
     if event.get_command() != 'pulse' and not glued:
         return None
     if suffix:
         receiver = gateway._intake_adapter_for(source)
         if receiver is None or receiver._current_bot_username().lower() != suffix.lower():
             return {'action': 'skip', 'reason': 'pulse_addressed_elsewhere'}
-    args = f'{action} here'
+    args = command_words(action)
     if grant_scope(source) or (dm and action in PRIVATE_ACTIONS):
         # A task may process an internal event after a human event skipped
         # dispatch. Match the rewritten args as well as the bound route so that
@@ -192,6 +205,49 @@ def authorize(action, proof, live_source, env):
     return None, (source, int(mid) if telegram_message_id else None)
 
 
+def groups_keep_senders_apart():
+    """Older Hermes merges two members' messages into one turn before any plugin sees them (#330)."""
+    try:
+        from gateway.platforms.event import shared_sender_suffix  # noqa: F401
+    except Exception:
+        return False
+    return True
+
+
+def close_private_group(store, gateway, event):
+    """Turn private mode off in a group when someone who may not mark it is seen writing there (#330).
+
+    Best effort: Hermes drops, buffers and queues some group messages before a plugin sees them, so the owner's own
+    word that nobody else is in the group is what makes it private. Any doubt counts as someone else.
+    """
+    source = getattr(event, 'source', None)
+    # Every message a person sends has an id; a turn Hermes starts itself may have neither an id nor a sender.
+    if source is None or not getattr(event, 'message_id', None) or not hasattr(source, 'thread_id'): return None
+    # Telegram sends anonymous admins and channel senders as bot accounts; sender_chat tells them from real bots.
+    hidden = getattr(getattr(event, 'raw_message', None), 'sender_chat', None) is not None
+    if getattr(source, 'is_bot', False) and not hidden: return None
+    scope = grant_scope(source)
+    if scope is None: return None
+    # With observed groups Hermes keeps the sender only on the event. An empty one means it merged two senders.
+    sender = getattr(event, 'user_id', None)
+    if sender is None: sender = getattr(source, 'user_id', None)
+    try:
+        from gateway.slash_access import policy_for_runner_source
+        policy = policy_for_runner_source(gateway, source)
+        if sender and not hidden and policy.enabled and policy.is_admin(sender): return None
+    except Exception:
+        pass
+    store.private_closing.add(scope)  # First, so it holds even if the read or the write below fails.
+    if store.get_meta('private_chat:' + scope) != GROUP_ALONE:
+        store.private_closing.discard(scope)
+        return None
+    with store.atomic():
+        store.set_meta('private_chat:' + scope, '0')
+        store.set_meta('private_closed:' + scope, '1')
+    store.private_closing.discard(scope)
+    return scope
+
+
 def private_chat(store, session):
     from .policy import MESSAGING_PLATFORMS
 
@@ -199,5 +255,21 @@ def private_chat(store, session):
         return False
     scope = session.session_key
     if session.platform == 'telegram' and session.chat_type in TELEGRAM_GROUP_TYPES:
+        # A mark from 0.6.0 or 0.6.1 ('1') was made without the owner's word that nobody else is in the group.
         scope = grant_scope(session)
+        return bool(scope and scope not in store.private_closing and groups_keep_senders_apart()
+                    and store.get_meta('private_chat:' + scope) == GROUP_ALONE)
     return bool(scope and store.get_meta('private_chat:' + scope) == '1')
+
+
+def private_status(store, session):
+    """The /pulse status line about private mode, or ''."""
+    scope = grant_scope(session)
+    if private_chat(store, session):
+        return 'private: on (set by the owner)' + ('; only safe while nobody else is in this group' if scope else '')
+    if scope and (scope in store.private_closing or store.get_meta('private_closed:' + scope)):
+        return ('private: off (someone else wrote here, or the sender could not be checked; '
+                '/pulse private here alone turns it on again, if nobody else is in the group)')
+    if scope and store.get_meta('private_chat:' + scope) == '1':
+        return 'private: off (marked before groups needed /pulse private here alone)'
+    return ''

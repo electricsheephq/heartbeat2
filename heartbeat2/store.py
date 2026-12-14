@@ -257,6 +257,8 @@ class Store:
             self.turn_state = None
         else:
             self._lock, self.turn_state = gateway_turn_state(self.path)
+        # Group scopes whose private mark must not count, even if turning it off failed. Survives a plugin reload.
+        self.private_closing = set() if backend else vars(self.turn_state).setdefault('private_closing', set())
         self._savepoint = 0
         self.notify_reservation = None
         self._after_commit = []

@@ -30,6 +30,15 @@ def isolate_gateway_turn_registry():
     clear_gateway_turn_registry()
 
 
+@pytest.fixture(autouse=True)
+def hermes_keeps_group_senders_apart(monkeypatch):
+    """Stand in for Hermes v1.0.2 where no real Hermes is installed; private groups need it (#330)."""
+    if importlib.util.find_spec('gateway') is None:
+        module = ModuleType('gateway.platforms.event')
+        module.shared_sender_suffix = lambda event: ''
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+
+
 class FakeClock:
     def __init__(self, wall=1760270400.0, elapsed=100.0):
         self.wall = wall
