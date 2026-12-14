@@ -88,3 +88,11 @@ def test_deadline_holds_while_only_stderr_is_open(tmp_path, monkeypatch):
               "sys.stderr.write('working'); sys.stderr.flush(); time.sleep(5)")
     monkeypatch.setattr(probes, 'resolve_program', lambda argv: [sys.executable, '-I', '-c', script])
     assert check(wake(fire_on='success'), tmp_path).get('error') == 'TimeoutExpired'
+
+
+def test_new_state_sees_output_move_from_stdout_to_stderr(tmp_path, monkeypatch):
+    fake_gh(monkeypatch, 'ready\nwarning\n', stderr='')
+    first = check(wake(fire_on='change'), tmp_path)
+    assert first['baseline'] and first['state']['stdout_only']
+    fake_gh(monkeypatch, 'ready\n', stderr='warning\n')
+    assert check(wake(first['state'], fire_on='change'), tmp_path)['fire']

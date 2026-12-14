@@ -486,12 +486,14 @@ def _run_command(argv, cwd, secrets=()):
         proc.stderr.close()
 
 
-def _fingerprints(returncode, out, err):
-    """The output's fingerprint, plus the forms stored before 0.6.2, when stderr was mixed in.
+def _fingerprints(old, returncode, out, err):
+    """Fingerprints that count as unchanged against the stored state `old`.
 
-    Without them, a watcher whose command printed to stderr would report one false change after
-    the update; its stored state only changes when it fires."""
-    forms = [out] + ([out+err, err+out] if err else [])
+    State stored before 0.6.2 (no `stdout_only` mark) may have stderr mixed in, so those forms
+    match too; without them a watcher whose command printed to stderr would report one false
+    change after the update, since its stored state only changes when it fires. Marked state
+    matches stdout alone, so output that moves between the streams still counts as a change."""
+    forms = [out] + ([out+err, err+out] if err and not old.get('stdout_only') else [])
     return {_hash([returncode, f.decode('utf-8', errors='replace')]) for f in forms}
 
 
@@ -513,7 +515,7 @@ def _command(wake, policy, home):
         raise ValueError('command failed')
     # A successful command's stderr is advice, not output (gh 2.107 adds a hint there, #342).
     body = out if success else out+err
-    state = {'fingerprint':_hash([returncode, body.decode('utf-8', errors='replace')])}
+    state = {'fingerprint':_hash([returncode, body.decode('utf-8', errors='replace')]), 'stdout_only':True}
     message = body.decode('utf-8', errors='replace')[:2000]
     if mode == 'json':
         contract = json.loads(body)
@@ -522,7 +524,7 @@ def _command(wake, policy, home):
         state['value'] = contract['state']
         fire, message = contract['fire'], contract['message']
     else:
-        fire = (bool(old) and old.get('fingerprint') not in _fingerprints(returncode, out, err) if mode == 'change' else
+        fire = (bool(old) and old.get('fingerprint') not in _fingerprints(old, returncode, out, err) if mode == 'change' else
                 success if mode == 'success' else not success)
     response = _result(wake, state, fire, message)
     if len(json.dumps(response['state'], allow_nan=False).encode()) > MAX_STATE:
