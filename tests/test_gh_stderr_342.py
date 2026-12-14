@@ -96,3 +96,18 @@ def test_new_state_sees_output_move_from_stdout_to_stderr(tmp_path, monkeypatch)
     assert first['baseline'] and first['state']['stdout_only']
     fake_gh(monkeypatch, 'ready\n', stderr='warning\n')
     assert check(wake(first['state'], fire_on='change'), tmp_path)['fire']
+
+
+def test_only_change_state_carries_the_mark_and_json_keeps_its_capacity(tmp_path, monkeypatch):
+    for mode in ('success', 'failure'):
+        fake_gh(monkeypatch, 'ok\n', code=0 if mode == 'success' else 1)
+        assert 'stdout_only' not in check(wake(fire_on=mode), tmp_path)['state']
+    # A json state exactly at the 16 KB limit, measured the way the cap is checked, still fires.
+    def out(n):
+        return json.dumps({'fire': True, 'message': 'ready', 'state': 'x' * n})
+    fake_gh(monkeypatch, out(0))
+    base = len(json.dumps(check(wake(fire_on='json'), tmp_path)['state']).encode())
+    fake_gh(monkeypatch, out(probes.MAX_STATE - base))
+    result = check(wake(fire_on='json'), tmp_path)
+    assert 'error' not in result and result['fire']
+    assert len(json.dumps(result['state']).encode()) == probes.MAX_STATE

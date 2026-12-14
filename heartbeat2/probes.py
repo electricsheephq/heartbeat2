@@ -515,7 +515,8 @@ def _command(wake, policy, home):
         raise ValueError('command failed')
     # A successful command's stderr is advice, not output (gh 2.107 adds a hint there, #342).
     body = out if success else out+err
-    state = {'fingerprint':_hash([returncode, body.decode('utf-8', errors='replace')]), 'stdout_only':True}
+    state = {'fingerprint':_hash([returncode, body.decode('utf-8', errors='replace')])}
+    if mode == 'change': state['stdout_only'] = True  # Only change mode compares it; json keeps its full 16 KB.
     message = body.decode('utf-8', errors='replace')[:2000]
     if mode == 'json':
         contract = json.loads(body)
