@@ -13,7 +13,7 @@
   (#330; PR #335)
 - **A wake reply the chat refused is no longer called delivered.** About five minutes after a wake's turn, HeartBeat looks the reply up in Hermes' own delivery record. If the chat refused it:
   - `/pulse why` shows `delivered no` with a reason, and `/pulse status` shows one line while it is the chat's latest finished wake;
-  - the wake doesn't count as unanswered or ignored, so later wakes aren't muted because of it; it still uses its slot of the daily message cap;
+  - the wake doesn't count as unanswered, and doesn't count as ignored if HeartBeat sees the refusal within the reply window (6 hours by default), so later wakes aren't muted because of it; it still uses its slot of the daily message cap;
   - if Hermes delivers it later after all, within 24 hours, it counts as unanswered again, unless the owner has written since.
 
   When HeartBeat can't tell (no record, a locked database, a lost connection or rate limit that Hermes retries itself, or another turn within a minute of the wake's end), nothing changes. It never reads the message text. Not covered: a deleted Telegram topic, where Hermes sends the reply to the group's General topic (#338), and sending to another chat instead (step 2 of #297).
@@ -23,7 +23,7 @@
 
   (#342; PR #343)
 - `/pulse why` in the README: a refused reply shows as `no` with its reason.
-- Rolling back to 0.6.1 or 0.6.0 needs no database step. Those versions don't know the new group mark, so a group marked with `/pulse private here alone` isn't private there. A group marked under 0.6.0 or 0.6.1 becomes private again on those versions unless the owner sent `/pulse private off here`, `/pulse revoke here` or the new command since.
+- Rolling back to 0.6.1 or 0.6.0 needs no database step. Those versions don't know the new group mark, so a group marked with `/pulse private here alone` isn't private there. A group marked under 0.6.0 or 0.6.1 becomes private again on those versions unless the owner sent `/pulse private off here`, `/pulse revoke here` or the new command since. A `fire_on: change` watcher whose command prints to stderr can report one change after the rollback.
 
 ## 0.6.1 — 2026-12-13
 
