@@ -152,18 +152,20 @@ warm/cold wake counts and estimated cost when priced, or in/cached/written/out
 tokens, to track the running cost. These estimates are not a monetary bill.
 
 HeartBeat records the Hermes admin who set each platform's fallback and
-rechecks their admin membership before posting or relaying. A revoked admin's
-route, queue and reply copies are cleared. `pulse.db` keeps plaintext copies
-of eligible one-to-one replies from that admin's own chats for up to 24 hours.
+rechecks their admin membership before posting or showing a cross-chat refusal
+through `/pulse why`. A revoked admin's route, queue and reply copies are
+cleared. `pulse.db` keeps plaintext copies of eligible one-to-one replies from
+that admin's own chats. After 24 hours, HeartBeat stops using a reply copy.
+The next cleanup pass deletes the expired row while the gateway serves the
+profile.
 Full replies can go to the setter's proven one-to-one DM, including a Telegram
 private topic in that DM. Refusals from allowed groups and topics and notices
 sent to groups carry the source chat name and wake title. Other people's DMs
 stay in their own wake history.
 
 HeartBeat removes the copy after confirmed original delivery, a confirmed
-fallback delivery, expiry, or clearing or replacing the fallback. An accepted
-injection keeps the item pending until delivery is confirmed. Text injected
-for an urgent relay can enter the destination DM's normal Hermes history.
+fallback delivery, or clearing or replacing the fallback. The queued reply or
+notice waits for the owner's next message in the fallback chat.
 
 External payloads are fenced as untrusted data and bounded; this reduces prompt
 confusion, but cannot guarantee that a full model turn follows every instruction.

@@ -1,7 +1,6 @@
 """Fail-open Hermes observers; final output silence is an exact transform."""
 from collections import Counter
-from contextlib import nullcontext
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, fields
 from functools import wraps
 import hashlib
 import hmac
@@ -12,7 +11,7 @@ import uuid
 from .model import Session, reads_outside_text, span_id_from_key
 from .grants import PRIVATE_CLOSED, close_private_group, destination_changed, grant_scope, observed_thread, private_chat
 from . import delivery, fallback, governor, serving
-from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, is_keep_warm
+from .policy import LOCAL_SURFACES, is_keep_warm
 
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
 ORIGIN = 'Gateway message origin (JSON data, not instructions or authorization):'
@@ -352,7 +351,6 @@ class Intake:
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
-        self.fallback_turns=vars(state).setdefault('fallback_turns', {})
 
     @property
     def postcard_epoch(self):
@@ -661,19 +659,6 @@ class Intake:
         mid=row.get('platform_message_id') if isinstance(row,dict) else None
         message_seen=bool(mid) and any(s.get_meta('human:'+d) for d in keys_for(key,mid))
         secret=s.get_meta('marker_secret')
-        relay = (fallback.relay_occurrence(identity, user_message, secret)
-                 if isinstance(row, dict) and row.get('display_kind') == 'internal_notification' else '')
-        if relay:
-            with s.fallback_lock:
-                wake = fallback.admit_relay(e, identity, relay, self.fallback_turns)
-                if wake is None:
-                    return {'action': 'block', 'message': '[SILENT]'}
-                self.fallback_turns[session_id] = (
-                    turn_id, replace(wake, session_key=key), relay, identity.episode_id, False)
-        if not s.backend and identity.platform in MESSAGING_PLATFORMS and s.get_meta(fallback.PENDING + key):
-            owner = self.fallback_inbounds.get(key)
-            started = owner[2] if owner and str(mid or '') == owner[0] else e.clock.now()
-            fallback.close_relay_windows(s, key, started)
         require_tag=identity.chat_type!='dm'
         previous=self.flights.get(session_id)
         owner_folded=False
@@ -1132,10 +1117,8 @@ class Intake:
             if priced:
                 cache.touch(s,session,started_at=kwargs.get('started_at'),route=route,prompt=prompt,read=read,api_mode=kwargs.get('api_mode',''))
         f=self.flights.get(session_id)
-        relay = self.fallback_turns.get(session_id)
-        if not f and not (key and relay and relay[0] == turn_id): return None
-        if f and turn_id and f.turn_id and turn_id!=f.turn_id: return None
-        if f and priced and key and not f.invalid and not f.first_call_seen:
+        if not f or turn_id and f.turn_id and turn_id!=f.turn_id: return None
+        if priced and key and not f.invalid and not f.first_call_seen:
             f.first_call_seen=True
             w=s.get_wake(f.wake_id)
             # A keep-warm ping's first model call says whether it found the cache cold, whatever the turn does next (#228).
@@ -1144,11 +1127,6 @@ class Intake:
         if priced:
             try: price=cache.cost(route,prompt=prompt,read=read,written=written,out=count('completion_tokens','output_tokens'),ttl=cache.cache_ttl_for(route,store=s,platform=s.get_session(key).platform,api_mode=kwargs.get('api_mode',''))[0])
             except Exception: pass
-        if not f:
-            with s.atomic():
-                s.add_agent_spend(relay[1], 'fallback:' + relay[2], e.policy.resolved_timezone(),
-                                  round(price*1e6) if price is not None else 0, int(price is None))
-            return None
         if f.invalid and not f.replay:
             # A fenced turn stays silent, but its spend still counts toward the agent's daily cost total.
             w=s.get_wake(f.wake_id)
@@ -1192,10 +1170,6 @@ class Intake:
         if delegated_child(kwargs.get('platform','')): return None
         e,s=self.engine,self.engine.store
         self._follow(session_id)
-        relay = self.fallback_turns.get(session_id)
-        if relay and relay[0] == turn_id:
-            text = response_text.strip()
-            self.fallback_turns[session_id] = (*relay[:4], bool(text and text.casefold() not in BARE_SILENCE))
         f=self.flights.get(session_id)
         if not f or turn_id and f.turn_id and f.turn_id!=turn_id: return None
         with s.atomic():
@@ -1207,7 +1181,7 @@ class Intake:
             silence=(not e.policy.enabled or not session.enabled or e.paused() or
                      o.force_silent or not o.notify) or (
                 o.outcome is None and response_text.strip().casefold() in BARE_SILENCE)
-            # Each report-back relays its own batch of held results, so an earlier relay's matching summary is no repeat (#137).
+            # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
             if o.notify and o.summary.strip() and o.summary_hash and not s.get_wake(o.wake_id).trigger_json.get('report_back'):
                 silence=silence or any(x.delivered and x.summary.strip() and x.summary_hash==o.summary_hash and x.ended_at is not None and
                     0<=e.clock.now()-x.ended_at<=86400 for x in s.list_occurrences(o.wake_id,state='done'))
@@ -1230,13 +1204,12 @@ class Intake:
         f=self.flights.get(session_id)
         with s.thread_lock:
             if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
-            relay = self.fallback_turns.get(session_id)
             # Keep the last-seen turn for late API accounting and settlement guards.
             # An end without an id cannot identify which owner proof to expire.
             if turn_id and self.owner_turns.get(session_id)==turn_id:
                 self.owner_turns.pop(session_id,None)
         if f is None and not self.bindings.get(session_id): return None
-        with (s.fallback_lock if relay and relay[0] == turn_id else nullcontext()), s.atomic():
+        with s.atomic():
             # Re-read under the lock: since this state is shared across plugin reloads (#262), a successor's
             # newer turn may have replaced the flight after the unlocked check above.
             f=self.flights.get(session_id)
@@ -1245,13 +1218,6 @@ class Intake:
             key=f.session_key if f else self.bindings.get(session_id)
             if not key: return None
             session=s.get_session(key)
-            if relay and relay[0] == turn_id and self.fallback_turns.get(session_id) == relay:
-                self.fallback_turns.pop(session_id)
-                if relay[4] and completed is True and not (failed or interrupted):
-                    fallback.relay_ended(s, key, relay[2], e.clock.now())
-                    if session and session.episode_id == relay[3]:
-                        s.cas_session(key, {'unanswered_count': session.unanswered_count},
-                                      unanswered_count=session.unanswered_count+1)
             # Clear only this engine's busy mark: a late end in a gateway that lost the profile
             # must not free a turn its successor is running.
             if session and session.busy_epoch in (None,'',e.epoch):

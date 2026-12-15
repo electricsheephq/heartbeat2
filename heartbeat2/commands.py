@@ -276,7 +276,9 @@ def _occurrences(engine, wake):
     def delivered_label(o):
         if o.delivered: return 'yes'
         reason = delivery.reason_for(engine.store,o)
-        return f'no ({reason})' if reason else 'no'
+        if not reason: return 'no'
+        wait = delivery.fallback_wait(engine.store, o)
+        return f'no ({reason})' + ('.' + wait if wait else '')
     return '\n'.join(f'{o.dedupe_key} · {o.state} · {reasons.get(o.error,o.error.replace("_"," ") or o.outcome or "none")} · '
         f'matched/created {_time(engine,o.matched_at) if o.matched_at is not None else _time(engine,o.created_at) if o.created_at else "before v0.1.2"} · held-since {_time(engine,held_since(o))} · delivered {delivered_label(o)}'+held_clause(o)
         for o in engine.store.list_occurrences(wake.id)[-10:])
@@ -497,6 +499,7 @@ def _grant_command(runtime, action, proof, source):
         if action in FALLBACK_ACTIONS:
             session_key = session_env('HERMES_SESSION_KEY')
             if not session_key or session_key == 'default': return 'Error: /pulse needs the invoking gateway session.'
+            if action == 'fallback' and group and existing is None: return UNGRANTED
             return fallback.configure(engine, action, source, scope, session_key, receipt.get('message_id', 0),
                                       proof.timestamp)
         if action in PRIVATE_ACTIONS: return _private_command(store, scope, action, mid, receipt, group)
@@ -816,7 +819,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
             else:
                 wake = engine.store.get_wake(wid)
                 if wake is None or wake.session_key != key:
-                    if action == 'why' and wake and (reason := delivery.fallback_reason(engine.store, session, wake)):
+                    if action == 'why' and wake and (reason := delivery.fallback_reason(engine, session, wake)):
                         return reason
                     return 'Error: unknown item in this chat.'
                 wakes = [wake]

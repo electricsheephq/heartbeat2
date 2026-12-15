@@ -50,8 +50,8 @@ def thread_unknown(thread_id):
     return thread_id in (None, UNKNOWN_THREAD)
 
 
-def dm_only_refuses(store, policy, session):
-    if not policy.dm_only or session.chat_type == 'dm':
+def dm_only_refuses(store, policy, session, *, require_grant=False):
+    if not (policy.dm_only or require_grant) or session.chat_type == 'dm':
         return False
     scope = grant_scope(session)
     return store is None or scope is None or store.get_meta('grant:' + scope) is None

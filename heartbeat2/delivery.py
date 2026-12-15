@@ -46,7 +46,7 @@ def _candidates(store, now, cursor):
             """, (OBLIGATION, now-86400, now-300, UNDELIVERED, *platforms, cursor)).fetchall()
 
 
-def _read_ledger(engine, windows):
+def _read_ledger(engine, candidates):
     try:
         try:
             from hermes_constants import get_process_hermes_home
@@ -58,24 +58,23 @@ def _read_ledger(engine, windows):
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
             return [db.execute("""SELECT obligation_id, state, last_error FROM delivery_obligations
                 WHERE session_key=? AND created_at BETWEEN ? AND ? ORDER BY created_at LIMIT 2""",
-                window).fetchall() for window in windows]
+                (key, ended, ended+WINDOW_S)).fetchall() for _, _, _, key, ended, _ in candidates]
     except Exception as exc:
         engine.log.debug('Hermes delivery ledger unavailable (%s)', type(exc).__name__)
         return []
 
 
-def _ambiguous(store, session, ended, end, occurrence=None):
-    start = ended - 5
+def _ambiguous(store, session, occurrence):
+    start, end = occurrence.ended_at-5, occurrence.ended_at+WINDOW_S
     if session.last_human_at is not None and start <= session.last_human_at <= end:
         return True
     key = session.session_key
-    wid, dedupe = (occurrence.wake_id, occurrence.dedupe_key) if occurrence else (None, None)
     return store.connection.execute("""SELECT 1 FROM events
         WHERE session_key=? AND created_at BETWEEN ? AND ? AND kind='human_message'
         UNION ALL SELECT 1 FROM occurrences o JOIN wakes w ON w.id=o.wake_id
         WHERE w.session_key=? AND o.started_at BETWEEN ? AND ?
-          AND (? IS NULL OR o.wake_id<>? OR o.dedupe_key<>?) LIMIT 1""",
-        (key, start, end, key, start, end, wid, wid, dedupe)).fetchone()
+          AND (o.wake_id<>? OR o.dedupe_key<>?) LIMIT 1""",
+        (key, start, end, key, start, end, occurrence.wake_id, occurrence.dedupe_key)).fetchone()
 
 
 def _refused(state, error):
@@ -95,7 +94,7 @@ def _settle(engine, candidate, obligation, now):
             return
         checked = store.get_meta(OBLIGATION+o.id)
         if (checked == 'settled' or (checked and checked != obligation_id)
-                or _ambiguous(store, session, ended, ended + WINDOW_S, o)):
+                or _ambiguous(store, session, o)):
             return
         # Intake increments only when the owner hasn't written since the wake started.
         silent = o.started_at is not None and (session.last_human_at is None or session.last_human_at <= o.started_at)
@@ -129,20 +128,32 @@ def _settle(engine, candidate, obligation, now):
             if uncounted:
                 store.cas_session(key, {'unanswered_count': session.unanswered_count},
                                   unanswered_count=session.unanswered_count-1)
-            if target:
-                return target, wake, o.id
 
 
-def fallback_reason(store, session, wake):
+def fallback_wait(store, occurrence, receipt=None):
+    if receipt is None:
+        receipt = json.loads(store.get_meta(UNDELIVERED + occurrence.id) or '{}')
+    if (key := receipt.get('fallback')) and fallback.is_pending(store, key, occurrence.id):
+        return (" The reply waits for the owner's next message in the fallback chat."
+                " Urgent wakes and wakes the owner asked for wait too, for now.")
+    return ''
+
+
+def fallback_reason(engine, session, wake):
     """Resolve the fallback's why pointer without exposing the source's wake details."""
+    store = engine.store
     config = json.loads(store.get_meta(fallback.ROUTE + session.platform) or '{}')
     if config.get('session_key') != session.session_key:
+        return ''
+    config, target = fallback.authorized_target(engine, session.platform, clear_revoked=False)
+    if target is None or target.session_key != session.session_key:
         return ''
     for o in reversed(store.list_occurrences(wake.id, state='done')):
         receipt = json.loads(store.get_meta(UNDELIVERED + o.id) or '{}')
         if (receipt.get('fallback') == session.session_key and receipt.get('fallback_at') == config['at']
                 and receipt.get('fallback_set_by') == config.get('set_by')):
-            return f"{wake.id}: The original chat could not receive this wake ({receipt['reason']})."
+            return (f"{wake.id}: The original chat could not receive this wake ({receipt['reason']})."
+                    + fallback_wait(store, o, receipt))
     return ''
 
 
@@ -154,18 +165,14 @@ def reconcile(engine):
     engine._next_delivery_check = mono + 60
     now = engine.clock.now()
     fallback.expire(store, now)
-    fallback.settle_relays(engine)
     candidates = _candidates(store, now, engine._delivery_cursor)
     if not candidates:
         return
     engine._delivery_cursor = candidates[-1][0]
-    windows = [(key, ended, ended + WINDOW_S) for _, _, _, key, ended, _ in candidates]
-    for candidate, rows in zip(candidates, _read_ledger(engine, windows)):
+    for candidate, rows in zip(candidates, _read_ledger(engine, candidates)):
         if len(rows) != 1:
             continue
         _, state, error = rows[0]
         if state == 'delivered' or _refused(state, error):
             with store.fallback_lock:
-                routed = _settle(engine, candidate, rows[0], now)
-            if routed:
-                fallback.relay(engine, *routed)
+                _settle(engine, candidate, rows[0], now)

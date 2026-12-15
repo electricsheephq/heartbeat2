@@ -140,48 +140,6 @@ class Poller:
                     and not (s.paused_until is not None and s.paused_until>now)
                     and not dm_only_refuses(self.store,self.policy,s) and self.deliverable(s.platform))
 
-    def inject_fallback(self, session, wake, text):
-        """One relay attempt, charged to the destination's wake limits on acceptance."""
-        from .commands import quiet_until
-
-        s, key, now = self.store, session.session_key, self.clock.now()
-        if not self.eligible() or not self.session_can_receive(session) or session.busy_since is not None:
-            return False
-        if sleeps(wake) and self.policy.asleep(session, now):
-            return False
-        if (quiet_until(self, key, urgent=wake.urgent, now=now) is not None
-                or self.policy.unanswered_gate(wake, session.unanswered_count)
-                or session.last_wake_turn_at is not None and
-                   now-session.last_wake_turn_at < self.policy.wake_spacing_minutes*60):
-            return False
-        totals = self.daily(key)
-        flood = [t for t in json.loads(s.get_meta('injections') or '[]') if now-t < 60]
-        health = json.loads(s.get_meta('provider_health') or '{}')
-        if (totals['model_turns'] >= self.policy.max_model_wakes_per_day
-                or totals['delivered'] >= self.policy.max_messages_per_day or len(flood) >= 5
-                or health.get('until', 0) > now or health.get('trial')
-                or any(s.list_occurrences(session_key=key, state=state) for state in ('claimed', 'started'))):
-            return False
-        if not owner_class(wake) and self.policy.daily_cost_limit_usd > 0:
-            spend = s.agent_cost_today(key, self.policy.resolved_timezone())['cost_microusd']
-            if spend / 1e6 >= self.policy.daily_cost_limit_usd:
-                return False
-        try:
-            accepted = hermes_call('inject')(self.ctx.inject_message)(text, session_key=key)
-        except Exception as exc:
-            self.log.warning('heartbeat2 fallback injection failed: %s', type(exc).__name__)
-            return False
-        if accepted:
-            with s.atomic():
-                day = local_day(now, self.policy.resolved_timezone())
-                stamp = 'fallback_relays:' + key
-                previous = json.loads(s.get_meta(stamp) or '{}')
-                count = previous['count'] if previous.get('day') == day else 0
-                s.set_meta(stamp, json.dumps(dict(day=day, count=count+1)))
-                s.set_meta('injections', json.dumps(flood+[now]))
-                s.cas_session(key, {'last_wake_turn_at': session.last_wake_turn_at}, last_wake_turn_at=now)
-        return bool(accepted)
-
     def deliverable(self, platform):
         return deliverable_platform(platform, backend=self.store.backend)
 

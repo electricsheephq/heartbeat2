@@ -262,6 +262,7 @@ class Store:
         fallback_state = {} if backend else vars(self.turn_state).setdefault('fallback_state', {})
         self.fallback_lock = fallback_state.setdefault('lock', threading.Lock())
         self.fallback_posts = fallback_state.setdefault('posts', {})
+        self.fallback_post_slots = fallback_state.setdefault('post_slots', {})
         self._savepoint = 0
         self.notify_reservation = None
         self._after_commit = []
@@ -624,9 +625,13 @@ class Store:
                 (wake_id, day.timestamp(), (day + timedelta(days=1)).timestamp())).fetchone()[0]
 
     def messages_in_flight(self, key):
-        """Wake turns still running that hold a message slot: daily_counts counts them as delivered until they finish."""
+        """In-flight wake turns and fallback posts that reserve a message slot."""
         return sum(1 for o in self.list_occurrences(session_key=key)
-                   if o.state in {'claimed', 'started'} and not o.force_silent)
+                   if o.state in {'claimed', 'started'} and not o.force_silent) + self.fallback_posts_in_flight(key)
+
+    def fallback_posts_in_flight(self, key):
+        with self._lock:
+            return sum(target == key for target, _ in self.fallback_post_slots.values())
 
     def notice_reserved(self, key):
         reservation = self.notify_reservation
@@ -678,11 +683,21 @@ class Store:
         # A send that crosses midnight is charged on completion, so reserve its slot on the current day too.
         if self.notice_reserved(key):
             totals['delivered'] += 1
-        relays = json.loads(self.get_meta('fallback_relays:' + key) or '{}') if not self.backend else {}
-        if relays.get('day') == day:
-            for name in totals:
-                totals[name] += relays['count']
+        if not self.backend:
+            with self._lock:
+                posts = json.loads(self.get_meta('fallback_messages:' + key) or '{}')
+                totals['delivered'] += self.fallback_posts_in_flight(key)
+                if posts.get('day') == day:
+                    totals['delivered'] += posts['count']
         return totals
+
+    def add_fallback_message(self, key, timezone):
+        """Charge one item to the destination on its first acknowledged part."""
+        stamp = 'fallback_messages:' + key
+        day = local_day(self.clock.now(), timezone)
+        posts = json.loads(self.get_meta(stamp) or '{}')
+        count = posts['count'] if posts.get('day') == day else 0
+        self.set_meta(stamp, _json({'day': day, 'count': count + 1}))
 
     def agent_cost_today(self, key, timezone):
         """Read durable usage-arrival totals, independent of retained history."""
