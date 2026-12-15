@@ -482,12 +482,25 @@ def test_a_reply_hermes_will_resend_itself_is_not_called_refused(engine, ledger,
     assert receipt(engine, o)['reason'] == 'Hermes gave up after several tries'
 
 
-@pytest.mark.parametrize(('state', 'final_error', 'reason'), [
-    ('abandoned', 'relay transport not connected', 'Hermes gave up after several tries'),
-    ('failed', 'relay transport closed', 'the platform refused it'),
-    ('failed', 'relay transport not connected: details', 'the platform refused it'),
-], ids=['abandoned', 'closed', 'non-exact'])
-def test_relay_disconnect_waits_for_hermes_before_refusing(engine, ledger, monkeypatch, state, final_error, reason):
+@pytest.fixture
+def isolated_relay_reclaim():
+    delivery._relay_reconnect_reclaim.cache_clear()
+    yield
+    delivery._relay_reconnect_reclaim.cache_clear()
+
+
+@pytest.mark.parametrize(('reclaim', 'state', 'error', 'reason'), [
+    (True, 'failed', 'relay transport not connected', None),
+    (False, 'failed', 'relay transport not connected', 'the platform refused it'),
+    (True, 'abandoned', 'relay transport not connected', 'Hermes gave up after several tries'),
+    (False, 'abandoned', 'relay transport not connected', 'Hermes gave up after several tries'),
+    (True, 'failed', 'relay transport closed', 'the platform refused it'),
+    (True, 'failed', 'relay transport not connected: details', 'the platform refused it'),
+], ids=['reclaim', 'legacy', 'abandoned-reclaim', 'abandoned-legacy', 'closed', 'non-exact'])
+def test_relay_disconnect_classification(engine, ledger, monkeypatch, isolated_relay_reclaim,
+                                         reclaim, state, error, reason):
+    replay = SimpleNamespace(RELAY_NOT_CONNECTED='relay transport not connected') if reclaim else None
+    monkeypatch.setitem(sys.modules, 'gateway.relay.obligation_replay', replay)
     e = engine
     target = 'agent:telegram:dm:61'
     e.store.upsert_session(Session(target, 'telegram', 'dm', '61'))
@@ -500,22 +513,33 @@ def test_relay_disconnect_waits_for_hermes_before_refusing(engine, ledger, monke
 
     o = wake_reply(e)
     assert e.store.get_session(KEY).unanswered_count == 1
-    insert(ledger, o, error='relay transport not connected')
+    insert(ledger, o, state=state, error=error)
     advance(e)
-    why = command(e, monkeypatch, f'why {o.wake_id}')
-    assert {
-        'reported_refused': 'delivered no' in why,
-        'unanswered': e.store.get_session(KEY).unanswered_count,
-        'fallback_queued': bool(e.store.get_meta('fallback_pending:' + target)),
-    } == {'reported_refused': False, 'unanswered': 1, 'fallback_queued': False}
+    if reason is None:
+        assert 'delivered no' not in command(e, monkeypatch, f'why {o.wake_id}')
+        assert stored(e, o).delivered and not receipt(e, o)
+        assert e.store.get_session(KEY).unanswered_count == 1
+        assert not e.store.get_meta('fallback_pending:' + target)
+        set_state(ledger, o, 'abandoned')
+        advance(e, 60)
+        reason = 'Hermes gave up after several tries'
 
-    with closing(sqlite3.connect(ledger)) as db, db:
-        db.execute('UPDATE delivery_obligations SET state=?, last_error=? WHERE obligation_id=?',
-                   (state, final_error, o.id))
-    advance(e, 60)
     assert f'delivered no ({reason})' in command(e, monkeypatch, f'why {o.wake_id}')
+    assert not stored(e, o).delivered and receipt(e, o)['reason'] == reason
     assert e.store.get_session(KEY).unanswered_count == 0
     assert [item['occ'] for item in json.loads(e.store.get_meta('fallback_pending:' + target))] == [o.id]
+
+
+@pytest.mark.parametrize('marker_present', [True, False])
+def test_relay_reclaim_caches_the_marker_result(monkeypatch, isolated_relay_reclaim, marker_present):
+    error = 'relay transport not connected'
+    module = 'gateway.relay.obligation_replay'
+    present, absent = SimpleNamespace(RELAY_NOT_CONNECTED=error), SimpleNamespace()
+    monkeypatch.setitem(sys.modules, module, present if marker_present else absent)
+    expected_refused = not marker_present
+    assert delivery._refused('failed', error) is expected_refused
+    monkeypatch.setitem(sys.modules, module, absent if marker_present else present)
+    assert delivery._refused('failed', error) is expected_refused
 
 
 def test_a_failed_check_never_costs_a_tick(engine, ledger, monkeypatch, caplog):
