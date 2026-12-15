@@ -56,10 +56,17 @@ def _clear(store, platform, config):
         "DELETE FROM meta WHERE key GLOB 'reply_copy:*' AND json_extract(value,'$.platform')=?", (platform,))
 
 
-def revoke(store, platform, scope):
+def revoke(store, platform, scope, in_revoked_scope):
     config = _read(store, ROUTE + platform)
     if config.get('scope') == scope:
         _clear(store, platform, config)
+    elif config:
+        key = PENDING + config['session_key']
+        items = _read(store, key, '[]')
+        for item in items[:]:
+            source = _queued_source(item, store.get_wake(item['wake']))
+            if source and in_revoked_scope(source):
+                _remove(store, key, items, items.index(item))
 
 
 def _transport(source):
@@ -76,6 +83,8 @@ def configure(engine, action, source, scope, key, revoked_message, timestamp):
     platform = source.platform.value
     if store.backend or platform not in MESSAGING_PLATFORMS:
         return 'Fallback needs a messaging gateway chat.'
+    if action == 'fallback' and not callable(getattr(engine.ctx, 'post_message', None)):
+        return 'Fallback needs plugin message posting (Hermes v1.0.2 or later).'
     route_key = ROUTE + platform
     old = _read(store, route_key)
     floor_key = 'fallback_off:' + platform
@@ -257,11 +266,14 @@ def queue_refusal(engine, source, wake, occurrence, now):
         forget(store, occurrence.id)
     key = PENDING + target.session_key
     items = _read(store, key, '[]')
-    items.append(dict(occ=occurrence.id, wake=wake.id, notice=_notice(origin, wake), next=0, at=now))
+    items.append(dict(occ=occurrence.id, wake=wake.id, notice=_notice(origin, wake), next=0, at=now,
+                      source=dict(platform=source.platform, chat_type=source.chat_type, chat_id=source.chat_id,
+                                  thread_id=source.thread_id)))
     if len(items) > 5:
         dropped = items.pop(0)
         forget(store, dropped['occ'])
-        items[0]['overflow'] = dict(count=dropped.get('overflow', {}).get('count', 0) + 1, wake=dropped['wake'])
+        older = dropped.get('overflow') if not dropped['next'] else None
+        _carry_overflow(store, items, dict(count=1 + (older['count'] if older else 0), wake=dropped['wake']))
     _save(store, key, items)
     return target
 
@@ -278,11 +290,27 @@ def original_delivered(store, platform, occurrence_id):
                 break
 
 
+def _queued_source(item, wake):
+    # Older queue items have only the wake's armed route.
+    return Session('', **item['source']) if 'source' in item else wake
+
+
+def _carry_overflow(store, items, overflow):
+    # Adding a prefix to an item already posting would change its part boundaries.
+    for item in items:
+        if not item['next'] and item['occ'] not in store.fallback_posts:
+            if 'overflow' in item:
+                item['overflow']['count'] += overflow['count']
+            else:
+                item['overflow'] = overflow
+            break
+
+
 def _remove(store, key, items, index):
     item = items.pop(index)
     forget(store, item['occ'])
-    if 'overflow' in item and index < len(items):
-        items[index]['overflow'] = item['overflow']
+    if 'overflow' in item and not item['next']:
+        _carry_overflow(store, items[index:], item['overflow'])
     _save(store, key, items)
 
 
@@ -313,14 +341,14 @@ def observe_owner(store, key, platform, event, gateway):
     return str(mid), str(sender), store.clock.now(), gateway, source
 
 
-def _parts(text, platform):
+def _parts(text, platform, prefix=''):
     # Telegram's MarkdownV2 escaping and UTF-16 encoding each cost at most two units per character.
     limit = 2000 if platform in {'discord', 'telegram'} else 3000
-    if len(text) <= limit:
-        return [text]
+    if len(prefix) + len(text) <= limit:
+        return [prefix + text]
     parts = []
     for _ in range(8):
-        end = limit - 6
+        end = limit - 6 - (len(prefix) if not parts else 0)
         if end >= len(text):
             parts.append(text)
             break
@@ -335,7 +363,9 @@ def _parts(text, platform):
         end = split + 1 if split != -1 else end
         parts.append(text[:end])
         text = text[end:]
-    return [f'({i}/{len(parts)}) {part}' for i, part in enumerate(parts, 1)]
+    numbered = [f'({i}/{len(parts)}) {part}' for i, part in enumerate(parts, 1)]
+    numbered[0] = prefix + numbered[0]
+    return numbered
 
 
 def _finish_post(store, key, items, occurrence_id, index, final, ok):
@@ -346,10 +376,11 @@ def _finish_post(store, key, items, occurrence_id, index, final, ok):
             store.add_fallback_message(*slot)
         if ok and item is not None:
             if final:
+                item.pop('overflow', None)
                 _remove(store, key, items, items.index(item))
             else:
                 item['counted'] = True
-                if index == 'overflow':
+                if index == 'overflow':  # A pre-reload standalone post may still be awaiting acknowledgment.
                     item.pop('overflow', None)
                 else:
                     item['next'] = index + 1
@@ -432,17 +463,20 @@ def post_pending(engine, identity, proof, row):
             if item['at'] > at:
                 break
             wake = store.get_wake(item['wake'])
+            source_route = _queued_source(item, wake)
+            if source_route is None or dm_only_refuses(store, engine.policy, source_route):
+                with store.atomic():
+                    _remove(store, PENDING + key, items, items.index(item))
+                continue
             if quiet_until(engine, key, urgent=bool(wake and wake.urgent)) is not None:
                 continue
-            overflow = item.get('overflow')
-            if overflow:
-                text = f"Older fallback replies skipped ({overflow['count']}). /pulse why {overflow['wake']}"
-                if not _post_part(engine, key, items, item, 'overflow', post, text):
-                    return
             body = _body(engine, config, target, item)
-            parts = _parts(body, target.platform) if body else [item['notice']]
+            overflow = item.get('overflow')
+            prefix = ''
+            if overflow:
+                prefix = f"Older fallback replies skipped ({overflow['count']}). /pulse why {overflow['wake']}\n"
+            parts = _parts(body, target.platform, prefix) if body else [("" if item['next'] else prefix) + item['notice']]
             start = item['next'] if body else 0
             for index in range(start, len(parts)):
-                part = index if body else 'notice'
-                if not _post_part(engine, key, items, item, part, post, parts[index], final=index == len(parts) - 1):
+                if not _post_part(engine, key, items, item, index, post, parts[index], final=index == len(parts) - 1):
                     return

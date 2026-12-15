@@ -520,12 +520,12 @@ def _grant_command(runtime, action, proof, source):
             store.set_meta('private_closed:' + scope, '')
             store.after_commit(lambda: store.private_closing.discard(scope))
             store.connection.execute('DELETE FROM meta WHERE key=?', (key,))
-            fallback.revoke(store, source.platform.value, scope)
             def in_revoked_scope(route):
                 return (grant_scope(route) == scope or
                         (route.platform == 'telegram' and route.chat_type in TELEGRAM_GROUP_TYPES
                          and route.chat_id == source.chat_id and thread_unknown(route.thread_id)))
 
+            fallback.revoke(store, source.platform.value, scope, in_revoked_scope)
             sessions = {s.session_key for s in store.list_sessions() if in_revoked_scope(s)}
             pending = claimed = 0
             for session_key in sessions:

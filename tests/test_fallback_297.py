@@ -27,6 +27,7 @@ WAITING_TOO = "Urgent wakes and wakes the owner asked for wait too, for now."
 def gateway_origins(rig, monkeypatch):
     """Only session origin metadata is needed, including for chats enrolled via a slash command."""
     e = rig.engine
+    e.ctx.post_message = lambda text: NS(ok=True)
     origins = {KEY: NS(platform=NS(value='telegram'), chat_type='dm', chat_id='unit',
                        user_id='61', thread_id=None, chat_name='unit')}
     e.ctx.runner.session_store = NS(lookup_by_session_key=origins.get)
@@ -128,6 +129,26 @@ def test_01_fallback_commands(rig):
     assert e.store.get_meta('fallback:discord')
     assert 'Fallback: off' in rig.send('fallback off here', mid=13)
     assert not e.store.get_meta('fallback:telegram') and e.store.get_meta('fallback:discord')
+
+
+def test_fallback_setup_requires_post_message(rig, ledger):
+    e = rig.engine
+    del e.ctx.post_message
+    dm = dict(thread=None, chat='61', chat_type='dm')
+    assert 'Hermes v1.0.2' in rig.send('fallback here', mid=10, **dm)
+    assert e.store.get_meta('fallback:telegram') is None
+
+    configure(e)
+    o = capture(e, rig)
+    refused(e, ledger, o)
+    route, pending = e.store.get_meta('fallback:telegram'), queue(e)
+    copy = e.store.get_meta('reply_copy:' + o.id)
+    assert pending and copy
+    replacement = dict(thread=None, chat='62', chat_type='dm')
+    assert 'Hermes v1.0.2' in rig.send('fallback here', mid=11, **replacement)
+    assert e.store.get_meta('fallback:telegram') == route and queue(e) == pending
+    assert e.store.get_meta('reply_copy:' + o.id) == copy
+    assert 'Fallback: off' in rig.send('fallback off here', mid=12, **dm)
 
 
 def test_02_normal_dm_posts_only_on_next_owner_message(rig, ledger):
@@ -363,9 +384,35 @@ def test_02_keeps_five_notices_and_a_pointer_for_evictions(rig, ledger):
             dropped.append(o.wake_id)
     assert len(queue(e)) == 5 and not posted
     incoming(e, rig, target)
-    assert len(posted) == 6 and f'/pulse why {dropped[-1]}' in posted[0]
+    assert len(posted) == 5
+    assert posted[0].startswith(f'Older fallback replies skipped (2). /pulse why {dropped[-1]}\nA wake from ')
+    assert e.daily(DM)['delivered'] == 5
     assert 'original chat could not receive' in rig.handler(f'why {dropped[-1]}')
     assert not queue(e)
+
+
+def test_overflow_prefix_fits_in_part_zero_and_survives_retry(rig, ledger):
+    e = rig.engine
+    target = configure(e)
+    posted = post_recorder(e, refusal={2})
+    dropped = seed(e)
+    refused(e, ledger, dropped)
+    reply = '🙂' * 4300
+    kept = capture(e, rig, reply)
+    refused(e, ledger, kept)
+    for _ in range(4):
+        refused(e, ledger, seed(e))
+    e.policy = replace(e.policy, max_messages_per_day=1)
+    incoming(e, rig, target)
+    prefix = f'Older fallback replies skipped (1). /pulse why {dropped.wake_id}\n'
+    assert posted[0].startswith(prefix + '(1/3) ')
+    assert queue(e)[0]['next'] == 1
+    incoming(e, rig, target, mid='92')
+    assert posted[1] == posted[2]
+    delivered = [posted[0][len(prefix):], *posted[2:]]
+    assert ''.join(part.partition(') ')[2] for part in delivered) == reply
+    assert all(len(part.encode('utf-16-le')) // 2 <= 4096 for part in posted)
+    assert e.daily(DM)['delivered'] == 1 and len(queue(e)) == 4
 
 
 def test_03_group_gets_only_the_notice(rig, ledger):
@@ -484,24 +531,49 @@ def test_fix1_other_persons_dm_never_routes(rig, ledger, gateway_origins, target
     assert not e.store.get_meta('reply_copy:' + o.id)
 
 
-def test_fix1_group_notice_uses_chat_name_without_dm_text(rig, ledger, gateway_origins):
+@pytest.mark.parametrize('change', ['none', 'revoke', 'grant removed', 'dm_only enabled'])
+@pytest.mark.parametrize('thread', [None, '19'])
+def test_group_notice_requires_source_permission(rig, ledger, gateway_origins, change, thread):
     e = rig.engine
     target = configure(e)
     posted = post_recorder(e)
-    source_key = 'agent:main:telegram:group:-15:19'
-    e.store.upsert_session(Session(source_key, 'telegram', 'group', '-15', thread_id='19'))
-    e.store.set_meta('grant:telegram:-15:19', '{}')
+    source_key = 'agent:main:telegram:group:-15' + (f':{thread}' if thread else '')
+    scope = 'telegram:-15:' + (thread or '-')
+    e.store.upsert_session(Session(source_key, 'telegram', 'group', '-15', thread_id=thread or ''))
+    if change == 'dm_only enabled':
+        e.policy = replace(e.policy, dm_only=False)
+    else:
+        e.store.set_meta('grant:' + scope, '{}')
     gateway_origins[source_key] = NS(platform=NS(value='telegram'), chat_type='group', chat_id='-15',
-                                    thread_id='19', chat_name='Build room', user_id='61')
+                                    thread_id=thread, chat_name='Build room', user_id='61')
     wake = e.store.create_wake(replace(arm(e, next_due_at=None), id='group-wake', session_key=source_key,
-                                       chat_id='-15', chat_type='group', thread_id='19', title='Build check'))
+                                       chat_id='-15', chat_type='group', thread_id=thread or '', title='Build check'))
     o = seed(e, wake=wake)
     e.store.set_meta('reply_copy:' + o.id, json.dumps(dict(text=REPLY, at=e.clock.now(), platform='telegram')))
     insert(ledger, o, key=source_key)
     advance(e)
-    assert not stored(e, o).delivered
+    assert not stored(e, o).delivered and queue(e)
+    if change == 'none':
+        incoming(e, rig, target)
+        assert posted == [f"A wake from Build room couldn't be delivered there: Build check. /pulse why {wake.id}"]
+        return
+
+    dm_reply = capture(e, rig)
+    refused(e, ledger, dm_reply)
+    if change == 'revoke':
+        e.policy = replace(e.policy, dm_only=False)  # Explicit revoke purges even without a grant requirement.
+        assert 'revoked here' in rig.send('revoke here', thread=thread, chat='-15', key=source_key, mid=95)
+        assert [item['occ'] for item in queue(e)] == [dm_reply.id]
+    elif change == 'grant removed':
+        if not thread:  # Existing queue rows lack the source snapshot.
+            legacy = queue(e)
+            legacy[0].pop('source', None)
+            e.store.set_meta('fallback_pending:' + DM, json.dumps(legacy))
+        e.store.connection.execute('DELETE FROM meta WHERE key=?', ('grant:' + scope,))
+    else:
+        e.policy = replace(e.policy, dm_only=True)
     incoming(e, rig, target)
-    assert posted == [f"A wake from Build room couldn't be delivered there: Build check. /pulse why {wake.id}"]
+    assert posted == [REPLY] and not queue(e)
 
 
 def test_fix1_removed_setter_revokes_route_and_queue(rig, ledger):

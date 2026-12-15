@@ -153,9 +153,10 @@ tokens, to track the running cost. These estimates are not a monetary bill.
 
 HeartBeat records the Hermes admin who set each platform's fallback and
 rechecks their admin membership before posting or showing a cross-chat refusal
-through `/pulse why`. A revoked admin's route, queue and reply copies are
-cleared. `pulse.db` keeps plaintext copies of eligible one-to-one replies from
-that admin's own chats. After 24 hours, HeartBeat stops using a reply copy.
+through `/pulse why`. HeartBeat drops a removed admin's fallback route, queue
+and reply copies at the next post attempt. `pulse.db` keeps plaintext copies of
+eligible one-to-one replies from that admin's own chats. Reply copies expire
+after 24 hours.
 The next cleanup pass deletes the expired row while the gateway serves the
 profile.
 Full replies can go to the setter's proven one-to-one DM, including a Telegram
