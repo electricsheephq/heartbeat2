@@ -54,7 +54,7 @@ class GrantRig:
 
     async def dispatch(self, args='allow here', *, bot=False, internal=False, use_rewrite=True,
                        text=None, raw=None, control=True, ingress=True, kind='command', other_task=False,
-                       source_values=None, live_source_values=None, **route):
+                       source_values=None, live_source_values=None, timestamp=None, **route):
         self.bind(**route)
         user = self.env['ACTOR_ID'] or self.env['USER_ID']
         source = NS(platform=NS(value=self.env['PLATFORM']), chat_id=self.env['CHAT_ID'],
@@ -64,7 +64,8 @@ class GrantRig:
         vars(source).update(source_values or {})
         raw = raw if raw is not None else f'/pulse {args}'
         event = NS(source=source, text=text or raw, raw_message=NS(text=raw), internal=internal,
-                   message_type=NS(value=kind), allow_gateway_control=control, message_id=self.env['MESSAGE_ID'])
+                   message_type=NS(value=kind), allow_gateway_control=control, message_id=self.env['MESSAGE_ID'],
+                   timestamp=timestamp)
         event.get_command = lambda: event.text.split()[0].lstrip('/').split('@')[0]
         rewrite = self.hook(event=event, gateway=self.gateway) if ingress else None
         dispatched_args = args

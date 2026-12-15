@@ -1,5 +1,6 @@
 """Fail-open Hermes observers; final output silence is an exact transform."""
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields, replace
 from functools import wraps
 import hashlib
@@ -663,10 +664,11 @@ class Intake:
         relay = (fallback.relay_occurrence(identity, user_message, secret)
                  if isinstance(row, dict) and row.get('display_kind') == 'internal_notification' else '')
         if relay:
-            wake = delivery.relay_wake(e, identity, relay)
-            if wake is None:
-                return {'action': 'block', 'message': '[SILENT]'}
-            self.fallback_turns[session_id] = (turn_id, replace(wake, session_key=key), relay, identity.episode_id, False)
+            with s.fallback_lock:
+                wake = fallback.admit_relay(e, identity, relay, self.fallback_turns)
+                if wake is None:
+                    return {'action': 'block', 'message': '[SILENT]'}
+                self.fallback_turns[session_id] = (turn_id, replace(wake, session_key=key), relay, identity.episode_id, '')
         require_tag=identity.chat_type!='dm'
         previous=self.flights.get(session_id)
         owner_folded=False
@@ -1187,8 +1189,9 @@ class Intake:
         self._follow(session_id)
         relay = self.fallback_turns.get(session_id)
         if relay and relay[0] == turn_id:
-            visible = bool(response_text.strip()) and response_text.strip().casefold() not in BARE_SILENCE
-            self.fallback_turns[session_id] = (*relay[:4], visible)
+            text = response_text.strip()
+            digest = fallback.relay_digest(relay[1].session_key, text) if text and text.casefold() not in BARE_SILENCE else ''
+            self.fallback_turns[session_id] = (*relay[:4], digest)
         f=self.flights.get(session_id)
         if not f or turn_id and f.turn_id and f.turn_id!=turn_id: return None
         with s.atomic():
@@ -1208,7 +1211,7 @@ class Intake:
                 s.update_occurrence(o.wake_id,o.dedupe_key,'started',attempt=f.attempt,force_silent=True)
                 fallback.forget(s, o.id)
                 return '[SILENT]'
-            fallback.capture(s, session, o, response_text, e.clock.now())
+            fallback.capture(e, session, o, response_text, e.clock.now())
         return None
 
     @fail_open
@@ -1224,14 +1227,12 @@ class Intake:
         with s.thread_lock:
             if turn_id and self.turns.get(session_id) and turn_id!=self.turns[session_id]: return None
             relay = self.fallback_turns.get(session_id)
-            if relay and relay[0] == turn_id:
-                self.fallback_turns.pop(session_id, None)
             # Keep the last-seen turn for late API accounting and settlement guards.
             # An end without an id cannot identify which owner proof to expire.
             if turn_id and self.owner_turns.get(session_id)==turn_id:
                 self.owner_turns.pop(session_id,None)
         if f is None and not self.bindings.get(session_id): return None
-        with s.atomic():
+        with (s.fallback_lock if relay and relay[0] == turn_id else nullcontext()), s.atomic():
             # Re-read under the lock: since this state is shared across plugin reloads (#262), a successor's
             # newer turn may have replaced the flight after the unlocked check above.
             f=self.flights.get(session_id)
@@ -1240,9 +1241,13 @@ class Intake:
             key=f.session_key if f else self.bindings.get(session_id)
             if not key: return None
             session=s.get_session(key)
-            if (relay and relay[0] == turn_id and relay[4] and not (failed or interrupted or completed is False)
-                    and session and session.episode_id == relay[3]):
-                s.cas_session(key, {'unanswered_count': session.unanswered_count}, unanswered_count=session.unanswered_count+1)
+            if relay and relay[0] == turn_id and self.fallback_turns.get(session_id) == relay:
+                self.fallback_turns.pop(session_id)
+                if relay[4] and completed is True and not (failed or interrupted):
+                    fallback.relay_ended(s, key, relay[2], relay[4], e.clock.now())
+                    if session and session.episode_id == relay[3]:
+                        s.cas_session(key, {'unanswered_count': session.unanswered_count},
+                                      unanswered_count=session.unanswered_count+1)
             # Clear only this engine's busy mark: a late end in a gateway that lost the profile
             # must not free a turn its successor is running.
             if session and session.busy_epoch in (None,'',e.epoch):

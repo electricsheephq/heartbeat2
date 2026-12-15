@@ -1,6 +1,10 @@
 """Refused gateway replies, from the final-output hook through the fallback chat."""
 from dataclasses import replace
+from datetime import datetime, timezone
+import hashlib
 import json
+import re
+import sys
 from types import SimpleNamespace as NS
 
 import pytest
@@ -18,6 +22,18 @@ REPLY = 'The synthetic build is now ready.\nHere is the second line.'
 HINT = '/pulse fallback here'
 
 
+@pytest.fixture(autouse=True)
+def gateway_origins(rig, monkeypatch):
+    """Only session origin metadata is needed, including for chats enrolled via a slash command."""
+    e = rig.engine
+    origins = {KEY: NS(platform=NS(value='telegram'), chat_type='dm', chat_id='unit',
+                       user_id='61', thread_id=None, chat_name='unit')}
+    e.ctx.runner.session_store = NS(lookup_by_session_key=origins.get)
+    e.ctx.runner._restored_source = lambda entry: entry
+    monkeypatch.setitem(sys.modules, 'gateway.config', NS(Platform=lambda value: NS(value=value)))
+    return origins
+
+
 def configure(e, key=DM, *, platform='telegram', direct=True):
     chat_id, thread = ('61', None) if direct else ('-10001234', '11')
     target = Session(key, platform, 'dm' if direct else 'group', chat_id, thread_id=thread)
@@ -26,7 +42,7 @@ def configure(e, key=DM, *, platform='telegram', direct=True):
     if not direct:
         e.store.set_meta('grant:' + scope, '{}')
     e.store.set_meta('fallback:' + platform, json.dumps(
-        dict(scope=scope, session_key=key, one_to_one=direct, at=e.clock.now())))
+        dict(scope=scope, session_key=key, one_to_one=direct, at=e.clock.now(), set_by='61', transport=None)))
     return target
 
 
@@ -102,7 +118,8 @@ def test_01_fallback_commands(rig):
     assert 'Only the owner' in rig.send('fallback here', mid=11, sender='62')
     assert 'Fallback: on' in rig.send('fallback here', mid=11)
     assert json.loads(e.store.get_meta('fallback:telegram')) == dict(
-        scope='telegram:-10001234:11', session_key=GROUP, one_to_one=False, at=e.clock.now())
+        scope='telegram:-10001234:11', session_key=GROUP, one_to_one=False, at=e.clock.now(),
+        set_by='61', transport=None)
     assert 'Fallback: on' in rig.send('fallback here', mid=12, platform='discord', **dm)
     assert e.store.get_meta('fallback:discord')
     assert 'Fallback: off' in rig.send('fallback off here', mid=13)
@@ -129,7 +146,7 @@ def test_02_normal_dm_posts_only_on_next_owner_message(rig, ledger):
 def test_02b_resume_multipart_without_repeating_after_reload(rig, ledger):
     e = rig.engine
     target = configure(e)
-    reply = 'A' * 2850 + '\n' + 'B' * 2750 + ' ' + 'C' * 3100
+    reply = 'A' * 1850 + '\n' + 'B' * 1750 + ' ' + 'C' * 2100
     posted = post_recorder(e, refusal={2})
     o = capture(e, rig, reply)
     refused(e, ledger, o)
@@ -145,7 +162,7 @@ def test_02b_resume_multipart_without_repeating_after_reload(rig, ledger):
         incoming(runner, rig, target, mid='92')
         assert posted[1] == posted[2]
         delivered = posted[:1] + posted[2:]
-        assert all(p.startswith(f'({i}/{len(delivered)}) ') and len(p) <= 3000
+        assert all(p.startswith(f'({i}/{len(delivered)}) ') and len(p) <= 2000
                    for i, p in enumerate(delivered, 1))
         assert ''.join(p.partition(') ')[2] for p in delivered) == reply
         assert not queue(runner)
@@ -259,7 +276,7 @@ def test_04_immediate_relay_obeys_target_limits(rig, ledger, express, outcome):
     if outcome != 'capped':
         text, key = e.ctx.calls[-1]
         assert key == DM and json.loads(text.rsplit('\n\n', 1)[1]) == REPLY
-    assert bool(queue(e)) is (outcome != 'accepted') and not posted
+    assert queue(e) and not posted
     assert e.daily(DM)['model_turns'] == int(outcome == 'accepted')
 
 
@@ -331,7 +348,7 @@ def test_06_refuses_ineligible_route_and_clears_the_capture(rig, ledger, route):
         key = KEY if route == 'same session' else 'agent:telegram:dm:unit-alt'
         e.store.upsert_session(Session(key, 'telegram', 'dm', 'unit'))
         e.store.set_meta('fallback:telegram', json.dumps(
-            dict(scope=key, session_key=key, one_to_one=True, at=e.clock.now())))
+            dict(scope=key, session_key=key, one_to_one=True, at=e.clock.now(), set_by='61', transport=None)))
     o = capture(e, rig, urgent=True)
     assert bool(e.store.get_meta('reply_copy:' + o.id)) is (route != 'other platform')
     refused(e, ledger, o)
@@ -389,3 +406,195 @@ def test_09_without_opt_in_keeps_step_1_accounting(rig, ledger):
     assert e.daily(KEY)['delivered'] == 1 and len(e.ctx.calls) == 1 and not posted
     rig.bind(None, key=KEY, chat='unit', chat_type='dm')
     assert HINT in rig.handler(f'why {o.wake_id}')  # The only user-visible addition without opt-in.
+
+
+@pytest.mark.parametrize('target_group', [False, True])
+def test_fix1_other_persons_dm_never_routes(rig, ledger, gateway_origins, target_group):
+    e = rig.engine
+    route = dict() if target_group else dict(thread=None, chat='61', chat_type='dm')
+    assert 'Fallback: on' in rig.send('fallback here', **route)
+    key = rig.env['KEY']
+    gateway_origins[KEY].user_id = '62'
+    o = capture(e, rig, urgent=True)
+    refused(e, ledger, o)
+    assert not queue(e, key) and len(e.ctx.calls) == 1
+    why = rig.handler(f'why {o.wake_id}')
+    assert 'delivered no' in why and HINT in why
+    assert not e.store.get_meta('reply_copy:' + o.id)
+
+
+def test_fix1_group_notice_uses_chat_name_without_dm_text(rig, ledger, gateway_origins):
+    e = rig.engine
+    target = configure(e)
+    posted = post_recorder(e)
+    source_key = 'agent:main:telegram:group:-15:19'
+    e.store.upsert_session(Session(source_key, 'telegram', 'group', '-15', thread_id='19'))
+    e.store.set_meta('grant:telegram:-15:19', '{}')
+    gateway_origins[source_key] = NS(platform=NS(value='telegram'), chat_type='group', chat_id='-15',
+                                    thread_id='19', chat_name='Build room', user_id='61')
+    wake = e.store.create_wake(replace(arm(e, next_due_at=None), id='group-wake', session_key=source_key,
+                                       chat_id='-15', chat_type='group', thread_id='19', title='Build check'))
+    o = seed(e, wake=wake)
+    e.store.set_meta('reply_copy:' + o.id, json.dumps(dict(text=REPLY, at=e.clock.now(), platform='telegram')))
+    insert(ledger, o, key=source_key)
+    advance(e)
+    assert not stored(e, o).delivered
+    incoming(e, rig, target)
+    assert posted == [f"A wake from Build room couldn't be delivered there: Build check. /pulse why {wake.id}"]
+
+
+@pytest.mark.parametrize('when', ['before_post', 'before_relay', 'after_enqueue'])
+def test_fix1_removed_setter_revokes_route_and_queue(rig, ledger, when):
+    e = rig.engine
+    assert 'Fallback: on' in rig.send('fallback here', thread=None, chat='61', chat_type='dm')
+    target = e.store.get_session(DM)
+    posted = post_recorder(e)
+    o = capture(e, rig, urgent=when != 'before_post')
+    if when == 'before_relay':
+        rig.sender = '62'
+    refused(e, ledger, o)
+    if when == 'before_post':
+        rig.sender = '62'
+        incoming(e, rig, target, sender='62')
+    if when == 'after_enqueue':
+        prompt, key = e.ctx.calls[-1]
+        assert key == DM
+        rig.sender = '62'
+        assert start_relay(e, rig, target, prompt) == {'action': 'block', 'message': '[SILENT]'}
+    assert not posted and not queue(e)
+    assert not e.store.get_meta('fallback:telegram')
+    assert not e.store.get_meta('reply_copy:' + o.id)
+    if when == 'before_relay':
+        assert len(e.ctx.calls) == 1
+
+
+def test_fix1_slack_off_watermark_rejects_an_older_set(rig):
+    route = dict(thread=None, chat='D123', chat_type='dm', platform='slack')
+    assert 'Fallback: on' in rig.send('fallback here', mid='1700000000.099999', **route)
+    assert 'Fallback: off' in rig.send('fallback off here', mid='1700000000.100001', **route)
+    assert 'new /pulse' in rig.send('fallback here', mid='1700000000.100000', **route)
+    assert not rig.engine.store.get_meta('fallback:slack')
+    assert 'Fallback: on' in rig.send('fallback here', mid='1700000000.100002', **route)
+
+
+def test_fix1_opaque_ids_use_the_gateway_event_time_after_off(rig):
+    route = dict(thread=None, chat='61', chat_type='dm', platform='signal')
+    earlier = datetime(2026, 12, 14, tzinfo=timezone.utc)
+    later = earlier.replace(day=15)
+    assert 'Fallback: off' in rig.send('fallback off here', mid='opaque-off', timestamp=later, **route)
+    assert 'new /pulse' in rig.send('fallback here', mid='opaque-old-set', timestamp=earlier, **route)
+    assert not rig.engine.store.get_meta('fallback:signal')
+    assert 'Fallback: on' in rig.send('fallback here', mid='opaque-new-set', timestamp=later.replace(day=16), **route)
+
+
+def test_fix1_telegram_private_topic_keeps_the_same_persons_reply_in_the_topic(rig, ledger):
+    e = rig.engine
+    key = KEY + ':17'
+    assert 'can receive wake replies' in rig.send('fallback here', key=key, thread='17', chat='unit', chat_type='dm')
+    target = e.store.get_session(key)
+    posted = post_recorder(e)
+    refused(e, ledger, capture(e, rig))
+    incoming(e, rig, target)
+    assert target.thread_id == '17' and posted == [REPLY] and not queue(e, key)
+
+
+def start_relay(e, rig, target, prompt, turn='relay'):
+    rig.bind(target.thread_id, key=target.session_key, chat=target.chat_id, chat_type=target.chat_type)
+    row = dict(role='user', display_kind='internal_notification', content=prompt)
+    return e.intake.pre_llm_call(session_id='relay', turn_id=turn, user_message=prompt,
+                                 platform=target.platform, conversation_history=[row])
+
+
+def relay_output(e, *, turn='relay', **result):
+    text = 'Alert ready.'
+    e.intake.transform_llm_output(response_text=text, session_id='relay', turn_id=turn)
+    e.intake.on_session_end(session_id='relay', turn_id=turn, **result)
+    return text
+
+
+@pytest.mark.parametrize('result', ['no_session', 'interrupted', 'failed', 'send_refused', 'delivered'])
+def test_fix1_relay_clears_only_after_delivery(rig, ledger, result):
+    e = rig.engine
+    assert 'Fallback: on' in rig.send('fallback here', thread=None, chat='61', chat_type='dm')
+    target = e.store.get_session(DM)
+    assert e.ctx.runner.session_store.lookup_by_session_key(DM) is None
+    posted = post_recorder(e)
+    o = capture(e, rig, urgent=True)
+    refused(e, ledger, o)
+    assert queue(e) and e.store.get_meta('reply_copy:' + o.id)
+    assert e.ctx.calls[-1][1] == DM  # Hermes can accept and then drop the scheduled injection.
+    if result != 'no_session':
+        assert start_relay(e, rig, target, e.ctx.calls[-1][0]) is None
+        text = relay_output(e, completed=result not in {'failed', 'interrupted'},
+                            failed=result == 'failed', interrupted=result == 'interrupted')
+        assert queue(e) and e.store.get_meta('reply_copy:' + o.id)
+        if result in {'send_refused', 'delivered'}:
+            oid = hashlib.sha256(f'{DM}||{text}'.encode()).hexdigest()[:24]
+            row = replace(o, ended_at=e.clock.now())
+            insert(ledger, row, key=DM, oid=oid, state='delivered' if result == 'delivered' else 'failed')
+            advance(e, 61)
+    incoming(e, rig, target)
+    assert posted == ([] if result == 'delivered' else [REPLY])
+    assert not queue(e) and not e.store.get_meta('reply_copy:' + o.id)
+
+
+def test_fix1_telegram_escaped_part_is_atomic_and_resumes(rig, ledger):
+    e = rig.engine
+    target = configure(e)
+    reply = '!' * 5000
+    attempts, sent = [], []
+
+    def post(text):
+        attempts.append(text)
+        escaped = re.sub(r'([_\*\[\]()~`>#\+\-=|{}.!\\])', r'\\\1', text)
+        assert len(text) <= 2000 and len(escaped.encode('utf-16-le')) // 2 <= 4096
+        if len(attempts) == 2:
+            return NS(ok=False)
+        sent.append(text.partition(') ')[2])
+        return NS(ok=True)
+
+    e.ctx.post_message = post
+    refused(e, ledger, capture(e, rig, reply))
+    incoming(e, rig, target)
+    assert len(attempts) == 2 and queue(e)[0]['next'] == 1
+    incoming(e, rig, target, mid='92')
+    assert attempts[1] == attempts[2] and ''.join(sent) == reply and not queue(e)
+
+
+@pytest.mark.parametrize('limit', ['unanswered', 'spacing'])
+def test_fix1_queued_relays_recheck_target_limits_at_admission(rig, ledger, gateway_origins, limit):
+    e = rig.engine
+    target = configure(e)
+    e.policy = replace(e.policy, max_unanswered=1 if limit == 'unanswered' else 5, wake_spacing_minutes=0)
+    other = 'agent:main:telegram:dm:other'
+    e.store.upsert_session(Session(other, 'telegram', 'dm', 'other'))
+    gateway_origins[other] = NS(platform=NS(value='telegram'), chat_type='dm', chat_id='other',
+                               thread_id=None, user_id='61')
+    first = seed(e, wake=arm(e, urgent=True, next_due_at=None))
+    wake = e.store.create_wake(replace(arm(e, urgent=True, next_due_at=None), id='other-wake',
+                                       session_key=other, chat_id='other'))
+    second = seed(e, wake=wake)
+    insert(ledger, first)
+    insert(ledger, second, key=other)
+    advance(e)
+    assert len(e.ctx.calls) == 2
+    prompt1, prompt2 = (call[0] for call in e.ctx.calls)
+    if limit == 'spacing':
+        e.clock.advance(1)
+        e.policy = replace(e.policy, wake_spacing_minutes=10)
+    assert start_relay(e, rig, target, prompt1) is None
+    relay_output(e, completed=True)
+    assert e.store.get_session(DM).unanswered_count == 1
+    assert start_relay(e, rig, target, prompt2, 'second') == {'action': 'block', 'message': '[SILENT]'}
+    assert any(item['occ'] == second.id for item in queue(e))
+
+
+@pytest.mark.parametrize('surface', ['status', 'why'])
+def test_fix1_hint_is_shown_once_in_each_command(rig, ledger, surface):
+    e = rig.engine
+    o = seed(e)
+    refused(e, ledger, o)
+    rig.bind(None, key=KEY, chat='unit', chat_type='dm')
+    command = surface if surface == 'status' else f'why {o.wake_id}'
+    assert HINT in rig.handler(command)
+    assert HINT not in rig.handler(command)

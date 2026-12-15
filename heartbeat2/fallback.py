@@ -1,9 +1,12 @@
 """Owner-authorized alternate delivery for a refused gateway wake reply."""
+from decimal import Decimal
 import hashlib
 import hmac
 import json
+import re
+from types import SimpleNamespace
 
-from .grants import grant_scope, observed_thread, owner_policy, thread_unknown
+from .grants import dm_only_refuses, grant_scope, observed_thread, owner_policy, thread_unknown
 from .model import Session
 from .policy import MESSAGING_PLATFORMS, is_direct_chat, owner_requested
 from .store import hermes_call
@@ -28,9 +31,9 @@ def _save(store, key, value):
         store.connection.execute('DELETE FROM meta WHERE key=?', (key,))
 
 
-def _seen(store, key, mid, floor=0):
-    if mid.isascii() and mid.isdecimal():
-        if int(mid) <= max(floor, int(store.get_meta(key) or 0)):
+def _seen(store, key, mid, floor=0, *, slack=False):
+    if re.fullmatch(r'[0-9]+(?:\.[0-9]+)?' if slack else r'[0-9]+', mid):
+        if Decimal(mid) <= max(floor, Decimal(store.get_meta(key) or '0')):
             return True
         store.set_meta(key, mid)
     else:
@@ -57,37 +60,82 @@ def revoke(store, platform, scope):
         _clear(store, platform, config)
 
 
-def configure(engine, action, source, scope, key, revoked_message):
+def _transport(source):
+    return getattr(getattr(source, '_identity', None), 'transport_profile', getattr(source, 'profile', None))
+
+
+def _direct(platform, chat_type, chat_id, thread):
+    # Hermes routes a Telegram private topic to a thread within the same private chat.
+    return is_direct_chat(platform, chat_type, chat_id) and (not thread or platform == 'telegram')
+
+
+def configure(engine, action, source, scope, key, revoked_message, timestamp):
     store = engine.store
     platform = source.platform.value
     if store.backend or platform not in MESSAGING_PLATFORMS:
         return 'Fallback needs a messaging gateway chat.'
     route_key = ROUTE + platform
     old = _read(store, route_key)
-    if _seen(store, 'fallback_message:' + scope, source.message_id, revoked_message):
+    floor_key = 'fallback_off:' + platform
+    floor = _read(store, floor_key)
+    if ((timestamp is not None and timestamp < floor.get('at', timestamp))
+            or _seen(store, 'fallback_message:' + scope, source.message_id, revoked_message,
+                     slack=platform == 'slack')):
         return 'This command has already been handled or predates the last revoke. Send a new /pulse command.'
     off = action == 'fallback off'
     if off and old and old['session_key'] != key:
         return 'Use /pulse fallback off here in the current fallback chat.'
-    direct = is_direct_chat(platform, source.chat_type, source.chat_id)
-    changed = not old or old['session_key'] != key or old['one_to_one'] != direct
+    direct = _direct(platform, source.chat_type, source.chat_id, source.thread_id)
+    setter, transport = source.user_id, _transport(source)
+    changed = (not old or old['session_key'] != key or old['one_to_one'] != direct
+               or old.get('set_by') != setter or old.get('transport') != transport)
     if old and (off or changed):
         _clear(store, platform, old)
     if off:
+        if timestamp is not None:
+            _save(store, floor_key, dict(at=timestamp))
         return 'Fallback: off here.'
     thread = observed_thread(platform, source.chat_type, source.thread_id)
     store.upsert_session(Session(key, platform, source.chat_type, source.chat_id, thread_id=thread))
     if scope != key:
         store.backfill_grant_threads(scope, key, thread)
     if changed:
-        _save(store, route_key, dict(scope=scope, session_key=key, one_to_one=direct, at=engine.clock.now()))
+        _save(store, route_key, dict(scope=scope, session_key=key, one_to_one=direct,
+                                    set_by=setter, transport=transport, at=engine.clock.now()))
     return 'Fallback: on here. ' + ('This chat can receive wake replies.' if direct else 'This chat receives notices only.')
 
 
-def capture(store, session, occurrence, text, now):
-    if (text.strip() and not store.backend and session.platform in MESSAGING_PLATFORMS
-            and store.get_meta(ROUTE + session.platform)):
-        _save(store, REPLY_COPY + occurrence.id, dict(text=text, at=now, platform=session.platform))
+def _runner(engine):
+    injector = getattr(engine.ctx._manager, '_gateway_message_injector', None)
+    return injector[0] if injector else None
+
+
+def _origin(engine, session):
+    runner = _runner(engine)
+    sessions = getattr(runner, 'session_store', None)
+    entry = sessions.lookup_by_session_key(session.session_key) if sessions is not None else None
+    source = runner._restored_source(entry) if entry is not None else None
+    if source and (source.platform.value, source.chat_type, source.chat_id) == (
+            session.platform, session.chat_type, session.chat_id):
+        if thread_unknown(session.thread_id) or (source.thread_id or '') == (session.thread_id or ''):
+            return source
+    return None
+
+
+def _same_sender(config, origin):
+    return bool(origin and config.get('set_by') and origin.user_id == config['set_by'])
+
+
+def capture(engine, session, occurrence, text, now):
+    store = engine.store
+    if not text.strip() or store.backend or session.platform not in MESSAGING_PLATFORMS:
+        return
+    config = _read(store, ROUTE + session.platform)
+    if config.get('one_to_one') and is_direct_chat(session.platform, session.chat_type, session.chat_id):
+        origin = _origin(engine, session)
+        if _same_sender(config, origin) and not origin.thread_id:
+            _save(store, REPLY_COPY + occurrence.id, dict(text=text, at=now, platform=session.platform,
+                                                        set_by=config['set_by']))
 
 
 def forget(store, occurrence_id):
@@ -100,6 +148,8 @@ def expire(store, now):
     with store.atomic():
         store.connection.execute(
             "DELETE FROM meta WHERE key GLOB 'reply_copy:*' AND json_extract(value,'$.at')<=?", (now - COPY_SECONDS,))
+        store.connection.execute("""DELETE FROM meta WHERE key GLOB 'fallback_hint:*'
+            AND NOT EXISTS (SELECT 1 FROM sessions WHERE session_key=substr(meta.key,15))""")
 
 
 def _target(store, config, platform):
@@ -111,34 +161,76 @@ def _target(store, config, platform):
     return None
 
 
-def _notice(source, wake):
-    chat = ' '.join(source.chat_id.split())[:100] or 'another chat'
+def authorized_target(engine, platform, *, gateway=None, source=None):
+    """Under the fallback lock: recheck the setter against the receiving bot's live policy."""
+    store = engine.store
+    config = _read(store, ROUTE + platform)
+    target = _target(store, config, platform)
+    if not target:
+        return config, None
+    try:
+        if source is None:
+            from gateway.config import Platform
+            gateway = _runner(engine)
+            transport = config.get('transport')
+            homes = getattr(gateway, '_served_profile_homes', None) or {}
+            source = SimpleNamespace(platform=Platform(platform), chat_type=target.chat_type,
+                                     profile=transport, _authorization_profile_home=homes.get(transport))
+        policy = owner_policy(gateway, source)
+        if _transport(source) != config.get('transport'):
+            return config, None
+        if config.get('set_by') and policy.enabled and policy.is_admin(config['set_by']):
+            return config, target
+    except Exception:
+        return config, None  # Temporarily unavailable policy cannot authorize a send.
+    with store.atomic():
+        _clear(store, platform, config)
+    return {}, None
+
+
+def _notice(origin, wake):
+    name = getattr(origin, 'chat_name', None) or 'another chat'
+    chat = ' '.join(name.split())[:100] or 'another chat'
     title = ' '.join((wake.title or 'Wake').split())[:100] or 'Wake'
     return f"A wake from {chat} couldn't be delivered there: {title}. /pulse why {wake.id}"
 
 
 def hint(store, session, wake_id=None):
-    if not store.get_meta(ROUTE + session.platform):
-        first = store.get_meta('fallback_hint:' + session.session_key)
-        if first and (wake_id is None or first == wake_id):
+    key = 'fallback_hint:' + session.session_key
+    if not store.get_meta(key):
+        return ''
+    surface = 'status' if wake_id is None else 'why'
+    with store.atomic():
+        first = store.get_meta(key)
+        record = json.loads(first) if first and first.startswith('{') else {'wake': first, 'shown': []}
+        if record['wake'] and surface not in record['shown'] and (wake_id is None or record['wake'] == wake_id):
+            record['shown'].append(surface)
+            _save(store, key, record)
             return HINT
     return ''
 
 
-def queue_refusal(store, source, wake, occurrence, now):
+def queue_refusal(engine, source, wake, occurrence, now):
+    store = engine.store
     config = _read(store, ROUTE + source.platform)
-    if not config and not store.get_meta('fallback_hint:' + source.session_key):
-        store.set_meta('fallback_hint:' + source.session_key, wake.id)
     target = _target(store, config, source.platform)
+    origin = _origin(engine, source) if target else None
+    same_sender = _same_sender(config, origin)
+    thread = origin.thread_id if origin else source.thread_id
     if (not target or target.session_key == source.session_key or target.chat_id == source.chat_id and (
-            target.thread_id == source.thread_id or thread_unknown(target.thread_id) or thread_unknown(source.thread_id))):
+            (target.thread_id or '') == (thread or '') or not origin and thread_unknown(thread))
+            or source.chat_type == 'dm' and not same_sender
+            or dm_only_refuses(store, engine.policy, source)):
+        stamp = 'fallback_hint:' + source.session_key
+        if not store.get_meta(stamp):
+            store.set_meta(stamp, wake.id)
         forget(store, occurrence.id)
         return None
-    if not config['one_to_one'] or not is_direct_chat(target.platform, target.chat_type, target.chat_id):
+    if not config['one_to_one'] or not same_sender or thread or source.chat_type != 'dm':
         forget(store, occurrence.id)
     key = PENDING + target.session_key
     items = _read(store, key, '[]')
-    items.append(dict(occ=occurrence.id, wake=wake.id, notice=_notice(source, wake), next=0, at=now))
+    items.append(dict(occ=occurrence.id, wake=wake.id, notice=_notice(origin, wake), next=0, at=now))
     if len(items) > 5:
         dropped = items.pop(0)
         forget(store, dropped['occ'])
@@ -170,9 +262,9 @@ def _remove(store, key, items, index):
 
 
 def _body(engine, config, target, item):
-    if config['one_to_one'] and is_direct_chat(target.platform, target.chat_type, target.chat_id):
+    if config['one_to_one'] and _direct(target.platform, target.chat_type, target.chat_id, target.thread_id):
         copy = _read(engine.store, REPLY_COPY + item['occ'])
-        if copy and engine.clock.now() < copy['at'] + COPY_SECONDS:
+        if copy.get('set_by') == config['set_by'] and engine.clock.now() < copy['at'] + COPY_SECONDS:
             return copy['text']
     return ''
 
@@ -184,12 +276,11 @@ def relay(engine, target, wake, occurrence_id):
     expected = target.session_key
     key = PENDING + expected
     with store.fallback_lock:
-        config = _read(store, ROUTE + target.platform)
-        target = _target(store, config, target.platform)
+        config, target = authorized_target(engine, target.platform)
         if not target or target.session_key != expected:
             return
         items = _read(store, key, '[]')
-        for index, item in enumerate(items):
+        for item in items:
             if item['occ'] == occurrence_id:
                 if item['next']:
                     return
@@ -202,8 +293,81 @@ def relay(engine, target, wake, occurrence_id):
                     prompt += '\n\n' + json.dumps(body, ensure_ascii=False)
                 if engine.inject_fallback(target, wake, prompt):
                     with store.atomic():
-                        _remove(store, key, items, index)
+                        item['relay_at'] = engine.clock.now()
+                        _save(store, key, items)
                 return
+
+
+def admit_relay(engine, session, occurrence_id, active):
+    store = engine.store
+    key = PENDING + session.session_key
+    with store.atomic():
+        _, target = authorized_target(engine, session.platform)
+        if not target or target.session_key != session.session_key or not engine.session_can_receive(target):
+            return None
+        items = _read(store, key, '[]')
+        for item in items:
+            if (item['occ'] != occurrence_id or 'relay_at' not in item or item.get('relay_started')
+                    or item['next'] or occurrence_id in store.fallback_posts):
+                continue
+            wake = store.get_wake(item['wake'])
+            now = engine.clock.now()
+            last = target.last_wake_turn_at
+            if (not wake or engine.policy.unanswered_gate(wake, target.unanswered_count)
+                    or last is not None and last > item['relay_at']
+                    and now - last < engine.policy.wake_spacing_minutes * 60
+                    or any(relay[1].session_key == target.session_key for relay in active.values())):
+                return None
+            item['relay_started'] = True
+            _save(store, key, items)
+            store.cas_session(target.session_key, {'last_wake_turn_at': last}, last_wake_turn_at=now)
+            return wake
+    return None
+
+
+def relay_digest(key, text):
+    # Hermes uses an empty inbound message reference for standalone plugin injections.
+    return hashlib.sha256(f'{key}||{text}'.encode('utf-8', 'replace')).hexdigest()[:24]
+
+
+def relay_ended(store, key, occurrence_id, digest, now):
+    key = PENDING + key
+    items = _read(store, key, '[]')
+    for item in items:
+        if item['occ'] == occurrence_id:
+            item['relay_delivery'] = [now, digest]
+            _save(store, key, items)
+            break
+
+
+def _relay_status(engine, key, item):
+    from . import delivery
+
+    ended, digest = item['relay_delivery']
+    if engine.clock.now() > ended + COPY_SECONDS:
+        return ''
+    rows = delivery._read_ledger(engine, [(None, None, None, key, ended, None)])
+    for obligation, state, _ in rows[0] if rows else ():
+        if obligation == digest:
+            return state
+    return 'pending' if engine.clock.now() <= ended + delivery.WINDOW_S else ''
+
+
+def settle_relays(engine):
+    store = engine.store
+    if not store.fallback_lock.acquire(blocking=False):
+        return
+    try:
+        for key in store.session_meta_keys(PENDING):
+            stamp = PENDING + key
+            items = _read(store, stamp, '[]')
+            for index in reversed(range(len(items))):
+                item = items[index]
+                if 'relay_delivery' in item and _relay_status(engine, key, item) == 'delivered':
+                    with store.atomic():
+                        _remove(store, stamp, items, index)
+    finally:
+        store.fallback_lock.release()
 
 
 def _relay_signature(secret, key, occurrence_id):
@@ -241,37 +405,22 @@ def observe_owner(store, key, platform, event, gateway):
     if (not mid or not sender or gateway is None or getattr(source, 'internal', False)
             or getattr(getattr(event, 'raw_message', None), 'sender_chat', None) is not None):
         return None
-    try:
-        policy = owner_policy(gateway, source)
-        if policy.enabled and policy.is_admin(sender):
-            return str(mid), str(sender), store.clock.now()
-    except Exception:
-        pass  # A sender we cannot prove must not receive the fallback.
+    return str(mid), str(sender), store.clock.now(), gateway, source
 
 
 def _parts(text, platform):
-    # Reserve room for the label. Discord has a lower ceiling; Telegram measures in UTF-16.
-    limit = 2000 if platform == 'discord' else 3000
-    units = 4096 if platform == 'telegram' else limit
-
-    def fit(value, chars, budget):
-        size = 0
-        for index, char in enumerate(value[:chars]):
-            size += 2 if platform == 'telegram' and ord(char) > 0xffff else 1
-            if size > budget:
-                return index
-        return min(chars, len(value))
-
-    if fit(text, limit, units) == len(text):
+    # Telegram's MarkdownV2 escaping and UTF-16 encoding each cost at most two units per character.
+    limit = 2000 if platform in {'discord', 'telegram'} else 3000
+    if len(text) <= limit:
         return [text]
     parts = []
     for _ in range(8):
-        end = fit(text, limit - 6, units - 6)
-        if end == len(text):
+        end = limit - 6
+        if end >= len(text):
             parts.append(text)
             break
         if len(parts) == 7:
-            end = fit(text, limit - 6 - len(CUT), units - 6 - len(CUT))
+            end -= len(CUT)
             parts.append(text[:end] + CUT)
             break
         start = max(0, end - 500)
@@ -334,7 +483,7 @@ def post_pending(engine, identity, proof, row):
 
     store = engine.store
     key = PENDING + identity.session_key
-    mid, sender, at = proof
+    mid, sender, at, gateway, source = proof
     if (str(row.get('platform_message_id', '')) != mid or row.get('role') != 'user' or row.get('display_kind')
             or session_env('HERMES_SESSION_KEY') != identity.session_key
             or session_env('HERMES_SESSION_PLATFORM') != identity.platform
@@ -347,9 +496,9 @@ def post_pending(engine, identity, proof, row):
     if not callable(post):
         return
     with store.fallback_lock:
-        config = _read(store, ROUTE + identity.platform)
-        target = _target(store, config, identity.platform)
-        if not target or target.session_key != identity.session_key or not engine.session_can_receive(target):
+        config, target = authorized_target(engine, identity.platform, gateway=gateway, source=source)
+        if (not target or config['set_by'] != sender or target.session_key != identity.session_key
+                or not engine.session_can_receive(target)):
             return
         items = _read(store, key, '[]')
         if not items or items[0]['at'] > at:
@@ -359,6 +508,14 @@ def post_pending(engine, identity, proof, row):
                 return
         while items and items[0]['at'] <= at:
             item = items[0]
+            if 'relay_delivery' in item:
+                state = _relay_status(engine, target.session_key, item)
+                if state == 'delivered':
+                    with store.atomic():
+                        _remove(store, key, items, 0)
+                    continue
+                if state in {'pending', 'attempting'}:
+                    return
             overflow = item.get('overflow')
             if overflow:
                 text = f"Older fallback replies skipped ({overflow['count']}). /pulse why {overflow['wake']}"

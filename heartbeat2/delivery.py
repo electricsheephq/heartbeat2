@@ -77,7 +77,8 @@ def _ambiguous(store, session, occurrence):
         (key, start, end, key, start, end, occurrence.wake_id, occurrence.dedupe_key)).fetchone()
 
 
-def _settle(store, candidate, obligation, now):
+def _settle(engine, candidate, obligation, now):
+    store = engine.store
     _, wid, dedupe, key, ended, delivered = candidate
     obligation_id, state, error = obligation
     if not delivered and state != 'delivered':
@@ -113,10 +114,11 @@ def _settle(store, candidate, obligation, now):
             uncounted = bool(silent and session.unanswered_count)
             receipt = {'at': now, 'reason': _reason(state, error), 'uncounted': uncounted}
             wake = store.get_wake(wid)
-            target = fallback.queue_refusal(store, session, wake, o, now)
+            target = fallback.queue_refusal(engine, session, wake, o, now)
             if target:
                 receipt['fallback'] = target.session_key
-                receipt['fallback_at'] = json.loads(store.get_meta(fallback.ROUTE + target.platform))['at']
+                config = json.loads(store.get_meta(fallback.ROUTE + target.platform))
+                receipt.update(fallback_at=config['at'], fallback_set_by=config.get('set_by'))
             store.set_meta(UNDELIVERED+o.id, json.dumps(receipt))
             if uncounted:
                 store.cas_session(key, {'unanswered_count': session.unanswered_count},
@@ -132,19 +134,10 @@ def fallback_reason(store, session, wake):
         return ''
     for o in reversed(store.list_occurrences(wake.id, state='done')):
         receipt = json.loads(store.get_meta(UNDELIVERED + o.id) or '{}')
-        if receipt.get('fallback') == session.session_key:
+        if (receipt.get('fallback') == session.session_key and receipt.get('fallback_at') == config['at']
+                and receipt.get('fallback_set_by') == config.get('set_by')):
             return f"{wake.id}: The original chat could not receive this wake ({receipt['reason']})."
     return ''
-
-
-def relay_wake(engine, session, occurrence_id):
-    store = engine.store
-    receipt = json.loads(store.get_meta(UNDELIVERED + occurrence_id) or '{}')
-    config = json.loads(store.get_meta(fallback.ROUTE + session.platform) or '{}')
-    if (receipt.get('fallback') == config.get('session_key') == session.session_key
-            and receipt.get('fallback_at') == config.get('at') and engine.session_can_receive(session)):
-        return store.get_wake(occurrence_id.partition('/')[0])
-    return None
 
 
 def reconcile(engine):
@@ -155,6 +148,7 @@ def reconcile(engine):
     engine._next_delivery_check = mono + 60
     now = engine.clock.now()
     fallback.expire(store, now)
+    fallback.settle_relays(engine)
     candidates = _candidates(store, now, engine._delivery_cursor)
     if not candidates:
         return
@@ -165,6 +159,6 @@ def reconcile(engine):
         _, state, error = rows[0]
         if state in {'abandoned', 'delivered'} or (state == 'failed' and not (error or '').lower().startswith(WAITING)):
             with store.fallback_lock:
-                routed = _settle(store, candidate, rows[0], now)
+                routed = _settle(engine, candidate, rows[0], now)
             if routed:
                 fallback.relay(engine, *routed)

@@ -497,7 +497,8 @@ def _grant_command(runtime, action, proof, source):
         if action in FALLBACK_ACTIONS:
             session_key = session_env('HERMES_SESSION_KEY')
             if not session_key or session_key == 'default': return 'Error: /pulse needs the invoking gateway session.'
-            return fallback.configure(engine, action, source, scope, session_key, receipt.get('message_id', 0))
+            return fallback.configure(engine, action, source, scope, session_key, receipt.get('message_id', 0),
+                                      proof.timestamp)
         if action in PRIVATE_ACTIONS: return _private_command(store, scope, action, mid, receipt, group)
         if mid <= receipt.get('message_id', 0):
             return 'This command predates the last revoke. Send a new /pulse command.'

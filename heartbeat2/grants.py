@@ -107,6 +107,7 @@ class Invocation:
     args: str
     source: object
     gateway: object
+    timestamp: float | None = None
 
 
 def capture_invocation(profile, event, gateway):
@@ -154,7 +155,9 @@ def capture_invocation(profile, event, gateway):
         # dispatch. Match the rewritten args as well as the bound route so that
         # a later event sharing the task and message ID cannot use its proof.
         args += ' ' + uuid.uuid4().hex
-        _invocation.set(Invocation(weakref.ref(task), profile, action, args, source, gateway))
+        date = getattr(event, 'timestamp', None)
+        timestamp = date.timestamp() if action in FALLBACK_ACTIONS and date is not None else None
+        _invocation.set(Invocation(weakref.ref(task), profile, action, args, source, gateway, timestamp))
     # This also restores the space older adapters removed with an own-bot suffix.
     return {'action': 'rewrite', 'text': f'/pulse {args}'}
 

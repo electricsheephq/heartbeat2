@@ -151,13 +151,19 @@ is your conversation's context size. `/pulse ledger` and `/pulse status` show
 warm/cold wake counts and estimated cost when priced, or in/cached/written/out
 tokens, to track the running cost. These estimates are not a monetary bill.
 
-When the owner sets a fallback chat, `pulse.db` keeps a plaintext copy of
-notifying wake replies on that platform for up to 24 hours. HeartBeat removes
-the copy after confirmed original delivery, after fallback use, or when the
-owner clears or replaces the fallback. Only a proven one-to-one fallback can
-receive the reply. A group or topic receives a notice with the source chat
-and wake title. A reply injected into a DM for an urgent relay can enter that
-chat's normal Hermes history.
+HeartBeat records the Hermes admin who set each platform's fallback and
+rechecks their admin membership before posting or relaying. A revoked admin's
+route, queue and reply copies are cleared. `pulse.db` keeps plaintext copies
+of eligible one-to-one replies from that admin's own chats for up to 24 hours.
+Full replies can go to the setter's proven one-to-one DM, including a Telegram
+private topic in that DM. Refusals from allowed groups and topics and notices
+sent to groups carry the source chat name and wake title. Other people's DMs
+stay in their own wake history.
+
+HeartBeat removes the copy after confirmed original delivery, a confirmed
+fallback delivery, expiry, or clearing or replacing the fallback. An accepted
+injection keeps the item pending until delivery is confirmed. Text injected
+for an urgent relay can enter the destination DM's normal Hermes history.
 
 External payloads are fenced as untrusted data and bounded; this reduces prompt
 confusion, but cannot guarantee that a full model turn follows every instruction.
