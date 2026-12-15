@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.6.3 — 2026-12-15
+
+- **A wake reply that Hermes couldn't deliver can reach you in another chat.** Since 0.6.2 HeartBeat knows when Hermes gave up delivering a wake's reply. Now an admin can name a fallback chat for those replies:
+  - Send `/pulse fallback here` in the chat you want: a one-to-one chat on the same messaging platform, a Slack group DM, or a Telegram group or topic where you already used `/pulse allow here`. It needs Hermes v1.0.2 or later and the same admin check as `/pulse allow here`, rechecked before each batch of posts. `/pulse fallback off here` removes it. Nothing changes until one is set.
+  - There is one fallback per platform. Setting a new one, yours or another admin's, replaces it and drops what was waiting.
+  - The admin who set it gets the full reply only from their own one-to-one wakes, and only if the fallback is itself a one-to-one chat. A refusal in a group or topic where HeartBeat may speak sends a notice with just the chat name and the wake title. Wakes from other people's one-to-one chats never go there. A group or topic fallback only gets notices.
+  - HeartBeat posts on that admin's next message in the fallback chat (an ordinary message, not a `/pulse` command), with no model turn. Urgent wakes and wakes the owner asked for wait too; an immediate relay is planned (#348).
+  - Waiting posts follow the fallback chat's quiet hours (urgent wakes go through only when `quiet_hours_urgent` is on) and its daily message limit; each reply or notice counts once. Long replies arrive in up to 8 labelled parts, and anything longer is cut.
+  - The first time a chat's reply is refused and can't go to a fallback, that chat's `/pulse status` and `/pulse why <id>` each say once how to set one.
+  - Held reports whose carrier message was refused take the same path (#340).
+  - While a one-to-one fallback is set, pulse.db keeps a plaintext copy of that admin's eligible one-to-one wake replies until HeartBeat has settled their delivery, so a refused one can be posted later (details in SECURITY.md). After 24 hours a waiting reply is posted as a notice only, and the next cleanup deletes the copy. HeartBeat still never reads the message text in Hermes' delivery record.
+  - Known limits: a wake from a Telegram private-chat topic or a Slack DM (which Hermes threads by default) sends a notice instead of the full reply; as in 0.6.2, if another turn starts within a minute of the wake, HeartBeat can't tell whether it was refused and nothing is queued; a part interrupted by a gateway stop can be posted again; a Markdown table that Telegram splits can repeat one piece if the next piece fails; with more than 5 waiting for one chat, the oldest drop out and the next post says how many; a reply that started posting finishes that delivery attempt even if quiet hours begin meanwhile.
+
+  (#297, #340; PR #346)
+- Rolling back to 0.6.2 needs no database step. 0.6.2 ignores the fallback setting and its queue, so waiting replies are not posted, and reply copies stay in pulse.db until a later version's cleanup removes them.
+
 ## 0.6.2 — 2026-12-14
 
 - **A group or topic is private only on the owner's word that nobody else is in it.** No check inside HeartBeat can keep private text out of a group where others write: Hermes drops, buffers or queues some messages before a plugin sees them, and a member who only reads is invisible.
