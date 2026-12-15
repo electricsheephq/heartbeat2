@@ -78,7 +78,11 @@ def _ambiguous(store, session, occurrence):
 
 
 def _refused(state, error):
-    return state == 'abandoned' or (state == 'failed' and not (error or '').lower().startswith(WAITING))
+    # Hermes's relay reconnect sweep matches the disconnect error exactly.
+    return state == 'abandoned' or (
+        state == 'failed' and error != 'relay transport not connected'
+        and not (error or '').lower().startswith(WAITING)
+    )
 
 
 def _settle(engine, candidate, obligation, now):

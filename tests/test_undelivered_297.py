@@ -482,6 +482,42 @@ def test_a_reply_hermes_will_resend_itself_is_not_called_refused(engine, ledger,
     assert receipt(engine, o)['reason'] == 'Hermes gave up after several tries'
 
 
+@pytest.mark.parametrize(('state', 'final_error', 'reason'), [
+    ('abandoned', 'relay transport not connected', 'Hermes gave up after several tries'),
+    ('failed', 'relay transport closed', 'the platform refused it'),
+    ('failed', 'relay transport not connected: details', 'the platform refused it'),
+], ids=['abandoned', 'closed', 'non-exact'])
+def test_relay_disconnect_waits_for_hermes_before_refusing(engine, ledger, monkeypatch, state, final_error, reason):
+    e = engine
+    target = 'agent:telegram:dm:61'
+    e.store.upsert_session(Session(target, 'telegram', 'dm', '61'))
+    e.store.set_meta('fallback:telegram', json.dumps(dict(scope=target, session_key=target, one_to_one=True,
+                                                         at=e.clock.now(), set_by='61', transport=None)))
+    origin = SimpleNamespace(platform=SimpleNamespace(value='telegram'), chat_type='dm', chat_id='unit',
+                             user_id='61', thread_id=None)
+    e.ctx.runner.session_store = SimpleNamespace(lookup_by_session_key={KEY: origin}.get)
+    e.ctx.runner._restored_source = lambda entry: entry
+
+    o = wake_reply(e)
+    assert e.store.get_session(KEY).unanswered_count == 1
+    insert(ledger, o, error='relay transport not connected')
+    advance(e)
+    why = command(e, monkeypatch, f'why {o.wake_id}')
+    assert {
+        'reported_refused': 'delivered no' in why,
+        'unanswered': e.store.get_session(KEY).unanswered_count,
+        'fallback_queued': bool(e.store.get_meta('fallback_pending:' + target)),
+    } == {'reported_refused': False, 'unanswered': 1, 'fallback_queued': False}
+
+    with closing(sqlite3.connect(ledger)) as db, db:
+        db.execute('UPDATE delivery_obligations SET state=?, last_error=? WHERE obligation_id=?',
+                   (state, final_error, o.id))
+    advance(e, 60)
+    assert f'delivered no ({reason})' in command(e, monkeypatch, f'why {o.wake_id}')
+    assert e.store.get_session(KEY).unanswered_count == 0
+    assert [item['occ'] for item in json.loads(e.store.get_meta('fallback_pending:' + target))] == [o.id]
+
+
 def test_a_failed_check_never_costs_a_tick(engine, ledger, monkeypatch, caplog):
     def locked(_):
         raise sqlite3.OperationalError('database is locked')
