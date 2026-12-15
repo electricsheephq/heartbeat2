@@ -240,7 +240,7 @@ OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown
                             'recovered:', 'report_shown:', 'spend:',
                             'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX,
                             FIRST_ACCEPTED_PREFIX, OWNER_HOLDS_PREFIX, LONG_WAIT_PREFIX,
-                            'delivery_obligation:', 'undelivered:')
+                            'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'last_gc_at', 'last_error',
                          'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
@@ -259,6 +259,9 @@ class Store:
             self._lock, self.turn_state = gateway_turn_state(self.path)
         # Group scopes whose private mark must not count, even if turning it off failed. Survives a plugin reload.
         self.private_closing = set() if backend else vars(self.turn_state).setdefault('private_closing', set())
+        fallback_state = {} if backend else vars(self.turn_state).setdefault('fallback_state', {})
+        self.fallback_lock = fallback_state.setdefault('lock', threading.Lock())
+        self.fallback_posts = fallback_state.setdefault('posts', {})
         self._savepoint = 0
         self.notify_reservation = None
         self._after_commit = []
@@ -675,6 +678,10 @@ class Store:
         # A send that crosses midnight is charged on completion, so reserve its slot on the current day too.
         if self.notice_reserved(key):
             totals['delivered'] += 1
+        relays = json.loads(self.get_meta('fallback_relays:' + key) or '{}') if not self.backend else {}
+        if relays.get('day') == day:
+            for name in totals:
+                totals[name] += relays['count']
         return totals
 
     def agent_cost_today(self, key, timezone):

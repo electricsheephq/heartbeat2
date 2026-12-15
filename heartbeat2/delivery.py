@@ -5,6 +5,7 @@ from pathlib import Path
 import sqlite3
 
 from .policy import MESSAGING_PLATFORMS
+from . import fallback
 
 UNDELIVERED = 'undelivered:'
 OBLIGATION = 'delivery_obligation:'
@@ -101,6 +102,7 @@ def _settle(store, candidate, obligation, now):
                     (wid, dedupe))
                 store.connection.execute('DELETE FROM meta WHERE key=?', (UNDELIVERED+o.id,))
             store.set_meta(OBLIGATION+o.id, 'settled')
+            fallback.original_delivered(store, session.platform, o.id)
         # A refused attempt can retain its hold history without re-entering the held-report queue.
         elif delivered and store.connection.execute(
                 """UPDATE occurrences SET delivered=0, held_reason=CASE
@@ -109,18 +111,50 @@ def _settle(store, candidate, obligation, now):
                 (wid, dedupe)).rowcount:
             store.set_meta(OBLIGATION+o.id, obligation_id)
             uncounted = bool(silent and session.unanswered_count)
-            store.set_meta(UNDELIVERED+o.id, json.dumps({'at': now, 'reason': _reason(state, error), 'uncounted': uncounted}))
+            receipt = {'at': now, 'reason': _reason(state, error), 'uncounted': uncounted}
+            wake = store.get_wake(wid)
+            target = fallback.queue_refusal(store, session, wake, o, now)
+            if target:
+                receipt['fallback'] = target.session_key
+                receipt['fallback_at'] = json.loads(store.get_meta(fallback.ROUTE + target.platform))['at']
+            store.set_meta(UNDELIVERED+o.id, json.dumps(receipt))
             if uncounted:
                 store.cas_session(key, {'unanswered_count': session.unanswered_count},
                                   unanswered_count=session.unanswered_count-1)
+            if target:
+                return target, wake, o.id
+
+
+def fallback_reason(store, session, wake):
+    """Resolve the fallback's why pointer without exposing the source's wake details."""
+    config = json.loads(store.get_meta(fallback.ROUTE + session.platform) or '{}')
+    if config.get('session_key') != session.session_key:
+        return ''
+    for o in reversed(store.list_occurrences(wake.id, state='done')):
+        receipt = json.loads(store.get_meta(UNDELIVERED + o.id) or '{}')
+        if receipt.get('fallback') == session.session_key:
+            return f"{wake.id}: The original chat could not receive this wake ({receipt['reason']})."
+    return ''
+
+
+def relay_wake(engine, session, occurrence_id):
+    store = engine.store
+    receipt = json.loads(store.get_meta(UNDELIVERED + occurrence_id) or '{}')
+    config = json.loads(store.get_meta(fallback.ROUTE + session.platform) or '{}')
+    if (receipt.get('fallback') == config.get('session_key') == session.session_key
+            and receipt.get('fallback_at') == config.get('at') and engine.session_can_receive(session)):
+        return store.get_wake(occurrence_id.partition('/')[0])
+    return None
 
 
 def reconcile(engine):
     store, mono = engine.store, engine.clock.monotonic()
+    fallback.settle_posts(store)
     if store.backend or mono < engine._next_delivery_check:
         return
     engine._next_delivery_check = mono + 60
     now = engine.clock.now()
+    fallback.expire(store, now)
     candidates = _candidates(store, now, engine._delivery_cursor)
     if not candidates:
         return
@@ -130,4 +164,7 @@ def reconcile(engine):
             continue
         _, state, error = rows[0]
         if state in {'abandoned', 'delivered'} or (state == 'failed' and not (error or '').lower().startswith(WAITING)):
-            _settle(store, candidate, rows[0], now)
+            with store.fallback_lock:
+                routed = _settle(store, candidate, rows[0], now)
+            if routed:
+                fallback.relay(engine, *routed)

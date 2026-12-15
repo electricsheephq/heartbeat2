@@ -151,6 +151,14 @@ is your conversation's context size. `/pulse ledger` and `/pulse status` show
 warm/cold wake counts and estimated cost when priced, or in/cached/written/out
 tokens, to track the running cost. These estimates are not a monetary bill.
 
+When the owner sets a fallback chat, `pulse.db` keeps a plaintext copy of
+notifying wake replies on that platform for up to 24 hours. HeartBeat removes
+the copy after confirmed original delivery, after fallback use, or when the
+owner clears or replaces the fallback. Only a proven one-to-one fallback can
+receive the reply. A group or topic receives a notice with the source chat
+and wake title. A reply injected into a DM for an urgent relay can enter that
+chat's normal Hermes history.
+
 External payloads are fenced as untrusted data and bounded; this reduces prompt
 confusion, but cannot guarantee that a full model turn follows every instruction.
 A structured `pulse respond` with notify=false yields exactly `[SILENT]`; missing

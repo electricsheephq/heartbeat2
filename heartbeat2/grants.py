@@ -19,6 +19,8 @@ OWNER_ONLY = 'Only the owner can allow HeartBeat here.'
 ADMIN_LIST_HINT = OWNER_ONLY + " In Hermes, add the owner's Telegram id to group_allow_admin_from."
 UNKNOWN_THREAD = 'none-observed'
 PRIVATE_ACTIONS = {'private', 'private alone', 'private off'}
+FALLBACK_ACTIONS = {'fallback', 'fallback off'}
+DM_ACTIONS = PRIVATE_ACTIONS | FALLBACK_ACTIONS
 PRIVATE_GROUP_UNSUPPORTED = 'Private marking in a group or topic needs Hermes v1.0.2 or later.'
 PRIVATE_CLOSED = ('HeartBeat 2.0: private mode was turned off in this chat, because someone other than the owner wrote here or '
                   'the sender could not be checked. The owner can turn it on again with /pulse private here alone, if nobody else is in the group.')
@@ -29,7 +31,7 @@ PRIVATE_GROUP_CONFIRM = ('Nothing changed. In a group or topic, anyone in the gr
                          'send /pulse private here alone. ' + PRIVATE_BEST_EFFORT)
 PRIVATE_LOCAL_UNSUPPORTED = ("private_local_unsupported: Local app chats can't be marked private yet: "
                              "Hermes doesn't tell plugins who sent a local command (#319)")
-_COMMAND = re.compile(r'^/pulse(?:@([a-z0-9_]+))?\s+(?:(allow|revoke|private(?:\s+off)?)\s+here|(private)\s+here\s+alone)\s*$', re.I)
+_COMMAND = re.compile(r'^/pulse(?:@([a-z0-9_]+))?\s+(?:(allow|revoke|(?:private|fallback)(?:\s+off)?)\s+here|(private)\s+here\s+alone)\s*$', re.I)
 _invocation = ContextVar('heartbeat2_grant_invocation', default=None)
 
 
@@ -94,7 +96,7 @@ def requested_action(args):
     if proof and proof.args == args:
         return proof.action
     words = ' '.join((args or '').lower().split())
-    return next((action for action in PRIVATE_ACTIONS | {'allow', 'revoke'} if command_words(action) == words), None)
+    return next((action for action in DM_ACTIONS | {'allow', 'revoke'} if command_words(action) == words), None)
 
 
 @dataclass(frozen=True)
@@ -126,7 +128,7 @@ def capture_invocation(profile, event, gateway):
         return None
     suffix, action, alone = match.groups()
     action = 'private alone' if alone else ' '.join(action.lower().split())
-    if dm and action in PRIVATE_ACTIONS:
+    if dm and action in DM_ACTIONS:
         from .policy import MESSAGING_PLATFORMS
         if platform not in MESSAGING_PLATFORMS or (suffix and not telegram):
             return None
@@ -147,7 +149,7 @@ def capture_invocation(profile, event, gateway):
         if receiver is None or receiver._current_bot_username().lower() != suffix.lower():
             return {'action': 'skip', 'reason': 'pulse_addressed_elsewhere'}
     args = command_words(action)
-    if grant_scope(source) or (dm and action in PRIVATE_ACTIONS):
+    if grant_scope(source) or (dm and action in DM_ACTIONS):
         # A task may process an internal event after a human event skipped
         # dispatch. Match the rewritten args as well as the bound route so that
         # a later event sharing the task and message ID cannot use its proof.
@@ -169,7 +171,7 @@ def authorize(action, proof, live_source, env):
     """Return a refusal or the proven source and numeric Telegram message id."""
     platform = env('HERMES_SESSION_PLATFORM')
     chat_type = env('HERMES_SESSION_CHAT_TYPE')
-    dm = chat_type == 'dm' and action in PRIVATE_ACTIONS
+    dm = chat_type == 'dm' and action in DM_ACTIONS
     if not dm and (platform != 'telegram' or chat_type not in TELEGRAM_GROUP_TYPES):
         return (PRIVATE_CHAT_ONLY if action in PRIVATE_ACTIONS else GROUP_ONLY), None
     if proof is None or proof.action != action:
@@ -186,23 +188,30 @@ def authorize(action, proof, live_source, env):
                   candidate.thread_id or '', candidate.user_id, candidate.message_id or '')
         if actual != bound or candidate.is_bot:
             return OWNER_ONLY, None
-    telegram_message_id = platform == 'telegram' and mid.isascii() and mid.isdecimal()
+    numeric = mid.isascii() and mid.isdecimal()
+    telegram_message_id = platform == 'telegram' and numeric
     if not sender or not source.chat_id or (not dm and
-            (not telegram_message_id or grant_scope(source) is None)):
+            (not telegram_message_id or grant_scope(source) is None)) or (action in FALLBACK_ACTIONS and
+            (not mid or platform == 'telegram' and not numeric)):
         return OWNER_ONLY, None
-    from gateway.slash_access import policy_for_runner_source
-    policy = policy_for_runner_source(proof.gateway, source)
-    if dm and not policy.enabled:
-        # Preserve the source's pinned transport identity under multiplexing. Select only
-        # the same platform's group policy, leaving the dispatched route untouched.
-        group = copy(source)
-        group.chat_type = 'group'
-        policy = policy_for_runner_source(proof.gateway, group)
+    policy = owner_policy(proof.gateway, source)
     if not policy.enabled:
         return (OWNER_ONLY if dm else ADMIN_LIST_HINT), None
     if not policy.is_admin(sender):
         return OWNER_ONLY, None
-    return None, (source, int(mid) if telegram_message_id else None)
+    return None, (source, int(mid) if telegram_message_id or numeric and action in FALLBACK_ACTIONS else None)
+
+
+def owner_policy(gateway, source):
+    from gateway.slash_access import policy_for_runner_source
+    policy = policy_for_runner_source(gateway, source)
+    if source.chat_type == 'dm' and not policy.enabled:
+        # Preserve the source's pinned transport identity under multiplexing. Select only
+        # the same platform's group policy, leaving the dispatched route untouched.
+        group = copy(source)
+        group.chat_type = 'group'
+        policy = policy_for_runner_source(gateway, group)
+    return policy
 
 
 def groups_keep_senders_apart():
