@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.3 — 2026-12-15
+
+- **A wake reply the chat refused can reach you in another chat.** Since 0.6.2 HeartBeat knows when a chat refused a wake's reply for good, for example an archived thread or a removed topic. Now you can name a fallback chat:
+  - Send `/pulse fallback here` in the chat where you want them: a one-to-one chat on the same messaging platform, or a Telegram group or topic where you used `/pulse allow here`. It needs Hermes v1.0.2 or later and the same admin check as `/pulse allow here`. `/pulse fallback off here` removes it. Nothing changes until you set one.
+  - Per person: your fallback gets the full reply only from your own one-to-one wakes. A refusal in a group or topic where HeartBeat may speak sends only a notice with the chat name and the wake title. Wakes from other people's chats never go there.
+  - HeartBeat posts on your next message in the fallback chat, with no model turn. That includes urgent wakes and wakes you asked for; an immediate relay is planned (#348).
+  - Waiting posts follow the fallback chat's quiet hours (urgent wakes excepted) and its daily message limit. Each reply or notice counts once. Long replies arrive in labelled parts.
+  - The first time a reply is refused and no fallback is set, `/pulse status` and `/pulse why` say how to set one.
+  - Held reports whose carrier message was refused take the same path (#340).
+  - To post a reply later, pulse.db keeps a copy of it, only while its sender has a fallback on that platform. The copy stops being used after 24 hours and the next cleanup deletes it. HeartBeat still never reads the message text in Hermes' delivery record.
+  - Known limits: a part interrupted by a gateway stop can be posted again; with more than 5 waiting for one chat, the oldest drop out and the next post says how many; a reply that started posting finishes even if quiet hours begin meanwhile.
+
+  (#297, #340; PR #346)
+- Rolling back to 0.6.2 needs no database step. 0.6.2 ignores the fallback setting and its queue, so waiting replies are not posted, and any reply copies stay in pulse.db until a later version's cleanup removes them.
+
 ## 0.6.2 — 2026-12-14
 
 - **A group or topic is private only on the owner's word that nobody else is in it.** No check inside HeartBeat can keep private text out of a group where others write: Hermes drops, buffers or queues some messages before a plugin sees them, and a member who only reads is invisible.
