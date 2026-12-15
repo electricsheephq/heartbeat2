@@ -668,7 +668,8 @@ class Intake:
                 wake = fallback.admit_relay(e, identity, relay, self.fallback_turns)
                 if wake is None:
                     return {'action': 'block', 'message': '[SILENT]'}
-                self.fallback_turns[session_id] = (turn_id, replace(wake, session_key=key), relay, identity.episode_id, '')
+                self.fallback_turns[session_id] = (
+                    turn_id, replace(wake, session_key=key), relay, identity.episode_id, '', str(mid or ''))
         require_tag=identity.chat_type!='dm'
         previous=self.flights.get(session_id)
         owner_folded=False
@@ -1190,8 +1191,11 @@ class Intake:
         relay = self.fallback_turns.get(session_id)
         if relay and relay[0] == turn_id:
             text = response_text.strip()
-            digest = fallback.relay_digest(relay[1].session_key, text) if text and text.casefold() not in BARE_SILENCE else ''
-            self.fallback_turns[session_id] = (*relay[:4], digest)
+            # Hermes persists the injection's ledger message reference on its user row.
+            message_ref = relay[5] if len(relay) > 5 else ''
+            digest = (fallback.relay_digest(relay[1].session_key, message_ref, text)
+                      if text and text.casefold() not in BARE_SILENCE else '')
+            self.fallback_turns[session_id] = (*relay[:4], digest, message_ref)
         f=self.flights.get(session_id)
         if not f or turn_id and f.turn_id and f.turn_id!=turn_id: return None
         with s.atomic():

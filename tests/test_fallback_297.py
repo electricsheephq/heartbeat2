@@ -64,18 +64,20 @@ def capture(e, rig, reply=REPLY, *, notify=True, **wake):
     return o
 
 
-def incoming(e, rig, target, mid='91', *, sender='61', ingress=True):
+def incoming(e, rig, target, mid='91', *, sender='61', ingress=True, profile=None):
     key, platform = target.session_key, target.platform
     rig.bind(target.thread_id, key=key, chat=target.chat_id, chat_type=target.chat_type,
              mid=mid, sender=sender, platform=platform)
     e.tool.session_key_fn = lambda: key
     text = 'Is there any news?'
     source = NS(platform=NS(value=platform), chat_type=target.chat_type, chat_id=target.chat_id,
-                thread_id=target.thread_id, user_id=sender, message_id=mid, is_bot=False)
+                thread_id=target.thread_id, user_id=sender, message_id=mid, is_bot=False, profile=profile)
     if ingress:
         event = NS(source=source, message_id=mid, text=text, internal=False)
-        e.intake.pre_gateway_dispatch(event=event, gateway=NS(
-            _session_key_for_source=lambda src: key, _is_user_authorized_for_source=lambda src: True))
+        gateway = e.ctx.runner
+        gateway._session_key_for_source = lambda src: key
+        gateway._is_user_authorized_for_source = lambda src: True
+        e.intake.pre_gateway_dispatch(event=event, gateway=gateway)
     e.intake.pre_llm_call(session_id='target-sid', turn_id=mid, user_message=text, platform=platform,
                           conversation_history=[dict(role='user', content=text, platform_message_id=mid)])
     e.intake.on_session_end(session_id='target-sid', turn_id=mid, completed=True)
@@ -477,6 +479,22 @@ def test_fix1_slack_off_watermark_rejects_an_older_set(rig):
     assert 'Fallback: on' in rig.send('fallback here', mid='1700000000.100002', **route)
 
 
+def test_fix2_slack_off_floor_applies_across_threads(rig):
+    route = dict(chat='D123', chat_type='dm', platform='slack')
+    earlier = datetime(2026, 12, 14, tzinfo=timezone.utc)
+    later = earlier.replace(day=15)
+    assert 'Fallback: on' in rig.send('fallback here', thread='a', mid='1700000000.099999', **route)
+    assert 'Fallback: off' in rig.send('fallback off here', thread='a', mid='1700000000.100001',
+                                      timestamp=earlier, **route)
+    assert 'new /pulse' in rig.send('fallback here', thread='b', mid='1700000000.100000',
+                                    timestamp=later, **route)
+    assert not rig.engine.store.get_meta('fallback:slack')
+    assert 'new /pulse' in rig.send('fallback here', thread='b', mid='1700000000.100001',
+                                    timestamp=later, **route)
+    assert 'Fallback: on' in rig.send('fallback here', thread='b', mid='1700000000.100002',
+                                      timestamp=earlier, **route)
+
+
 def test_fix1_opaque_ids_use_the_gateway_event_time_after_off(rig):
     route = dict(thread=None, chat='61', chat_type='dm', platform='signal')
     earlier = datetime(2026, 12, 14, tzinfo=timezone.utc)
@@ -498,9 +516,11 @@ def test_fix1_telegram_private_topic_keeps_the_same_persons_reply_in_the_topic(r
     assert target.thread_id == '17' and posted == [REPLY] and not queue(e, key)
 
 
-def start_relay(e, rig, target, prompt, turn='relay'):
+def start_relay(e, rig, target, prompt, turn='relay', *, mid=''):
     rig.bind(target.thread_id, key=target.session_key, chat=target.chat_id, chat_type=target.chat_type)
     row = dict(role='user', display_kind='internal_notification', content=prompt)
+    if mid:
+        row['platform_message_id'] = mid
     return e.intake.pre_llm_call(session_id='relay', turn_id=turn, user_message=prompt,
                                  platform=target.platform, conversation_history=[row])
 
@@ -512,7 +532,8 @@ def relay_output(e, *, turn='relay', **result):
     return text
 
 
-@pytest.mark.parametrize('result', ['no_session', 'interrupted', 'failed', 'send_refused', 'delivered'])
+@pytest.mark.parametrize('result', ['no_session', 'interrupted', 'failed', 'send_refused',
+                                    'delivered', 'delivered_standalone'])
 def test_fix1_relay_clears_only_after_delivery(rig, ledger, result):
     e = rig.engine
     assert 'Fallback: on' in rig.send('fallback here', thread=None, chat='61', chat_type='dm')
@@ -523,19 +544,73 @@ def test_fix1_relay_clears_only_after_delivery(rig, ledger, result):
     refused(e, ledger, o)
     assert queue(e) and e.store.get_meta('reply_copy:' + o.id)
     assert e.ctx.calls[-1][1] == DM  # Hermes can accept and then drop the scheduled injection.
+    mid = '' if result == 'delivered_standalone' else json.dumps(
+        ['plugin', 'heartbeat2', DM, 'a' * 32], separators=(',', ':'))
     if result != 'no_session':
-        assert start_relay(e, rig, target, e.ctx.calls[-1][0]) is None
+        assert start_relay(e, rig, target, e.ctx.calls[-1][0], mid=mid) is None
         text = relay_output(e, completed=result not in {'failed', 'interrupted'},
                             failed=result == 'failed', interrupted=result == 'interrupted')
         assert queue(e) and e.store.get_meta('reply_copy:' + o.id)
-        if result in {'send_refused', 'delivered'}:
-            oid = hashlib.sha256(f'{DM}||{text}'.encode()).hexdigest()[:24]
+        if result in {'send_refused', 'delivered', 'delivered_standalone'}:
+            oid = hashlib.sha256(f'{DM}|{mid}|{text}'.encode()).hexdigest()[:24]
             row = replace(o, ended_at=e.clock.now())
-            insert(ledger, row, key=DM, oid=oid, state='delivered' if result == 'delivered' else 'failed')
+            insert(ledger, row, key=DM, oid=oid, state='failed' if result == 'send_refused' else 'delivered')
             advance(e, 61)
     incoming(e, rig, target)
-    assert posted == ([] if result == 'delivered' else [REPLY])
+    assert posted == ([REPLY] if not result.startswith('delivered') else [])
     assert not queue(e) and not e.store.get_meta('reply_copy:' + o.id)
+
+
+@pytest.mark.parametrize('missing', ['runner', 'config', 'profile', 'profile_removed_during_check'])
+def test_fix2_unreadable_admin_policy_preserves_pending_reply(rig, ledger, monkeypatch, missing):
+    e = rig.engine
+    gateway = e.ctx.runner
+    profile = 'receiving' if missing.startswith('profile') else None
+    assert 'Fallback: on' in rig.send('fallback here', thread=None, chat='61', chat_type='dm',
+                                      source_values=dict(profile=profile))
+    target = e.store.get_session(DM)
+    posted = post_recorder(e)
+    o = capture(e, rig, urgent=missing == 'runner')
+    refused(e, ledger, o)
+    pending = queue(e)
+    copy = e.store.get_meta('reply_copy:' + o.id)
+    route = e.store.get_meta('fallback:telegram')
+    assert pending and copy and route
+
+    slash_access = sys.modules['gateway.slash_access']
+    resolve = slash_access.policy_for_runner_source
+
+    def policy(runner, source):
+        config = getattr(runner, 'config', None)
+        if config is None:
+            return NS(enabled=False, is_admin=lambda _: True)
+        if config.multiplex_profiles:
+            if missing == 'profile_removed_during_check':
+                runner._profile_configs.pop(source.profile)
+            if source.profile not in runner._profile_configs:
+                return NS(enabled=True, is_admin=lambda _: False)
+        return resolve(runner, source)
+
+    monkeypatch.setattr(slash_access, 'policy_for_runner_source', policy)
+    with monkeypatch.context() as unavailable:
+        if missing == 'runner':
+            unavailable.setattr(e.ctx._manager, '_gateway_message_injector', None)
+            assert start_relay(e, rig, target, e.ctx.calls[-1][0]) == {'action': 'block', 'message': '[SILENT]'}
+        elif missing == 'config':
+            unavailable.setattr(gateway, 'config', None)
+        else:
+            unavailable.setattr(gateway, 'config', NS(multiplex_profiles=True))
+            cached = {profile: NS()} if missing == 'profile_removed_during_check' else {}
+            unavailable.setattr(gateway, '_profile_configs', cached, raising=False)
+        if missing != 'runner':
+            incoming(e, rig, target, profile=profile)
+        assert not posted and queue(e) == pending
+        assert e.store.get_meta('reply_copy:' + o.id) == copy
+        assert e.store.get_meta('fallback:telegram') == route
+
+    incoming(e, rig, target, mid='92', profile=profile)
+    assert posted == [REPLY] and not queue(e)
+    assert e.store.get_meta('fallback:telegram') == route
 
 
 def test_fix1_telegram_escaped_part_is_atomic_and_resumes(rig, ledger):

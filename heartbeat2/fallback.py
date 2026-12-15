@@ -31,9 +31,16 @@ def _save(store, key, value):
         store.connection.execute('DELETE FROM meta WHERE key=?', (key,))
 
 
-def _seen(store, key, mid, floor=0, *, slack=False):
+def _message_order(mid, *, slack=False):
     if re.fullmatch(r'[0-9]+(?:\.[0-9]+)?' if slack else r'[0-9]+', mid):
-        if Decimal(mid) <= max(floor, Decimal(store.get_meta(key) or '0')):
+        return Decimal(mid)
+    return None
+
+
+def _seen(store, key, mid, floor=0, *, slack=False):
+    order = _message_order(mid, slack=slack)
+    if order is not None:
+        if order <= max(floor, Decimal(store.get_meta(key) or '0')):
             return True
         store.set_meta(key, mid)
     else:
@@ -78,9 +85,14 @@ def configure(engine, action, source, scope, key, revoked_message, timestamp):
     old = _read(store, route_key)
     floor_key = 'fallback_off:' + platform
     floor = _read(store, floor_key)
-    if ((timestamp is not None and timestamp < floor.get('at', timestamp))
-            or _seen(store, 'fallback_message:' + scope, source.message_id, revoked_message,
-                     slack=platform == 'slack')):
+    slack = platform == 'slack'
+    mid = source.message_id
+    slack_order = _message_order(mid, slack=True) if slack else None
+    if slack_order is not None and 'slack_ts' in floor:
+        predates_off = slack_order <= Decimal(floor['slack_ts'])
+    else:
+        predates_off = timestamp is not None and timestamp < floor.get('at', timestamp)
+    if predates_off or _seen(store, 'fallback_message:' + scope, mid, revoked_message, slack=slack):
         return 'This command has already been handled or predates the last revoke. Send a new /pulse command.'
     off = action == 'fallback off'
     if off and old and old['session_key'] != key:
@@ -93,7 +105,10 @@ def configure(engine, action, source, scope, key, revoked_message, timestamp):
         _clear(store, platform, old)
     if off:
         if timestamp is not None:
-            _save(store, floor_key, dict(at=timestamp))
+            floor['at'] = timestamp
+        if slack_order is not None:
+            floor['slack_ts'] = mid
+        _save(store, floor_key, floor)
         return 'Fallback: off here.'
     thread = observed_thread(platform, source.chat_type, source.thread_id)
     store.upsert_session(Session(key, platform, source.chat_type, source.chat_id, thread_id=thread))
@@ -161,6 +176,15 @@ def _target(store, config, platform):
     return None
 
 
+def _policy_config(gateway, transport):
+    config = getattr(gateway, 'config', None)
+    if getattr(config, 'multiplex_profiles', False):
+        primary = getattr(gateway, '_primary_profile_name', None) or 'default'
+        if transport and transport != primary:
+            return (getattr(gateway, '_profile_configs', None) or {}).get(transport)
+    return config
+
+
 def authorized_target(engine, platform, *, gateway=None, source=None):
     """Under the fallback lock: recheck the setter against the receiving bot's live policy."""
     store = engine.store
@@ -176,8 +200,13 @@ def authorized_target(engine, platform, *, gateway=None, source=None):
             homes = getattr(gateway, '_served_profile_homes', None) or {}
             source = SimpleNamespace(platform=Platform(platform), chat_type=target.chat_type,
                                      profile=transport, _authorization_profile_home=homes.get(transport))
+        transport = _transport(source)
+        policy_config = _policy_config(gateway, transport)
+        if policy_config is None or transport != config.get('transport'):
+            return config, None
         policy = owner_policy(gateway, source)
-        if _transport(source) != config.get('transport'):
+        # A profile can leave the cache while Hermes resolves its policy and return a denial.
+        if _policy_config(gateway, transport) is not policy_config:
             return config, None
         if config.get('set_by') and policy.enabled and policy.is_admin(config['set_by']):
             return config, target
@@ -325,9 +354,8 @@ def admit_relay(engine, session, occurrence_id, active):
     return None
 
 
-def relay_digest(key, text):
-    # Hermes uses an empty inbound message reference for standalone plugin injections.
-    return hashlib.sha256(f'{key}||{text}'.encode('utf-8', 'replace')).hexdigest()[:24]
+def relay_digest(key, message_ref, text):
+    return hashlib.sha256(f'{key}|{message_ref}|{text}'.encode('utf-8', 'replace')).hexdigest()[:24]
 
 
 def relay_ended(store, key, occurrence_id, digest, now):
