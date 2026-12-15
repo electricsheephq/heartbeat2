@@ -2,18 +2,19 @@
 
 ## 0.6.3 — 2026-12-15
 
-- **A wake reply the chat refused can reach you in another chat.** Since 0.6.2 HeartBeat knows when a chat refused a wake's reply for good, for example an archived thread or a removed topic. Now you can name a fallback chat:
-  - Send `/pulse fallback here` in the chat where you want them: a one-to-one chat on the same messaging platform, or a Telegram group or topic where you used `/pulse allow here`. It needs Hermes v1.0.2 or later and the same admin check as `/pulse allow here`. `/pulse fallback off here` removes it. Nothing changes until you set one.
-  - Per person: your fallback gets the full reply only from your own one-to-one wakes. A refusal in a group or topic where HeartBeat may speak sends only a notice with the chat name and the wake title. Wakes from other people's chats never go there.
-  - HeartBeat posts on your next message in the fallback chat, with no model turn. That includes urgent wakes and wakes you asked for; an immediate relay is planned (#348).
-  - Waiting posts follow the fallback chat's quiet hours (urgent wakes excepted) and its daily message limit. Each reply or notice counts once. Long replies arrive in labelled parts.
-  - The first time a reply is refused and no fallback is set, `/pulse status` and `/pulse why` say how to set one.
+- **A wake reply that Hermes couldn't deliver can reach you in another chat.** Since 0.6.2 HeartBeat knows when Hermes gave up delivering a wake's reply. Now an admin can name a fallback chat for those replies:
+  - Send `/pulse fallback here` in the chat you want: a one-to-one chat on the same messaging platform, a Slack group DM, or a Telegram group or topic where you already used `/pulse allow here`. It needs Hermes v1.0.2 or later and the same admin check as `/pulse allow here`, rechecked before every post. `/pulse fallback off here` removes it. Nothing changes until one is set.
+  - There is one fallback per platform. Setting a new one, yours or another admin's, replaces it and drops what was waiting.
+  - The admin who set it gets the full reply only from their own one-to-one wakes, and only if the fallback is itself a one-to-one chat. A refusal in a group or topic where HeartBeat may speak sends a notice with just the chat name and the wake title. Wakes from other people's one-to-one chats never go there. A group or topic fallback only gets notices.
+  - HeartBeat posts on that admin's next message in the fallback chat, with no model turn. Urgent wakes and wakes the owner asked for wait too; an immediate relay is planned (#348).
+  - Waiting posts follow the fallback chat's quiet hours (urgent wakes go through only when `quiet_hours_urgent` is on) and its daily message limit; each reply or notice counts once. Long replies arrive in up to 8 labelled parts, and anything longer is cut.
+  - The first time a chat's reply is refused and can't go to a fallback, that chat's `/pulse status` and `/pulse why <id>` each say once how to set one.
   - Held reports whose carrier message was refused take the same path (#340).
-  - To post a reply later, pulse.db keeps a copy of it, only while its sender has a fallback on that platform. The copy stops being used after 24 hours and the next cleanup deletes it. HeartBeat still never reads the message text in Hermes' delivery record.
-  - Known limits: a part interrupted by a gateway stop can be posted again; with more than 5 waiting for one chat, the oldest drop out and the next post says how many; a reply that started posting finishes even if quiet hours begin meanwhile.
+  - While a one-to-one fallback is set, pulse.db keeps a plaintext copy of each of that admin's one-to-one wake replies until its delivery is confirmed, so it can be posted later. After 24 hours a waiting reply is posted as a notice only, and the next cleanup deletes the copy. HeartBeat still never reads the message text in Hermes' delivery record.
+  - Known limits: a part interrupted by a gateway stop can be posted again; a Markdown table that Telegram splits can repeat one piece if the next piece fails; with more than 5 waiting for one chat, the oldest drop out and the next post says how many; a reply that started posting finishes that delivery attempt even if quiet hours begin meanwhile.
 
   (#297, #340; PR #346)
-- Rolling back to 0.6.2 needs no database step. 0.6.2 ignores the fallback setting and its queue, so waiting replies are not posted, and any reply copies stay in pulse.db until a later version's cleanup removes them.
+- Rolling back to 0.6.2 needs no database step. 0.6.2 ignores the fallback setting and its queue, so waiting replies are not posted, and reply copies stay in pulse.db until a later version's cleanup removes them.
 
 ## 0.6.2 — 2026-12-14
 
