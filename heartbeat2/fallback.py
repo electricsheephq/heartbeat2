@@ -474,7 +474,8 @@ def post_pending(engine, identity, proof, row):
             overflow = item.get('overflow')
             prefix = ''
             if overflow:
-                prefix = f"Older fallback replies skipped ({overflow['count']}). /pulse why {overflow['wake']}\n"
+                # No wake pointer: the skipped items' sources may have been revoked since (#346 review).
+                prefix = f"Older fallback replies skipped ({overflow['count']}).\n"
             parts = _parts(body, target.platform, prefix) if body else [("" if item['next'] else prefix) + item['notice']]
             start = item['next'] if body else 0
             for index in range(start, len(parts)):

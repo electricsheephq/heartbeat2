@@ -385,7 +385,7 @@ def test_02_keeps_five_notices_and_a_pointer_for_evictions(rig, ledger):
     assert len(queue(e)) == 5 and not posted
     incoming(e, rig, target)
     assert len(posted) == 5
-    assert posted[0].startswith(f'Older fallback replies skipped (2). /pulse why {dropped[-1]}\nA wake from ')
+    assert posted[0].startswith('Older fallback replies skipped (2).\nA wake from ') and '/pulse why' not in posted[0].split('\n')[0]
     assert e.daily(DM)['delivered'] == 5
     assert 'original chat could not receive' in rig.handler(f'why {dropped[-1]}')
     assert not queue(e)
@@ -404,7 +404,7 @@ def test_overflow_prefix_fits_in_part_zero_and_survives_retry(rig, ledger):
         refused(e, ledger, seed(e))
     e.policy = replace(e.policy, max_messages_per_day=1)
     incoming(e, rig, target)
-    prefix = f'Older fallback replies skipped (1). /pulse why {dropped.wake_id}\n'
+    prefix = 'Older fallback replies skipped (1).\n'
     assert posted[0].startswith(prefix + '(1/3) ')
     assert queue(e)[0]['next'] == 1
     incoming(e, rig, target, mid='92')
