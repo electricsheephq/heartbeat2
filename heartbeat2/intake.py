@@ -10,7 +10,7 @@ import uuid
 
 from .model import Session, reads_outside_text, span_id_from_key
 from .grants import PRIVATE_CLOSED, close_private_group, destination_changed, grant_scope, observed_thread, private_chat
-from . import delivery, governor, serving
+from . import delivery, fallback, governor, serving
 from .policy import LOCAL_SURFACES, is_keep_warm
 
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
@@ -350,6 +350,7 @@ class Intake:
         self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
+        self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
 
     @property
     def postcard_epoch(self):
@@ -577,6 +578,9 @@ class Intake:
             return None
         authorized=getattr(gateway,'_is_user_authorized_for_source',None)
         if authorized and not authorized(source): return None
+        self.fallback_inbounds.pop(key, None)
+        if resolved and (owner := fallback.observe_owner(self.engine.store, key, platform, event, gateway)):
+            self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
         if key: self.inbounds.add(key)
         if not mid and getattr(source,'message_id',None): return None
@@ -698,6 +702,14 @@ class Intake:
         plain_text = last_user and isinstance(last.get('content'), str) and isinstance(user_message, str)
         prefixed_history=last_user and owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,))
         agent_turn=prefixed_message or prefixed_history or (last_user and bool(last.get('display_kind')))
+        if not parsed and not agent_turn and last_user:
+            owner = self.fallback_inbounds.get(key)
+            if owner and str(last.get('platform_message_id', '')) == owner[0]:
+                self.fallback_inbounds.pop(key, None)
+                try:
+                    fallback.post_pending(e, identity, owner, last)
+                except Exception as exc:
+                    e.log.info('heartbeat2 fallback post deferred (%s)', type(exc).__name__)
         if owner_seen:
             with s.thread_lock:
                 self.owner_turns[session_id]=turn_id
@@ -723,6 +735,7 @@ class Intake:
             if replied and now-replied[1]<=delivery.WINDOW_S:
                 # Hermes' ledger can't tell this turn's reply from the wake's, so leave that wake as it is (#297).
                 s.set_meta(delivery.OBLIGATION+replied[0],'settled')
+                fallback.forget(s, replied[0])
             s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=session_id,busy_since=now,busy_epoch=e.epoch,last_activity_at=now)
             if not parsed and not owner_seen and isinstance(user_message,str) and RESUME_NOTE.fullmatch(user_message.strip()):
                 history=list(conversation_history or [])
@@ -1168,13 +1181,15 @@ class Intake:
             silence=(not e.policy.enabled or not session.enabled or e.paused() or
                      o.force_silent or not o.notify) or (
                 o.outcome is None and response_text.strip().casefold() in BARE_SILENCE)
-            # Each report-back relays its own batch of held results, so an earlier relay's matching summary is no repeat (#137).
+            # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
             if o.notify and o.summary.strip() and o.summary_hash and not s.get_wake(o.wake_id).trigger_json.get('report_back'):
                 silence=silence or any(x.delivered and x.summary.strip() and x.summary_hash==o.summary_hash and x.ended_at is not None and
                     0<=e.clock.now()-x.ended_at<=86400 for x in s.list_occurrences(o.wake_id,state='done'))
             if silence:
                 s.update_occurrence(o.wake_id,o.dedupe_key,'started',attempt=f.attempt,force_silent=True)
+                fallback.forget(s, o.id)
                 return '[SILENT]'
+            fallback.capture(e, session, o, response_text, e.clock.now())
         return None
 
     @fail_open
@@ -1233,6 +1248,7 @@ class Intake:
             if o is None or o.state!='started' or o.attempt!=f.attempt: return None
             if failed or interrupted or completed is False:
                 if s.backend and serving.exiting(): return None
+                fallback.forget(s, o.id)
                 reason=kwargs.get('turn_exit_reason','') or ''
                 owner_interrupt=interrupted and reason in {'interrupted_by_user','interrupted_during_api_call'}
                 cause='owner_interrupted' if owner_interrupt else 'failed' if failed else 'interrupted'
@@ -1249,6 +1265,7 @@ class Intake:
             silenced=o.force_silent or not o.notify or not e.policy.enabled or not session.enabled or e.paused()
             delivered=bool(o.notify and not silenced and not f.owner_replied)
             if not s.finish(o.wake_id,o.dedupe_key,attempt=o.attempt,outcome=o.outcome or 'unreported',delivered=delivered,force_silent=silenced): return None
+            if not delivered: fallback.forget(s, o.id)
             if delivered and not s.backend: self.reply_ended[key]=(o.id,e.clock.now())
             if w.trigger_json.get('own_time') and private_chat(s, session):
                 s.bridge_count_untouched(vars(f).setdefault('bridge_touches', set()))

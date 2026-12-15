@@ -60,6 +60,8 @@ Results include a `cache` line. Choose intervals it marks warm, respecting floor
 
 Messaging-gateway conversations are supported: DMs by default, plus groups and topics when allowed. In an ungranted Telegram group or topic, tell the owner to type `/pulse allow here` in that chat. Hermes must list their Telegram ID in `group_allow_admin_from`. Never try to grant access yourself or edit configuration. In a granted chat, people Hermes admits can ask you to arm wakes and watchers. With the group admin list set, Hermes limits `/pulse` commands to group admins unless the operator allows `pulse` for users.
 
+The owner can use `/pulse fallback here` in a same-platform one-to-one messaging chat or a Telegram group or topic granted with `/pulse allow here`. HeartBeat posts the reply or notice when the owner next writes there, subject to that chat's quiet hours and daily message limit. `/pulse fallback off here` clears the current fallback.
+
 Desktop and TUI sessions also support wakes on Hermes 0.23+ hosts with local-session plugin injection, with the same consent and limits. CLI and API-server sessions are refused; relay the returned explanation. Wakes wait while the app session is retired and retry after the conversation reopens (subject to expiry and limits). Hermes may keep a disconnected session live briefly, so a wake can run unseen during that grace period. App-session replies stream into the window even when silent or message-held: when not notifying, or whenever messages are held, reply with exactly `[SILENT]` and nothing else. Nothing is pushed to a phone. Keep-warm (`/pulse warm`) is messaging-only.
 - The tool chooses this session; never supply a destination or model.
 - If the injection consent YAML is missing, show the returned YAML.

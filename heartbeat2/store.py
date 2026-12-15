@@ -240,7 +240,7 @@ OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown
                             'recovered:', 'report_shown:', 'spend:',
                             'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX,
                             FIRST_ACCEPTED_PREFIX, OWNER_HOLDS_PREFIX, LONG_WAIT_PREFIX,
-                            'delivery_obligation:', 'undelivered:')
+                            'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'last_gc_at', 'last_error',
                          'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
@@ -259,6 +259,10 @@ class Store:
             self._lock, self.turn_state = gateway_turn_state(self.path)
         # Group scopes whose private mark must not count, even if turning it off failed. Survives a plugin reload.
         self.private_closing = set() if backend else vars(self.turn_state).setdefault('private_closing', set())
+        fallback_state = {} if backend else vars(self.turn_state).setdefault('fallback_state', {})
+        self.fallback_lock = fallback_state.setdefault('lock', threading.Lock())
+        self.fallback_posts = fallback_state.setdefault('posts', {})
+        self.fallback_post_slots = fallback_state.setdefault('post_slots', {})
         self._savepoint = 0
         self.notify_reservation = None
         self._after_commit = []
@@ -621,9 +625,13 @@ class Store:
                 (wake_id, day.timestamp(), (day + timedelta(days=1)).timestamp())).fetchone()[0]
 
     def messages_in_flight(self, key):
-        """Wake turns still running that hold a message slot: daily_counts counts them as delivered until they finish."""
+        """In-flight wake turns and fallback posts that reserve a message slot."""
         return sum(1 for o in self.list_occurrences(session_key=key)
-                   if o.state in {'claimed', 'started'} and not o.force_silent)
+                   if o.state in {'claimed', 'started'} and not o.force_silent) + self.fallback_posts_in_flight(key)
+
+    def fallback_posts_in_flight(self, key):
+        with self._lock:
+            return sum(target == key for target, _ in self.fallback_post_slots.values())
 
     def notice_reserved(self, key):
         reservation = self.notify_reservation
@@ -675,7 +683,21 @@ class Store:
         # A send that crosses midnight is charged on completion, so reserve its slot on the current day too.
         if self.notice_reserved(key):
             totals['delivered'] += 1
+        if not self.backend:
+            with self._lock:
+                posts = json.loads(self.get_meta('fallback_messages:' + key) or '{}')
+                totals['delivered'] += self.fallback_posts_in_flight(key)
+                if posts.get('day') == day:
+                    totals['delivered'] += posts['count']
         return totals
+
+    def add_fallback_message(self, key, timezone):
+        """Charge one item to the destination on its first acknowledged part."""
+        stamp = 'fallback_messages:' + key
+        day = local_day(self.clock.now(), timezone)
+        posts = json.loads(self.get_meta(stamp) or '{}')
+        count = posts['count'] if posts.get('day') == day else 0
+        self.set_meta(stamp, _json({'day': day, 'count': count + 1}))
 
     def agent_cost_today(self, key, timezone):
         """Read durable usage-arrival totals, independent of retained history."""

@@ -25,7 +25,7 @@ from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, o
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
-from . import delivery, governor, serving, tui_probe
+from . import delivery, fallback, governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
 LOG = logging.getLogger('heartbeat2')
@@ -202,6 +202,8 @@ class Poller:
 
     def close(self):
         self.closed=True
+        try: fallback.settle_posts(self.store)
+        except sqlite3.Error as exc: LOG.info('heartbeat2 fallback acknowledgment deferred (%s)', type(exc).__name__)
         if self._owns_notifications: self.notifications.close()
         # A closed poller's turns are abandoned; a re-registered runtime must not treat them as live.
         LOCAL_EPOCHS.discard(self.epoch)

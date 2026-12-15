@@ -1,4 +1,5 @@
 """Compact /pulse controls; gateway-bound session is the only authority."""
+from contextlib import nullcontext
 from copy import copy
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -6,9 +7,9 @@ import json
 import re
 
 from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
-from . import delivery, governor
+from . import delivery, fallback, governor
 from . import cache
-from .grants import (GROUP_ALONE, UNGRANTED, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
+from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
@@ -275,7 +276,9 @@ def _occurrences(engine, wake):
     def delivered_label(o):
         if o.delivered: return 'yes'
         reason = delivery.reason_for(engine.store,o)
-        return f'no ({reason})' if reason else 'no'
+        if not reason: return 'no'
+        wait = delivery.fallback_wait(engine.store, o)
+        return f'no ({reason})' + ('.' + wait if wait else '')
     return '\n'.join(f'{o.dedupe_key} · {o.state} · {reasons.get(o.error,o.error.replace("_"," ") or o.outcome or "none")} · '
         f'matched/created {_time(engine,o.matched_at) if o.matched_at is not None else _time(engine,o.created_at) if o.created_at else "before v0.1.2"} · held-since {_time(engine,held_since(o))} · delivered {delivered_label(o)}'+held_clause(o)
         for o in engine.store.list_occurrences(wake.id)[-10:])
@@ -476,6 +479,7 @@ def _private_command(store, scope, action, mid, revoked, group):
 
 def _grant_command(runtime, action, proof, source):
     if action in PRIVATE_ACTIONS and local_private_command(): return PRIVATE_LOCAL_UNSUPPORTED
+    if action in FALLBACK_ACTIONS and local_private_command(): return 'Fallback is unavailable in local app chats.'
     refusal, admitted = authorize(action, proof, source, session_env)
     if admitted is None: return refusal
     source, mid = admitted
@@ -489,9 +493,15 @@ def _grant_command(runtime, action, proof, source):
     if action not in PRIVATE_ACTIONS: engine.refresh()
     store = engine.store
     key, revoked = 'grant:' + scope, 'grant_revoked:' + scope
-    with store.atomic():
+    with (store.fallback_lock if action in FALLBACK_ACTIONS | {'revoke'} else nullcontext()), store.atomic():
         existing = store.get_meta(key)
         receipt = json.loads(store.get_meta(revoked) or '{}') if mid is not None else {}
+        if action in FALLBACK_ACTIONS:
+            session_key = session_env('HERMES_SESSION_KEY')
+            if not session_key or session_key == 'default': return 'Error: /pulse needs the invoking gateway session.'
+            if action == 'fallback' and group and existing is None: return UNGRANTED
+            return fallback.configure(engine, action, source, scope, session_key, receipt.get('message_id', 0),
+                                      proof.timestamp)
         if action in PRIVATE_ACTIONS: return _private_command(store, scope, action, mid, receipt, group)
         if mid <= receipt.get('message_id', 0):
             return 'This command predates the last revoke. Send a new /pulse command.'
@@ -515,6 +525,7 @@ def _grant_command(runtime, action, proof, source):
                         (route.platform == 'telegram' and route.chat_type in TELEGRAM_GROUP_TYPES
                          and route.chat_id == source.chat_id and thread_unknown(route.thread_id)))
 
+            fallback.revoke(store, source.platform.value, scope, in_revoked_scope)
             sessions = {s.session_key for s in store.list_sessions() if in_revoked_scope(s)}
             pending = claimed = 0
             for session_key in sessions:
@@ -690,6 +701,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 latest = max((o for o in reversed(finished) if o.ended_at is not None),key=lambda o:o.ended_at,default=None)
                 if latest and (reason := delivery.reason_for(engine.store,latest)):
                     lines.append(f'Last message not delivered: {reason}.')
+                if hint := fallback.hint(engine.store, session): lines.append(hint)
                 if engine.policy.asleep(session,engine.clock.now()):
                     lines.append(f'Asleep: no message from you for {engine.policy.sleep_after_days}+ days, so your agent\'s own wakes, roles '
                                  'and own time are not running and its watchers hold their results; all resume when you write '
@@ -806,7 +818,10 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 wakes = [w for w in engine.store.list_wakes(key) if w.status not in FINISHED_STATUSES]
             else:
                 wake = engine.store.get_wake(wid)
-                if wake is None or wake.session_key != key: return 'Error: unknown item in this chat.'
+                if wake is None or wake.session_key != key:
+                    if action == 'why' and wake and (reason := delivery.fallback_reason(engine, session, wake)):
+                        return reason
+                    return 'Error: unknown item in this chat.'
                 wakes = [wake]
             lines = []
             for wake in wakes:
@@ -818,6 +833,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                         spans = engine.store.span_list(key, wake_id=wake.id)
                         span = next((span for span in spans if span.closed_at is None), spans[0] if spans else None)
                         if span is not None: output += '\n'+_span_line(engine,span,engine.store.span_occurrences(span.id))
+                    if hint := fallback.hint(engine.store, session, wake.id): output += '\n' + hint
                     return output
                 try:
                     with engine.store.atomic():

@@ -1,13 +1,15 @@
 """#54: gc removes per-occurrence meta keys together with their occurrences, and nothing else."""
 import pytest
 
+from heartbeat2 import fallback
+from heartbeat2.model import Session
 from test_store import seed, store  # noqa: F401  (fixture)
 
 # Every meta key the plugin writes as '<prefix><occurrence id>'. A new per-occurrence key belongs here and in the store's list.
 PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown:', 'held_since:', 'ignored:', 'inject_failures:', 'model_refunded:',
             'not_before:', 'provider_error:', 'provider_error_at:', 'provider_trial:', 'recovered:', 'report_shown:', 'spend:', 'stop_hint_offered:', 'supersede_on_refund:',
             'backend_reinject:', 'failure_notice:', 'first_accepted_at:', 'owner_holds:', 'headsup:', 'long_wait:',
-            'delivery_obligation:', 'undelivered:')
+            'delivery_obligation:', 'undelivered:', 'reply_copy:')
 
 
 def missed(store, wake, n):
@@ -72,3 +74,15 @@ def test_gc_keeps_child_counters(store, clock):
     assert store.get_occurrence(wake.id, old.dedupe_key) is None
     for key, value in counters.items():
         assert store.get_meta(key) == value, key
+
+
+def test_fix1_gc_removes_fallback_hints_for_removed_chats(store, clock):
+    wake = seed(store)
+    store.upsert_session(Session(wake.session_key, 'telegram', 'dm', '61'))
+    live = 'fallback_hint:' + wake.session_key
+    gone = 'fallback_hint:agent:main:telegram:dm:gone'
+    store.set_meta(live, wake.id)
+    store.set_meta(gone, 'missing')
+    fallback.expire(store, clock.now())
+    assert store.get_meta(gone) is None
+    assert store.get_meta(live) == wake.id

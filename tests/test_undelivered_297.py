@@ -44,14 +44,14 @@ def ledger(engine, monkeypatch):
     return engine.ctx._manager.home_path / 'state.db'
 
 
-def insert(path, o, *, key=KEY, offset=0, state='failed', error='', oid=None):
+def insert(path, o, *, key=KEY, offset=0, state='failed', error='', oid=None, content=BODY):
     at = o.ended_at + offset
     with closing(sqlite3.connect(path)) as db, db:
         db.execute(DDL)
         db.execute("""INSERT INTO delivery_obligations
             (obligation_id,session_key,platform,chat_id,content,state,created_at,updated_at,last_error)
             VALUES (?,?,'telegram','unit',?,?,?,?,?)""",
-            (oid or o.id, key, BODY, state, at, at, error))
+            (oid or o.id, key, content, state, at, at, error))
 
 
 def set_state(path, o, state):
