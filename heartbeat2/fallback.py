@@ -3,6 +3,7 @@ from decimal import Decimal
 import hashlib
 import hmac
 import json
+from math import inf, nextafter
 import re
 from types import SimpleNamespace
 
@@ -354,31 +355,59 @@ def admit_relay(engine, session, occurrence_id, active):
     return None
 
 
-def relay_digest(key, message_ref, text):
-    return hashlib.sha256(f'{key}|{message_ref}|{text}'.encode('utf-8', 'replace')).hexdigest()[:24]
-
-
-def relay_ended(store, key, occurrence_id, digest, now):
+def relay_ended(store, key, occurrence_id, now):
     key = PENDING + key
     items = _read(store, key, '[]')
     for item in items:
         if item['occ'] == occurrence_id:
-            item['relay_delivery'] = [now, digest]
+            item['relay_delivery'] = now
             _save(store, key, items)
             break
+
+
+def _relay_ended_at(item):
+    ended = item.get('relay_delivery')
+    return ended[0] if isinstance(ended, list) else ended  # Older records also carried a digest.
+
+
+def close_relay_windows(store, session_key, started):
+    """Keep later turns' receipts outside each completed relay's search window."""
+    from . import delivery
+
+    key = PENDING + session_key
+    with store.fallback_lock, store.atomic():
+        items = _read(store, key, '[]')
+        changed = False
+        for item in items:
+            ended = _relay_ended_at(item)
+            if ended is not None and started <= ended + delivery.WINDOW_S and 'relay_before' not in item:
+                item['relay_before'] = started
+                changed = True
+        if changed:
+            _save(store, key, items)
 
 
 def _relay_status(engine, key, item):
     from . import delivery
 
-    ended, digest = item['relay_delivery']
-    if engine.clock.now() > ended + COPY_SECONDS:
+    ended = _relay_ended_at(item)
+    now = engine.clock.now()
+    if now > ended + COPY_SECONDS:
         return ''
-    rows = delivery._read_ledger(engine, [(None, None, None, key, ended, None)])
-    for obligation, state, _ in rows[0] if rows else ():
-        if obligation == digest:
-            return state
-    return 'pending' if engine.clock.now() <= ended + delivery.WINDOW_S else ''
+    end = ended + delivery.WINDOW_S
+    if 'relay_before' in item:
+        end = min(end, nextafter(item['relay_before'], -inf))
+    rows = delivery._read_ledger(engine, [(key, ended, end)])
+    if rows and len(rows[0]) == 1:
+        store = engine.store
+        with store.thread_lock:
+            session = store.get_session(key)
+            if session and not delivery._ambiguous(store, session, ended, end):
+                _, state, error = rows[0][0]
+                if state == 'delivered' or delivery._refused(state, error):
+                    return state
+                return 'pending'
+    return 'pending' if now <= ended + delivery.WINDOW_S else ''
 
 
 def settle_relays(engine):
@@ -542,7 +571,7 @@ def post_pending(engine, identity, proof, row):
                     with store.atomic():
                         _remove(store, key, items, 0)
                     continue
-                if state in {'pending', 'attempting'}:
+                if state == 'pending':
                     return
             overflow = item.get('overflow')
             if overflow:

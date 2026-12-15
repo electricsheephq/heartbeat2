@@ -533,7 +533,8 @@ def relay_output(e, *, turn='relay', **result):
 
 
 @pytest.mark.parametrize('result', ['no_session', 'interrupted', 'failed', 'send_refused',
-                                    'delivered', 'delivered_standalone'])
+                                    'delivered', 'delivered_standalone', 'delivered_with_footer',
+                                    'delivered_with_footer_before_poll', 'other_turn_delivered'])
 def test_fix1_relay_clears_only_after_delivery(rig, ledger, result):
     e = rig.engine
     assert 'Fallback: on' in rig.send('fallback here', thread=None, chat='61', chat_type='dm')
@@ -551,11 +552,28 @@ def test_fix1_relay_clears_only_after_delivery(rig, ledger, result):
         text = relay_output(e, completed=result not in {'failed', 'interrupted'},
                             failed=result == 'failed', interrupted=result == 'interrupted')
         assert queue(e) and e.store.get_meta('reply_copy:' + o.id)
-        if result in {'send_refused', 'delivered', 'delivered_standalone'}:
+        if result == 'other_turn_delivered':
+            e.clock.advance(15)
+            e.intake.pre_llm_call(session_id='relay', turn_id='other', platform='telegram',
+                                  conversation_history=[dict(role='user', display_kind='internal_notification')])
+            e.intake.on_session_end(session_id='relay', turn_id='other', completed=True)
+            insert(ledger, replace(o, ended_at=e.clock.now()), key=DM, oid='other', state='delivered')
+            advance(e, 61)
+            assert queue(e) and e.store.get_meta('reply_copy:' + o.id)
+        elif result == 'send_refused' or result.startswith('delivered'):
+            if result.startswith('delivered_with_footer'):
+                # Hermes v1.0.2 FooteredReply appends this after the model output hook.
+                text += '\n\ntest-model'
             oid = hashlib.sha256(f'{DM}|{mid}|{text}'.encode()).hexdigest()[:24]
             row = replace(o, ended_at=e.clock.now())
-            insert(ledger, row, key=DM, oid=oid, state='failed' if result == 'send_refused' else 'delivered')
-            advance(e, 61)
+            insert(ledger, row, key=DM, oid=oid, content=text,
+                   state='failed' if result == 'send_refused' else 'delivered')
+            if result == 'delivered_with_footer_before_poll':
+                e.clock.advance(15)
+            else:
+                advance(e, 61)
+                if result in {'delivered', 'delivered_standalone'}:
+                    assert not queue(e) and not e.store.get_meta('reply_copy:' + o.id)
     incoming(e, rig, target)
     assert posted == ([REPLY] if not result.startswith('delivered') else [])
     assert not queue(e) and not e.store.get_meta('reply_copy:' + o.id)

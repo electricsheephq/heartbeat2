@@ -46,7 +46,7 @@ def _candidates(store, now, cursor):
             """, (OBLIGATION, now-86400, now-300, UNDELIVERED, *platforms, cursor)).fetchall()
 
 
-def _read_ledger(engine, candidates):
+def _read_ledger(engine, windows):
     try:
         try:
             from hermes_constants import get_process_hermes_home
@@ -58,23 +58,28 @@ def _read_ledger(engine, candidates):
         with closing(sqlite3.connect(uri, uri=True, timeout=0)) as db:
             return [db.execute("""SELECT obligation_id, state, last_error FROM delivery_obligations
                 WHERE session_key=? AND created_at BETWEEN ? AND ? ORDER BY created_at LIMIT 2""",
-                (key, ended, ended+WINDOW_S)).fetchall() for _, _, _, key, ended, _ in candidates]
+                window).fetchall() for window in windows]
     except Exception as exc:
         engine.log.debug('Hermes delivery ledger unavailable (%s)', type(exc).__name__)
         return []
 
 
-def _ambiguous(store, session, occurrence):
-    start, end = occurrence.ended_at-5, occurrence.ended_at+WINDOW_S
+def _ambiguous(store, session, ended, end, occurrence=None):
+    start = ended - 5
     if session.last_human_at is not None and start <= session.last_human_at <= end:
         return True
     key = session.session_key
+    wid, dedupe = (occurrence.wake_id, occurrence.dedupe_key) if occurrence else (None, None)
     return store.connection.execute("""SELECT 1 FROM events
         WHERE session_key=? AND created_at BETWEEN ? AND ? AND kind='human_message'
         UNION ALL SELECT 1 FROM occurrences o JOIN wakes w ON w.id=o.wake_id
         WHERE w.session_key=? AND o.started_at BETWEEN ? AND ?
-          AND (o.wake_id<>? OR o.dedupe_key<>?) LIMIT 1""",
-        (key, start, end, key, start, end, occurrence.wake_id, occurrence.dedupe_key)).fetchone()
+          AND (? IS NULL OR o.wake_id<>? OR o.dedupe_key<>?) LIMIT 1""",
+        (key, start, end, key, start, end, wid, wid, dedupe)).fetchone()
+
+
+def _refused(state, error):
+    return state == 'abandoned' or (state == 'failed' and not (error or '').lower().startswith(WAITING))
 
 
 def _settle(engine, candidate, obligation, now):
@@ -89,7 +94,8 @@ def _settle(engine, candidate, obligation, now):
                 or o.ended_at != ended or o.delivered != delivered or o.state != 'done'):
             return
         checked = store.get_meta(OBLIGATION+o.id)
-        if checked == 'settled' or (checked and checked != obligation_id) or _ambiguous(store, session, o):
+        if (checked == 'settled' or (checked and checked != obligation_id)
+                or _ambiguous(store, session, ended, ended + WINDOW_S, o)):
             return
         # Intake increments only when the owner hasn't written since the wake started.
         silent = o.started_at is not None and (session.last_human_at is None or session.last_human_at <= o.started_at)
@@ -153,11 +159,12 @@ def reconcile(engine):
     if not candidates:
         return
     engine._delivery_cursor = candidates[-1][0]
-    for candidate, rows in zip(candidates, _read_ledger(engine, candidates)):
+    windows = [(key, ended, ended + WINDOW_S) for _, _, _, key, ended, _ in candidates]
+    for candidate, rows in zip(candidates, _read_ledger(engine, windows)):
         if len(rows) != 1:
             continue
         _, state, error = rows[0]
-        if state in {'abandoned', 'delivered'} or (state == 'failed' and not (error or '').lower().startswith(WAITING)):
+        if state == 'delivered' or _refused(state, error):
             with store.fallback_lock:
                 routed = _settle(engine, candidate, rows[0], now)
             if routed:
