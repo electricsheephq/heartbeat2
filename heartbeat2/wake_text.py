@@ -28,12 +28,21 @@ LATE_NOTE_S = 15 * 60
 LIVE_THREAD_S = 30 * 60
 
 
-def live_thread(session: Session, now: float) -> bool:
-    """The owner wrote within LIVE_THREAD_S and after the chat's last wake turn: a conversation is live."""
+def live_thread(wake: Wake, session: Session, now: float, *, message_held: str = '') -> bool:
+    """A conversation is live: the owner wrote within LIVE_THREAD_S, after this wake was armed and after the chat's
+    last wake turn. Held messages, report-backs and built-in wakes keep the ordinary contract."""
     human = session.last_human_at
-    if human is None or not 0 <= now - human <= LIVE_THREAD_S:
+    if message_held or wake.trigger_json.get('report_back') or wake.trigger_json.get('builtin'):
+        return False
+    if human is None or not 0 <= now - human <= LIVE_THREAD_S or human <= wake.created_at:
         return False
     return session.last_wake_turn_at is None or human > session.last_wake_turn_at
+
+
+def quiet_live(wake: Wake) -> bool:
+    """Roles, own time and the agent's own watchers work quietly in a live thread; owner-asked watchers report."""
+    return bool(wake.role or wake.trigger_json.get('own_time')
+                or wake.kind in PROBE_KINDS | EVENT_KINDS and not (owner_class(wake) or agreed_watcher(wake)))
 
 def _age(seconds: float, *, minute_suffix: str = 'm') -> str:
     minutes = max(0, int(seconds // 60))
@@ -144,15 +153,15 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
     if missed:
         contract = ['Contract: report only. Do not do the work the note describes: it is too late for that. Tell the owner in one line that '
                     'this reminder was missed, what it was and when it was due, then call pulse(action="respond", outcome="done", notify=true, summary=…).']
-    elif not live_thread(session, now):
+    elif not live_thread(wake, session, now, message_held=message_held):
         contract = ['Contract: this turn is yours to act on. Do the work the note describes, then ' + respond]
-    elif wake.role or wake.trigger_json.get('own_time') or wake.kind in PROBE_KINDS | EVENT_KINDS:
+    elif quiet_live(wake):
         contract = [f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). Don't take that thread over: "
                     "do this work quietly (notify=false) unless the owner must hear it now; then say it in one line and carry on "
                     "with the thread. Then " + respond]
     else:
         contract = [f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). Don't drop that thread.",
-                    '- If the note is a reminder for the owner, tell them in one line in the flow of the conversation '
+                    '- If the note is a reminder for the owner or something they asked to be told, tell them in one line in the flow of the conversation '
                     '("Quick reminder: …"), then carry on where you were.',
                     ('- If it is work the owner asked for at this time, park the thread in one line (for example "Pausing X for '
                      'the 08:30 check, back in a moment"), do it, then return to the thread.' if owner_class(wake) else

@@ -1939,7 +1939,9 @@ def gateway_trace(package, home, clock, monkeypatch):
                 db.upsert_session(model.Session(wid, platform, 'dm', wid, wid))
                 db.create_wake(model.Wake(wid, 'Check the task.', kind, id=wid, platform=platform,
                                           chat_type='dm', armed_session_id=wid, next_due_at=clock.now(),
-                                          base_interval_s=600, eff_interval_s=600))
+                                          base_interval_s=600, eff_interval_s=600,
+                                          # Armed with the owner's 'hello' below, so no live thread: same contract as v0.4.34.
+                                          created_at=clock.now()))
             # Include orphaned ledger history left by an older store, plus expired events
             # and metadata. The differential checks the complete tables after GC.
             db.connection.execute('PRAGMA foreign_keys=OFF')
@@ -1963,7 +1965,9 @@ def gateway_trace(package, home, clock, monkeypatch):
                 trace.append((engine.status(), ctx.calls[:], sends[:], {
                     # The older schema has no destination thread column.
                     table: sorted(tuple(row[name] for name in row.keys() if name!='thread_id')
-                                  for row in db.connection.execute(f'SELECT * FROM {table}'))
+                                  for row in db.connection.execute(f'SELECT * FROM {table}')
+                                  # v0.4.34 has no live-thread counts (counts only, added later).
+                                  if not (table == 'meta' and row['key'] == 'wake_live_thread_counts'))
                     for table in ('meta', 'sessions', 'wakes', 'occurrences', 'ledger', 'events')}))
             assert len(sends) == 1 and 'window is closed' in sends[0][1]
 

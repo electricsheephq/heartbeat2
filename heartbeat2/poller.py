@@ -1847,10 +1847,10 @@ class Poller:
         text=self.render_occurrence(w,o,session,held_by=held_by,message_held=message_held,
                                     cache_line=cache_line,handoffs=handoffs,held_reports=reports)
         from .wake_text import offers_stop_hint
-        if o.attempt<=1 and not is_keep_warm(w): self.count_live_thread(session)
         offered=not is_keep_warm(w) and offers_stop_hint(w,session,stop_hint=self.policy.stop_hint,
             stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',message_held=message_held)
         s.set_meta('stop_hint_offered:'+o.id,'1' if offered else '')
+        if o.attempt<=1 and not is_keep_warm(w): self.count_live_thread(w,session,message_held)
         if not self.eligible():
             # Lost the home after claiming: give the claim back unsent, as it was.
             if health.get('trial')==o.id:
@@ -1925,7 +1925,7 @@ class Poller:
                 governor.error(self,s.get_wake(w.id))
             else: self.refund_claimed(o,'inject_failed')
 
-    def count_live_thread(self,session):
+    def count_live_thread(self,w,session,message_held=''):
         # Counts only, per local day (last 14 days): how many wake turns landed while the owner was mid-conversation.
         from .wake_text import live_thread
         s=self.store
@@ -1935,7 +1935,7 @@ class Poller:
         day=local_day(self.clock.now(),self.policy.resolved_timezone())
         try: live,total=(int(n) for n in counts.get(day) or (0,0))
         except (TypeError,ValueError): live,total=0,0
-        counts[day]=[live+int(live_thread(session,self.clock.now())),total+1]
+        counts[day]=[live+int(live_thread(w,session,self.clock.now(),message_held=message_held)),total+1]
         s.set_meta(LIVE_THREAD_COUNTS,json.dumps({k:counts[k] for k in sorted(counts)[-14:]}))
 
     def render_occurrence(self,w,o,session,*,held_by='',message_held='',cache_line='',handoffs='',held_reports=''):

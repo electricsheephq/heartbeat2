@@ -26,14 +26,15 @@ def setup(clock):
 def test_live_thread_window_and_order(clock):
     setup(clock)
     now = clock.now()
-    assert live_thread(Session('s', last_human_at=now - 300), now)
-    assert live_thread(Session('s', last_human_at=now - LIVE_THREAD_S), now)
-    assert not live_thread(Session('s', last_human_at=now - LIVE_THREAD_S - 1), now)
-    assert not live_thread(Session('s', last_human_at=None), now)
-    assert not live_thread(Session('s', last_human_at=now + 60), now)
+    w = Wake('s', 'n', 'at', id='w_x', created_at=now - 3600)
+    assert live_thread(w, Session('s', last_human_at=now - 300), now)
+    assert live_thread(w, Session('s', last_human_at=now - LIVE_THREAD_S), now)
+    assert not live_thread(w, Session('s', last_human_at=now - LIVE_THREAD_S - 1), now)
+    assert not live_thread(w, Session('s', last_human_at=None), now)
+    assert not live_thread(w, Session('s', last_human_at=now + 60), now)
     # The owner's last message came before the last wake turn: no conversation is live.
-    assert not live_thread(Session('s', last_human_at=now - 300, last_wake_turn_at=now - 200), now)
-    assert live_thread(Session('s', last_human_at=now - 200, last_wake_turn_at=now - 300), now)
+    assert not live_thread(w, Session('s', last_human_at=now - 300, last_wake_turn_at=now - 200), now)
+    assert live_thread(w, Session('s', last_human_at=now - 200, last_wake_turn_at=now - 300), now)
 
 
 def test_quiet_chat_keeps_the_old_contract(clock):
@@ -66,7 +67,7 @@ def test_roles_own_time_and_watchers_never_take_the_thread_over(clock):
     session = Session('s', last_human_at=clock.now() - 300)
     role = Wake('s', 'Keep the inbox triaged.', 'every', id='w_role0001', role=True, created_at=clock.now() - 3600)
     own = Wake('s', 'Own time.', 'every', id='w_own00001', trigger_json={'own_time': True}, created_at=clock.now() - 3600)
-    watcher = Wake('s', 'Tell me when the build is green.', 'command', id='w_watch001', created_at=clock.now() - 3600)
+    watcher = Wake('s', 'Tell me when the build is green.', 'command', id='w_watch001', creator='agent', created_at=clock.now() - 3600)
     for wake in (role, own, watcher):
         text = render(clock, wake, session)
         assert "Don't take that thread over: do this work quietly (notify=false) unless the owner must hear it now" in text
@@ -86,13 +87,44 @@ def test_counts_per_local_day_are_kept_for_14_days():
     fake = SimpleNamespace(store=SimpleNamespace(get_meta=store.get, set_meta=store.__setitem__),
                            clock=SimpleNamespace(now=lambda: now), policy=SimpleNamespace(resolved_timezone=lambda: 'UTC'))
     now = datetime.fromisoformat('2026-12-17T01:00:00+00:00').timestamp()
-    Poller.count_live_thread(fake, Session('s', last_human_at=now - 60))
-    Poller.count_live_thread(fake, Session('s', last_human_at=now - 7200))
+    W = Wake('s', 'n', 'at', id='w_c', created_at=now - 3600)
+    Poller.count_live_thread(fake, W, Session('s', last_human_at=now - 60))
+    Poller.count_live_thread(fake, W, Session('s', last_human_at=now - 7200))
     assert json.loads(store[LIVE_THREAD_COUNTS]) == {'2026-12-17': [1, 2]}
     store[LIVE_THREAD_COUNTS] = json.dumps({f'2026-11-{d:02d}': [0, 1] for d in range(1, 21)} | {'2026-12-17': 'bad'})
-    Poller.count_live_thread(fake, Session('s', last_human_at=None))
+    Poller.count_live_thread(fake, W, Session('s', last_human_at=None))
     counts = json.loads(store[LIVE_THREAD_COUNTS])
     assert len(counts) == 14 and counts['2026-12-17'] == [0, 1]
     store[LIVE_THREAD_COUNTS] = 'not json'
-    Poller.count_live_thread(fake, Session('s'))
+    Poller.count_live_thread(fake, W, Session('s'))
     assert json.loads(store[LIVE_THREAD_COUNTS]) == {'2026-12-17': [0, 1]}
+
+
+def test_arming_message_alone_is_not_a_live_thread(clock):
+    setup(clock)
+    now = clock.now()
+    wake = at_wake(clock, creator='agent')
+    wake = Wake(wake.session_key, wake.note, 'at', id=wake.id, creator='agent', created_at=now - 600)
+    # The owner's last message armed this wake ("in 10 min check the deploy") and they have gone quiet since.
+    assert not live_thread(wake, Session('s', last_human_at=now - 601), now)
+    assert NORMAL in render(clock, wake, Session('s', last_human_at=now - 601))
+    assert live_thread(wake, Session('s', last_human_at=now - 60), now)
+
+
+def test_held_messages_report_backs_and_builtins_keep_the_old_contract(clock):
+    setup(clock)
+    session = Session('s', last_human_at=clock.now() - 300)
+    assert NORMAL in render(clock, at_wake(clock, creator='agent'), session, message_held='quiet_hours')
+    for trigger in ({'report_back': True}, {'builtin': True}):
+        wake = Wake('s', 'Pass on what still matters.', 'at', id='w_rb000001', creator='agent',
+                    trigger_json=trigger, created_at=clock.now() - 3600)
+        assert NORMAL in render(clock, wake, session) and LIVE not in render(clock, wake, session)
+
+
+def test_owner_asked_watcher_reports_in_the_flow(clock):
+    setup(clock)
+    watcher = Wake('s', 'Tell me when the build is green.', 'command', id='w_watch002', creator='user',
+                   created_at=clock.now() - 3600)
+    text = render(clock, watcher, Session('s', last_human_at=clock.now() - 300))
+    assert "Don't take that thread over" not in text
+    assert 'a reminder for the owner or something they asked to be told, tell them in one line' in text
