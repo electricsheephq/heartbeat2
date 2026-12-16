@@ -158,9 +158,21 @@ class Occurrence:
         return f"{self.wake_id}/{self.dedupe_key}"
 
 
-def reads_outside_text(o: Occurrence) -> bool:
+GATE_INPUT_PREFIX = 'gate_input:'
+NEW_GATE_WORK = 'new_gate_work'
+
+
+def reads_gate_text(store, o: Occurrence) -> bool:
+    if store.get_meta(GATE_INPUT_PREFIX+o.id): return True
+    # Claims and finished new-work turns recorded before provenance had its own key.
+    shown=store.get_meta('handoff_shown:'+o.id) or ''
+    return shown.startswith('{') or shown==NEW_GATE_WORK
+
+
+def reads_outside_text(o: Occurrence, *, store=None) -> bool:
     # A run row is HeartBeat's own only with exactly its run line; appended or overwritten text is outside text.
-    return bool(o.payload_json) and not (o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.payload_json == [RUN_PAYLOAD])
+    return (bool(o.payload_json) and not (o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.payload_json == [RUN_PAYLOAD])
+            or store is not None and reads_gate_text(store,o))
 
 
 @dataclass(frozen=True)

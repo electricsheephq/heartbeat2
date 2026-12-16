@@ -20,6 +20,8 @@ def obj(properties):
 
 STR = {'type': 'string'}
 BOOL = {'type': 'boolean'}
+GATE_EVENTS = frozenset({'kanban_completed','kanban_blocked','kanban_worker_exited','reaction','message_edited'})
+
 PARAMETERS = obj({
     'action': {'type': 'string', 'enum': ['create', 'list', 'desk', 'update', 'pause', 'resume', 'cancel', 'respond', 'off', 'span', 'bridge']},
     'op': {'type': 'string', 'enum': ['set', 'shelve', 'switch', 'done', 'list', 'tuck', 'withdraw', 'import']},
@@ -27,7 +29,7 @@ PARAMETERS = obj({
     'text': STR, 'path': STR, 'split': STR, 'state': STR, 'before': STR,
     'minutes': {'type': 'integer', 'minimum': 1}, 'turns': {'type': 'integer', 'minimum': 1},
     'id': STR, 'title': STR, 'note': STR, 'reason': STR, 'pause_for': STR,
-    'trigger': obj({**{k: STR for k in ('kind','at','every','cron','after','path','pattern','url','check_every','deadline','cwd','task_id','board','message_id')},
+    'trigger': obj({**{k: STR for k in ('kind','at','every','cron','after','path','pattern','url','check_every','deadline','cwd','task_id','board','message_id','refire_after')},
                     'fire_on': {'type':'string','enum':['change','success','failure','json']},
                     'pid': {'type':'integer'}, 'command': {'type':'array','items':STR},
                     'emojis': {'type':'array','items':STR}}),
@@ -50,7 +52,8 @@ RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
 DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake; '
-               'cancel to end it; off to stop checks for this chat. Use span with optional minutes and turns during own time '
+               'cancel to end it; off to stop checks for this chat. A JSON command or supported event watcher can set handoff_to '
+               'to feed a same-chat role without a turn of its own. Use span with optional minutes and turns during own time '
                'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
                'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), '
                'tuck (text), withdraw (id), list (optional before), or import (path, split, optional state). '
@@ -121,7 +124,7 @@ def filter_text(w, limit=None):
     if w.kind in {'kanban_completed','kanban_blocked','kanban_worker_exited'}:
         if 'task_id' in t: text+=f' for task {v(t["task_id"])}'
         if 'board' in t: text+=f' on board {v(t["board"])}'
-    if w.kind=='reaction':
+    if w.kind in {'reaction','message_edited'}:
         if 'message_id' in t: text+=f' on message {v(t["message_id"])}'
         if t.get('emojis'): text+=' for '+v(' '.join(t['emojis']))
     return text
@@ -319,16 +322,24 @@ class Tool:
                     return bridge_op(e, args, s, flight, session_id)
                 # The turn's own flight, even after /pulse warm off or a cancel ended its occurrence mid-turn.
                 retained = flight or (e.intake.flights.get(session_id) if created_in == 'wake_turn' else None)
-                if 'handoff_to' in args:
-                    if action not in {'create','update'} or action == 'create' and not args.get('role'):
+                linking = 'handoff_to' in args
+                source = e.store.get_wake(args.get('id','')) if action=='update' else None
+                role_source = source.role if source is not None else args.get('role',False)
+                previous = e.store.get_meta('handoff_to:'+source.id) if source is not None and not role_source else None
+                if linking or previous:
+                    if action not in {'create','update'}:
                         return {'error':'handoff_role_only'}
-                    if action == 'update':
-                        source = e.store.get_wake(args.get('id',''))
-                        if source is not None and not source.role:
+                    trigger = args.get('trigger', source.trigger_json if source is not None else {})
+                    kind = trigger.get('kind', source.kind if source is not None else '')
+                    if not role_source and not (previous and linking and args['handoff_to']==''):
+                        if kind not in PROBE_KINDS|EVENT_KINDS and (source is not None or action=='create'):
                             return {'error':'handoff_role_only'}
-                    if retained and retained.untrusted:
+                        if kind in PROBE_KINDS|EVENT_KINDS and not (
+                                kind in GATE_EVENTS or kind=='command' and trigger.get('fire_on')=='json'):
+                            return {'error':'handoff_gate_kinds'}
+                    if linking and retained and retained.untrusted:
                         return {'error':'untrusted_handoff'}
-                    if not isinstance(args['handoff_to'], str):
+                    if linking and not isinstance(args['handoff_to'], str):
                         raise ValueError('handoff_to must be a string')
                 if action == 'respond':
                     return self.respond(args, flight)
@@ -342,14 +353,14 @@ class Tool:
                         **({'no_ping_reason':no_ping_reason(e.store,s,e.policy,e.clock.now())}
                            if is_keep_warm(w) and w.status=='active' and w.next_due_at is None else {}),
                         **({'delivery_note':note} if (note := backend_delivery_note(e.store,w)) else {}),
-                        **({'handoff_to':target} if w.role and (target := e.store.get_meta('handoff_to:'+w.id)) else {})}
+                        **({'handoff_to':target} if (target := e.store.get_meta('handoff_to:'+w.id)) else {})}
                         for w in e.store.list_wakes(s.session_key)]}
                 if action == 'desk':
                     from .desk import render_desk
                     turn = (e.store.get_occurrence(flight.wake_id, flight.dedupe_key)
                             if flight is not None and not flight.invalid else None)
                     return {'ok':True,'desk':render_desk(e,s,clock=e.clock,timezone=e.policy.resolved_timezone(),
-                                                         policy=e.policy,turn=turn)}
+                                                         policy=e.policy,turn=turn,wake_turn=created_in=='wake_turn')}
                 if action == 'off':
                     e.store.cas_session(s.session_key, {'enabled':s.enabled}, enabled=False)
                     for span in e.store.span_list(s.session_key, open_only=True):
@@ -359,7 +370,7 @@ class Tool:
                     if e.store.backend and not e.eligible():
                         return {'error':'non_gateway', 'detail':APP_BACKEND_REFUSAL}
                     if 'handoff_to' in args:
-                        error = self.handoff_target(args['handoff_to'], s.session_key)
+                        error = self.handoff_target(args['handoff_to'], s.session_key, active_only=not role_source)
                         if error: return error
                     if not s.enabled:
                         return {'error':'session_off'}
@@ -435,7 +446,7 @@ class Tool:
                     if action == 'update' and 'role' in args:
                         return {'error':'role_is_fixed'}
                     if 'handoff_to' in args:
-                        error = self.handoff_target(args['handoff_to'], s.session_key, w.id)
+                        error = self.handoff_target(args['handoff_to'], s.session_key, w.id, active_only=not w.role)
                         if error: return error
                     if action == 'update' and w.trigger_json.get('builtin') and any(k in args for k in ('trigger','until','babysit','pacing')):
                         return {'error':'builtin_settings_owned','detail':'Own time is set in Settings (own_time_hours).' if w.trigger_json.get('own_time')
@@ -452,6 +463,7 @@ class Tool:
                         continue
                     clamps = {}
                     owner_lowered = False
+                    gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
                             return {'error':'session_off'}
@@ -540,7 +552,7 @@ class Tool:
                                        and (candidate.kind == 'at' or candidate.kind in PROBE_KINDS|EVENT_KINDS))
                             if granted:
                                 candidate = replace(candidate,owner_requested=True)
-                            elif action == 'resume' or changed:
+                            elif action == 'resume' or changed or gate_changed:
                                 candidate = replace(candidate,owner_requested=False)
                         if action == 'resume':
                             candidate = replace(candidate,status='active',status_reason='')
@@ -552,8 +564,14 @@ class Tool:
                         candidate = replace(w,status='paused' if action=='pause' else 'cancelled',
                                             status_reason='agent_timed' if pause_seconds is not None else 'agent')
                     updates = {k:v for k,v in asdict(candidate).items() if k not in {'id','session_key','created_at','updated_at','version'} and v != getattr(w,k)}
-                    if updates and not e.store.cas_wake(w.id,w.status,expected_version=w.version,**updates):
+                    if (updates or gate_changed) and not e.store.cas_wake(w.id,w.status,expected_version=w.version,**updates):
                         return {'error':'concurrent_change'}
+                    if gate_changed:
+                        e.store.set_meta('gate_handed:'+w.id,'')
+                        e.store.set_meta('gate_check:'+w.id,'')
+                        if e.store.get_meta('gate_events:'+w.id): e.store.set_meta('gate_events:'+w.id,'')
+                        if not previous:
+                            e.cancel_occurrences(w.id,'became_gate',preserve_started=True)
                     if action in {'pause','cancel'}:
                         e.cancel_occurrences(w.id,'paused' if action=='pause' else 'cancelled',preserve_started=True)
                     pause_until = None
@@ -587,13 +605,14 @@ class Tool:
             e.log.warning('pulse tool failed', exc_info=True)
             return {'error':'engine_error'}
 
-    def handoff_target(self, target_id, session_key, source_id=None):
+    def handoff_target(self, target_id, session_key, source_id=None, *, active_only=False):
         if not target_id: return None
         target = self.engine.store.get_wake(target_id)
         detail = ('The handoff target does not exist.' if target is None else
                   'The handoff target is not a role.' if not target.role else
                   'The handoff target is in another chat.' if target.session_key != session_key else
                   'A role cannot hand off to itself.' if target.id == source_id else
+                  'The gate target must be active.' if active_only and target.status!='active' else
                   'The handoff target must be active or paused.' if target.status not in {'active','paused'} else '')
         return {'error':'handoff_target','detail':detail} if detail else None
 
@@ -761,8 +780,8 @@ class Tool:
             if any(not isinstance(trigger[k],str) or not trigger[k].strip() for k in ('task_id','board') if k in trigger):
                 raise ValueError('task_id and board must be non-empty strings')
         if 'message_id' in trigger:
-            if kind!='reaction':
-                raise ValueError('message_id applies to reaction triggers')
+            if kind not in {'reaction','message_edited'}:
+                raise ValueError('message_id applies to reaction triggers or message_edited triggers')
             if not isinstance(trigger['message_id'],str) or not trigger['message_id'].strip():
                 raise ValueError('message_id must be a non-empty string')
         if 'deadline' in args.get('trigger',{}) and kind not in PROBE_KINDS | EVENT_KINDS:
@@ -819,6 +838,9 @@ class Tool:
             except RuntimeError: raise ValueError('command cwd must be a directory') from None  # ~unknown-user
             if not cwd.is_absolute(): cwd=Path(home)/cwd
             if not cwd.is_dir(): raise ValueError('command cwd must be a directory')
+        if 'refire_after' in trigger and (kind!='command' or trigger.get('fire_on')!='json'
+                or not 3600 <= parse_duration(trigger['refire_after']) <= 86400):
+            raise ValueError('refire_after applies to JSON commands and must be between 1h and 24h')
         if kind=='url':
             from .probes import classify_url
             classify_url(trigger.get('url'), e.policy.url_allow_private)

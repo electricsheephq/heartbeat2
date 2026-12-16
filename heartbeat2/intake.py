@@ -524,6 +524,11 @@ class Intake:
     def _rebind_recurring(self,w,session_id,reason):
         s=self.engine.store
         if s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id):
+            if w.role:
+                key='handoff_in:'+w.id
+                items=json.loads(s.get_meta(key) or '[]')
+                kept=[item for item in items if not item.get('gate')]
+                if kept!=items: s.set_meta(key,json.dumps(kept))
             # A turn claimed or running in the old conversation ends there, as an orphaned wake's does.
             for o in s.list_occurrences(w.id):
                 if o.state in {'claimed','started'}:
@@ -766,7 +771,8 @@ class Intake:
                             e.interrupt(o,'restart')
                             w=s.get_wake(wid)
                             s.cas_session(key,{'busy_since':None},busy_since=now,busy_epoch=e.epoch)  # this replay turn is running
-                        self.flights[session_id]=Flight(key,session_id,turn_id,wid,dedupe,attempt,untrusted=reads_outside_text(o) or bool(w.trigger_json.get('report_back')),invalid=True,replay=True)
+                        self.flights[session_id]=Flight(key,session_id,turn_id,wid,dedupe,attempt,
+                            untrusted=reads_outside_text(o,store=s) or bool(w.trigger_json.get('report_back')),invalid=True,replay=True)
                         stamp='resumed_turn:'+hashlib.sha256((session_id+':'+turn_id).encode()).hexdigest()
                         updates={'model_turns':w.model_turns+1}
                         if w.status!='paused' and (not w.status_reason or w.status in {'failed','done'}):
@@ -788,7 +794,12 @@ class Intake:
                 if not invalid and w.armed_session_id and w.armed_session_id!=session_id:
                     tip=e.compression_tip(w.armed_session_id)
                     if self._continues(tip,session_id,session):
-                        s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id)
+                        if s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id) and w.role:
+                            # A marker can be the first turn at the tip. Move its linked gates with the role.
+                            for gate in s.list_wakes(key):
+                                if (gate.armed_session_id==w.armed_session_id and gate.status in {'active','paused','proposed'}
+                                        and e.gate_target(gate)==w.id):
+                                    s.cas_wake(gate.id,gate.status,expected_version=gate.version,armed_session_id=session_id)
                         w=s.get_wake(wid)
                     else:
                         invalid=True
@@ -800,8 +811,8 @@ class Intake:
                     invalid=True
                 if not invalid and e.quiet_began_while_queued(w,o,now): invalid=True
                 # A report-back relays watcher results, which come from outside text, so it is fenced like the watcher turns
-                # that wrote them; role and own-time turns are never shown those reports (#137).
-                untrusted=reads_outside_text(o) or bool(w.trigger_json.get('report_back'))
+                # that wrote them; role and own-time turns only get reports without outside text (#137).
+                untrusted=reads_outside_text(o,store=s) or bool(w.trigger_json.get('report_back'))
                 flight=Flight(key,session_id,turn_id,wid,dedupe,attempt,untrusted,invalid)
                 existing=self.flights.get(session_id)
                 if existing and existing.wake_id==wid and existing.dedupe_key==dedupe and existing.attempt==attempt:
@@ -1290,8 +1301,11 @@ class Intake:
             if shown:
                 items=json.loads(s.get_meta('handoff_in:'+w.id) or '[]')
                 consumed=json.loads(shown)
-                s.set_meta('handoff_in:'+w.id,json.dumps([item for item in items if item['occ'] not in consumed]))
-                s.set_meta('handoff_shown:'+o.id,'')
+                gated=isinstance(consumed,dict)
+                ids=consumed['occ'] if gated else consumed
+                s.set_meta('handoff_in:'+w.id,json.dumps([item for item in items if item['occ'] not in ids]))
+                # Keep the new-work mark with the occurrence's existing GC-managed metadata.
+                s.set_meta('handoff_shown:'+o.id,governor.NEW_GATE_WORK if gated and consumed['new'] else '')
             if f.scratch is not None:
                 s.cas_wake(w.id,w.status,expected_version=w.version,scratch=f.scratch)
             owner_engaged=False

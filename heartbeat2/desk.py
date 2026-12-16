@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 
 from .commands import QUIET_ALL_DAY, _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window
-from .model import reads_outside_text
+from .model import reads_gate_text, reads_outside_text
 from .policy import is_watcher, is_keep_warm, agreed_watcher
 from .schedule import quiet_end, zone
 from .wake_text import _age
@@ -37,7 +37,7 @@ def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_on
     # Results of turns that read outside text go only to the owner and the fenced report-back turn (#137).
     # Under the unanswered mute a report-back passes on only the results of watchers the owner asked for (#108).
     pending = [o for o in (agreed_reports(store, session_key) if agreed_only else store.held_reports(session_key))
-               if payload_ok or not reads_outside_text(o)]
+               if payload_ok or not reads_outside_text(o,store=store)]
     shown = pending[:limit]
     lines = []
     for o in shown:
@@ -64,7 +64,7 @@ def _rhythm(wake) -> str:
     return wake.kind
 
 
-def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=len, turn=None) -> str:
+def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=len, turn=None, wake_turn=False) -> str:
     store = getattr(engine_or_store, 'store', engine_or_store)
     now, key = clock.now(), session.session_key
     # The existing command formatters/override resolver need only these read seams.
@@ -74,6 +74,12 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
     wakes = [w for w in store.list_wakes(key) if w.status in {'active', 'paused'}]
     roles = sorted((w for w in wakes if w.role), key=lambda w: (w.updated_at, w.created_at), reverse=True)
     rows = []
+
+    def last_result(o):
+        # A wake's desk must not reintroduce gate text filtered out of its held reports.
+        summary = '' if (wake_turn or turn is not None) and reads_gate_text(store,o) else o.summary
+        return _plain(_clip(_oneline(summary or o.outcome or o.state), 80))
+
     def handoff_suffix(w):
         suffix=''
         target=store.get_wake(store.get_meta('handoff_to:'+w.id) or '')
@@ -89,7 +95,7 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
         last = max(history, key=lambda o: o.ended_at) if history else None
         # Free text loses its backticks: Hermes pairs inline-code backticks across lines, so a stray one anywhere
         # before a cron rhythm (this row's title, or an earlier row's summary or reason) would swallow its code span.
-        summary = _plain(_clip(_oneline(last.summary or last.outcome or last.state), 80)) if last else 'none'
+        summary = last_result(last) if last else 'none'
         today, budget = store.dispatches_today(w.id, zone(timezone)), policy.role_budget(w)
         due = ('paused · ' + _plain(_oneline(w.status_reason or 'paused')) if w.status == 'paused'
                else 'resting until tomorrow' if today >= budget
@@ -106,7 +112,7 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
         if last is None or now - last.ended_at > 86400: continue
         if session.last_human_at is not None and last.ended_at <= session.last_human_at: continue
         title = _plain(_clip(_oneline(w.title or w.note), 80))
-        summary = _plain(_clip(_oneline(last.summary or last.outcome or last.state), 80))
+        summary = last_result(last)
         rows.append(f'- done role {w.id} {title} · finished {_time(view, last.ended_at, compact=True)} · last: {summary}'+handoff_suffix(w))
     other = [w for w in wakes if not w.role and w.status == 'active' and not is_keep_warm(w)]
     due = [(t, w) for w in other for t in (w.next_due_at, w.deadline_at) if t is not None]

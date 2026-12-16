@@ -22,7 +22,7 @@ from typing import Any
 
 from .clock import Clock
 from .grants import UNKNOWN_THREAD, grant_scope, thread_unknown
-from .model import (Wake, Occurrence, Session, Span, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES,
+from .model import (Wake, Occurrence, Session, Span, KINDS, WAKE_STATUSES, FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, TERMINAL_OCCURRENCE_STATES, span_id_from_key)
 from .schedule import local_day
 from .serving import backend_epoch_alive, gateway_turn_state
@@ -235,7 +235,7 @@ HEADS_UP_PREFIX = 'headsup:'
 FIRST_ACCEPTED_PREFIX = 'first_accepted_at:'
 LONG_WAIT_PREFIX = 'long_wait:'  # the claimed_at a poll kept waiting past ACK_TIMEOUT_S, then 'used'
 OWNER_HOLDS_PREFIX = 'owner_holds:'
-OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown:', HEADS_UP_PREFIX, 'held_since:', 'ignored:', 'inject_failures:',
+OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown:', GATE_INPUT_PREFIX, HEADS_UP_PREFIX, 'held_since:', 'ignored:', 'inject_failures:',
                             'model_refunded:', 'not_before:', 'provider_error:', 'provider_error_at:', 'provider_trial:',
                             'recovered:', 'report_shown:', 'spend:',
                             'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX,
