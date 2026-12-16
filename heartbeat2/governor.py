@@ -224,7 +224,7 @@ def finish(engine,wake,occurrence):
         rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change'
         # Wake totals and ledger message slots count attempts, even if the gateway later refuses delivery.
         s.cas_wake(w.id,w.status,expected_version=w.version,
-            noop_streak=w.noop_streak if new_gate_work(s,occurrence) else 0 if useful else w.noop_streak+int(not rest),
+            noop_streak=0 if useful else w.noop_streak if new_gate_work(s,occurrence) else w.noop_streak+int(not rest),
             error_streak=0,delivered=w.delivered+int(occurrence.delivered),
             **{k:getattr(w,k)+v for k,v in engine.usage_counts(occurrence).items()})
         engine.ledger(w,noops=1-useful,valuable=useful,delivered=int(occurrence.delivered),
@@ -282,9 +282,11 @@ def gate_hold(engine,w,new):
     s=engine.store
     cap=engine.policy.cap_gate(*cap_counts(s,w.session_key))
     if not cap.allowed and not w.trigger_json.get('builtin'): return cap.reason
-    if not s.cas_wake(w.id,'paused',expected_version=w.version,status='active',status_reason=''):
+    # A lifted role starts its idle accounting afresh, as after /pulse keep, or the next ordinary turn re-pauses it.
+    if not s.cas_wake(w.id,'paused',expected_version=w.version,status='active',status_reason='',noop_streak=0):
         return 'concurrent_change'
     s.set_meta('card:'+w.id,'')
+    s.set_meta('ratio_since:'+w.id,str(engine.clock.now()))
     return ''
 
 

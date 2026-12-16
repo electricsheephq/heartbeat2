@@ -137,19 +137,22 @@ def test_gate_lifts_only_idle_pauses(engine, reason):
     e = engine
     role = create(e)
     w = gate(e, role)
-    assert e.store.cas_wake(role.id, 'active', status='paused', status_reason=reason)
+    assert e.store.cas_wake(role.id, 'active', status='paused', status_reason=reason,
+                            noop_streak=e.policy.noop_pause_after)
     check(e, w, ['a'])
     current = e.store.get_wake(role.id)
     if reason in {'governor:noop', 'governor:ratio'}:
         assert current.status == 'active' and current.next_due_at == e.clock.now()
         assert inbox(e, role)[0]['items_new'] == 1
         assert not e.store.get_meta('card:'+role.id)
-        if reason == 'governor:noop':
-            e.store.cas_wake(role.id, 'active', noop_streak=e.policy.noop_pause_after)
-            dispatch_target(e, role)
-            end(e)
-            current = e.store.get_wake(role.id)
-            assert current.status == 'active' and current.noop_streak == e.policy.noop_pause_after
+        # A lifted role starts its idle accounting afresh, as after /pulse keep.
+        assert current.noop_streak == 0
+        assert float(e.store.get_meta('ratio_since:'+role.id)) == e.clock.now()
+        dispatch_target(e, role)
+        end(e)
+        current = e.store.get_wake(role.id)
+        assert current.status == 'active' and current.noop_streak == 0
+        assert governor.pause_rule(e, current) is None
     else:
         assert (current.status, current.status_reason) == ('paused', reason)
         assert not inbox(e, role) and not e.store.get_meta('gate_handed:'+w.id)
@@ -187,7 +190,9 @@ def test_new_work_preserves_streak_and_is_excluded_from_ratio(engine, outcome):
     assert 'Work waiting' in prompt
     end(e, outcome, False)
     current = e.store.get_wake(role.id)
-    assert current.noop_streak == 3 and governor.pause_rule(e, current) is None
+    # New gate work never adds to the streak; a useful turn still clears it.
+    assert current.noop_streak == (3 if outcome == 'no_change' else 0)
+    assert governor.pause_rule(e, current) is None
     prior_noop(e, role, 11)
     assert governor.pause_rule(e, current) == 'ratio'
     e.store.cas_wake(role.id, 'active', ignored_streak=e.policy.ignored_pause_after)
@@ -386,3 +391,21 @@ def test_why_and_status_show_gates_and_held_work(engine):
     e.probe_runner = lambda _: {'error':'probe_failed'}
     e.probes()
     assert ', error, 0 items' in pulse(e, 'why '+role.id)
+
+
+# Guard: a gate's read-check-append runs inside evaluate()'s store transaction, as role-to-role handoffs do.
+def test_gate_handoff_appends_inside_one_transaction(engine, monkeypatch):
+    e = engine
+    role = create(e)
+    w = gate(e, role)
+    seen = []
+    original = e.append_handoff
+
+    def append(*args, **kwargs):
+        seen.append(e.store.connection.in_transaction)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(e, 'append_handoff', append)
+    check(e, w, ['a'])
+    assert seen == [True]
+    assert inbox(e, role)[0]['items_new'] == 1
