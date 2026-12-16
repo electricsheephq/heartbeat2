@@ -1942,7 +1942,7 @@ class Poller:
         # Calendar days, so a DST change can't drop or keep an extra day.
         day=today.isoformat(); cutoff=(today-timedelta(days=13)).isoformat()
         try: n_live,total=(int(n) for n in counts.get(day) or (0,0))
-        except (TypeError,ValueError): n_live,total=0,0
+        except (TypeError,ValueError,OverflowError): n_live,total=0,0
         counts[day]=[n_live+int(live),total+1]
         s.set_meta(LIVE_THREAD_COUNTS,json.dumps({k:counts[k] for k in sorted(counts) if cutoff<=k<=day}))
 

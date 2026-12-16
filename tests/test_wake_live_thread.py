@@ -168,3 +168,5 @@ def test_a_broken_count_never_undoes_an_accepted_turn(engine):
     e.dispatch(o)
     assert e.store.get_occurrence(w.id, o.dedupe_key).state in {'claimed', 'started'}
     assert len(e.ctx.calls) == 1
+    # The malformed entry is replaced, so later counts that day work again.
+    assert json.loads(e.store.get_meta(LIVE_THREAD_COUNTS))[day][1] == 1
