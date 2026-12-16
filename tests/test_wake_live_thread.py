@@ -66,7 +66,7 @@ def test_roles_own_time_and_watchers_never_take_the_thread_over(clock):
     setup(clock)
     session = Session('s', last_human_at=clock.now() - 300)
     role = Wake('s', 'Keep the inbox triaged.', 'every', id='w_role0001', role=True, created_at=clock.now() - 3600)
-    own = Wake('s', 'Own time.', 'every', id='w_own00001', trigger_json={'own_time': True}, created_at=clock.now() - 3600)
+    own = Wake('s', 'Own time.', 'every', id='w_own00001', trigger_json={'builtin': True, 'own_time': True}, created_at=clock.now() - 3600)
     watcher = Wake('s', 'Tell me when the build is green.', 'command', id='w_watch001', creator='agent', created_at=clock.now() - 3600)
     for wake in (role, own, watcher):
         text = render(clock, wake, session)

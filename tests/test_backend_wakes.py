@@ -1940,7 +1940,7 @@ def gateway_trace(package, home, clock, monkeypatch):
                 db.create_wake(model.Wake(wid, 'Check the task.', kind, id=wid, platform=platform,
                                           chat_type='dm', armed_session_id=wid, next_due_at=clock.now(),
                                           base_interval_s=600, eff_interval_s=600,
-                                          # Armed with the owner's 'hello' below, so no live thread: same contract as v0.4.34.
+                                          # create_wake stamps created_at itself; 'hello' lands on the same tick, so no live thread.
                                           created_at=clock.now()))
             # Include orphaned ledger history left by an older store, plus expired events
             # and metadata. The differential checks the complete tables after GC.

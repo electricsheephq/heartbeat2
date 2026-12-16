@@ -32,7 +32,9 @@ def live_thread(wake: Wake, session: Session, now: float, *, message_held: str =
     """A conversation is live: the owner wrote within LIVE_THREAD_S, after this wake was armed and after the chat's
     last wake turn. Held messages, report-backs and built-in wakes keep the ordinary contract."""
     human = session.last_human_at
-    if message_held or wake.trigger_json.get('report_back') or wake.trigger_json.get('builtin'):
+    trigger = wake.trigger_json
+    # Own time is a built-in too, but it belongs in the quiet branch; other built-ins keep the ordinary contract.
+    if message_held or trigger.get('report_back') or trigger.get('builtin') and not trigger.get('own_time'):
         return False
     if human is None or not 0 <= now - human <= LIVE_THREAD_S or human <= wake.created_at:
         return False
