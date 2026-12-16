@@ -1102,6 +1102,9 @@ class Poller:
         if details.get('gate') and not details['items_new'] and any(
                 item.get('gate') and item['from']==source.id and item['items_new']>0 for item in items):
             return False  # Keep the new-work receipt until the role can consume it.
+        if 'summary' not in details:
+            # 0.6.4 reads every inbox item's 'summary'; keep gate items readable after a rollback.
+            details={**details,'summary':details.get('message','')}
         items.append({'from':source.id,'title':source.title or source.note,**details,'at':self.clock.now()})
         while len(items)>10:
             # A zero-new gate re-fire goes first: evicting it loses nothing the gate won't report again, while a

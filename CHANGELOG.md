@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.6.5 — 2026-12-17
+
+- **A role can wake only when there is work.** A JSON command watcher (`fire_on: json`) can set `handoff_to` to a role in the same chat, and so can a `kanban_completed`, `kanban_blocked`, `kanban_worker_exited`, `reaction` or `message_edited` watcher. That watcher is then a gate:
+  - When it fires it runs no turn of its own and costs nothing. It adds its message (up to 500 characters) to the role's handoff inbox and makes the role due, within the role's normal limits.
+  - A JSON gate can list `items` in `state.value` (up to 200 string ids). Only items it hasn't handed over before wake the role, and the same or a smaller list does nothing. The exception is a re-fire after `refire_after` (default 4 hours, 1 to 24 hours). Without `items`, a change in the parsed `state` counts as new. For an event gate, each matching event is new.
+  - A role turn that takes in new gate work never counts toward the idle pause or the low-value pause. New gate work also lifts an idle pause, if the active-wake limits allow, and the role starts its idle count afresh. A pause from `/pulse`, from errors or from ignored messages stays. Re-fires and the role's own timer turns count as before, so a backlog the role can't act on can still pause it.
+  - Gate messages reach the role as outside text: the turn is fenced like a watcher turn. A gate hands over only within the conversation it was armed in, and `/new` drops gate work still queued from the old one.
+  - Work the role couldn't take yet (daily limit, a pause, a busy turn) is kept and offered again. Up to 10 held events per gate are kept, with a count of the rest. When a role's inbox is full, unchanged re-fires make room first, so one gate's re-fires can't push out another gate's new work.
+  - `until.max_fires` counts handoffs. Adding, changing or removing `handoff_to` needs your word again to keep a watcher's owner-requested standing.
+  - `/pulse why <role>` lists its gates, with each gate's last check, items, new items and next re-fire. `/pulse why <gate>` names its role and its last check, and `/pulse status` marks gated roles. A `message_id` filter now also works on `message_edited` watchers.
+  - Known limits (#356): an event that overflowed the held list and matches only after the filter is narrowed is not delivered. After a dispatch that failed for good, the role takes waiting gate work at its next ordinary turn rather than on a re-fire. A rare race can leave a gate on the old conversation when its role moves on.
+
+  (PR #355; follow-ups #356)
+- Rolling back to 0.6.4 needs no database step, but 0.6.4 ignores the gate link: a gate becomes an ordinary watcher with turns of its own, and 0.6.4 shows waiting gate work as a trusted handoff. Before rolling back, cancel your gates and let each gated role take its waiting gate work (`/pulse why <role>` shows none waiting).
+
 ## 0.6.4 — 2026-12-16
 
 - **A reply Hermes will still send is no longer called refused.** Some Hermes builds resend a reply when a dropped relay reconnects. On those, a reply that failed only with `relay transport not connected` now counts as waiting, like flood control: `/pulse why` doesn't show it as `delivered no`, it still counts as unanswered, and it isn't posted to a fallback chat. HeartBeat checks once per start whether the running Hermes does this. On Hermes that doesn't (v1.0.2 gives up after two retries), such a reply still counts as refused and can go to the fallback chat. An abandoned reply, and `relay transport closed`, count as refused as before.

@@ -73,6 +73,7 @@ def test_json_gate_hands_off_without_a_turn_or_spend(engine, monkeypatch):
     e.probes()
     item, = inbox(e, role)
     assert item == {'from': w.id, 'title': 'Waiting work', 'message': ('Work waiting'*100)[:500],
+                    'summary': ('Work waiting'*100)[:500],
                     'items_new': 2, 'at': e.clock.now(), 'gate': True, 'occ': item['occ']}
     assert e.store.get_wake(role.id).next_due_at == e.clock.now()
     e.dispatch_pending()
@@ -870,3 +871,18 @@ def test_zero_new_refires_from_other_gates_never_evict_new_work(engine):
     items = inbox(e, role)
     assert len(items) == 10
     assert [item['occ'] for item in items if item['items_new']] == [f'{a.id}/g:new']
+
+
+# Rollback safety: 0.6.4 renders every handoff inbox item with item['summary'] (poller.py:1639 there), so gate items
+# carry it too. 0.6.5 prefers 'message', so this changes nothing on 0.6.5.
+def test_gate_inbox_items_stay_readable_by_064(engine):
+    e = engine
+    role = create(e)
+    w = gate(e, role)
+    check(e, w, ['a'])
+    items = inbox(e, role)
+    assert items and all(item['summary'] == item['message'] for item in items)
+    v = gate(e, role, 'reaction', emojis=['👍'])
+    assert e.store.add_event(v.kind, '👍', {'emojis': ['👍'], 'text': 'Synthetic outside text'}, session_key=KEY)
+    e.events()
+    assert all('summary' in item and 'title' in item and 'from' in item and 'occ' in item for item in inbox(e, role))
