@@ -36,6 +36,7 @@ RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
 MAX_PENDING_GATE_EVENTS = 10
 EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
+GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
 OUTAGES_KEPT = 50
 ACK_TIMEOUT_S = 600      # an accepted gateway wake that hasn't started after this much quiet is sent again
@@ -1102,6 +1103,10 @@ class Poller:
         if details.get('gate') and not details['items_new'] and any(
                 item.get('gate') and item['from']==source.id and item['items_new']>0 for item in items):
             return False  # Keep the new-work receipt until the role can consume it.
+        if 'summary' not in details:
+            # 0.6.4 reads every inbox item's 'summary' under a trusted header, so a gate item carries a placeholder
+            # there, never its outside text; 0.6.5 shows 'message' inside the untrusted fence.
+            details={**details,'summary':GATE_ROLLBACK_SUMMARY}
         items.append({'from':source.id,'title':source.title or source.note,**details,'at':self.clock.now()})
         while len(items)>10:
             # A zero-new gate re-fire goes first: evicting it loses nothing the gate won't report again, while a
