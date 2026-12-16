@@ -1,5 +1,5 @@
 """A wake that lands while the owner is mid-conversation triages like a colleague (owner request, 17 Dec)."""
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
 
@@ -155,3 +155,16 @@ def test_count_retention_uses_local_calendar_days_across_dst():
     Poller.count_live_thread(fake, True)
     # 13 calendar days before 2 Nov is 20 Oct, though the clocks went back on 1 Nov.
     assert sorted(json.loads(store[LIVE_THREAD_COUNTS])) == ['2026-10-20', '2026-10-21', '2026-11-02']
+
+
+
+def test_a_broken_count_never_undoes_an_accepted_turn(engine):
+    from test_engine import arm, pending
+    e = engine
+    day = datetime.fromtimestamp(e.clock.now(), timezone.utc).date().isoformat()
+    e.store.set_meta(LIVE_THREAD_COUNTS, '{"%s": [Infinity, 1]}' % day)
+    w = arm(e, 'every')
+    o = pending(e, w)
+    e.dispatch(o)
+    assert e.store.get_occurrence(w.id, o.dedupe_key).state in {'claimed', 'started'}
+    assert len(e.ctx.calls) == 1

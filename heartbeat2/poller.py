@@ -1893,7 +1893,10 @@ class Poller:
                     s.set_meta('accepted:'+o.id,'1')
             flood=[t for t in json.loads(s.get_meta('injections') or '[]') if self.clock.now()-t<60]
             s.set_meta('injections',json.dumps(flood+[self.clock.now()]))
-            if live is not None: self.count_live_thread(live)
+            if live is not None:
+                # Counts only: after an accepted send, a failure here must never roll the turn back and send it again.
+                try: self.count_live_thread(live)
+                except Exception as exc: self.log.warning('heartbeat2 live-thread count skipped: %s',type(exc).__name__)
             # A silent ping isn't a wake turn: it must not push the chat's real wakes back by wake spacing.
             if not s.backend and not is_keep_warm(w):
                 s.cas_session(session.session_key,{'last_wake_turn_at':session.last_wake_turn_at},last_wake_turn_at=self.clock.now())
