@@ -6,7 +6,7 @@ import re
 
 from .clock import Clock
 from .model import Wake, Occurrence, Session, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER
-from .policy import LOCAL_SURFACES, owner_requested, agreed_watcher
+from .policy import LOCAL_SURFACES, owner_requested, agreed_watcher, owner_class
 from .schedule import zone
 
 HOLD_LABELS = {
@@ -23,6 +23,17 @@ HOLD_LABELS = {
 
 # A late owner reminder says so once it is this late (#230); smaller delays are normal scheduling.
 LATE_NOTE_S = 15 * 60
+
+# A wake that lands while the owner is mid-conversation triages like a colleague instead of taking the thread over.
+LIVE_THREAD_S = 30 * 60
+
+
+def live_thread(session: Session, now: float) -> bool:
+    """The owner wrote within LIVE_THREAD_S and after the chat's last wake turn: a conversation is live."""
+    human = session.last_human_at
+    if human is None or not 0 <= now - human <= LIVE_THREAD_S:
+        return False
+    return session.last_wake_turn_at is None or human > session.last_wake_turn_at
 
 def _age(seconds: float, *, minute_suffix: str = 'm') -> str:
     minutes = max(0, int(seconds // 60))
@@ -129,11 +140,27 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         text = escape_text(text).encode("utf-8")[:2048].decode("utf-8", errors="ignore")
         source = html.escape(wake.kind, quote=True)
         lines += [f'<wake-payload source="{source}" trust="untrusted">', text, "</wake-payload>"]
+    respond = 'call pulse(action="respond", outcome=…, notify=true|false, summary=…); notify is required.'
+    if missed:
+        contract = ['Contract: report only. Do not do the work the note describes: it is too late for that. Tell the owner in one line that '
+                    'this reminder was missed, what it was and when it was due, then call pulse(action="respond", outcome="done", notify=true, summary=…).']
+    elif not live_thread(session, now):
+        contract = ['Contract: this turn is yours to act on. Do the work the note describes, then ' + respond]
+    elif wake.role or wake.trigger_json.get('own_time') or wake.kind in PROBE_KINDS | EVENT_KINDS:
+        contract = [f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). Don't take that thread over: "
+                    "do this work quietly (notify=false) unless the owner must hear it now; then say it in one line and carry on "
+                    "with the thread. Then " + respond]
+    else:
+        contract = [f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). Don't drop that thread.",
+                    '- If the note is a reminder for the owner, tell them in one line in the flow of the conversation '
+                    '("Quick reminder: …"), then carry on where you were.',
+                    ('- If it is work the owner asked for at this time, park the thread in one line (for example "Pausing X for '
+                     'the 08:30 check, back in a moment"), do it, then return to the thread.' if owner_class(wake) else
+                     '- If it is work for you, do it now only if it is urgent. Otherwise say in one line what came up and ask '
+                     'whether to do it after the current task, now, or hand it to a subagent.'),
+                    'Then ' + respond]
     lines += [
-        ('Contract: report only. Do not do the work the note describes: it is too late for that. Tell the owner in one line that '
-         'this reminder was missed, what it was and when it was due, then call pulse(action="respond", outcome="done", notify=true, summary=…).'
-         if missed else
-         'Contract: this turn is yours to act on. Do the work the note describes, then call pulse(action="respond", outcome=…, notify=true|false, summary=…); notify is required.'),
+        *contract,
         '- outcome: progress when you did something useful, even silently (always include a summary of what you did, written as a plain sentence, since the owner sees role summaries on the desk; silent progress without one counts as idle); no_change when there was nothing to do; done when the work is finished for good; blocked or needs_attention when you need the owner.',
         '- notify=true → your reply is delivered to the owner: one short, specific, warm message that leads with the result or the question. No guilt about silence, no mention of this mechanism, ids or ledgers.',
         '- notify=false → your final reply is not posted; the work still counts. Write no text alongside tool calls on a wake turn: Hermes can post that text even when you stay silent.',

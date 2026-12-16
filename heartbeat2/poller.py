@@ -36,6 +36,7 @@ RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
 MAX_PENDING_GATE_EVENTS = 10
 EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
+LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
 OUTAGES_KEPT = 50
@@ -1846,6 +1847,7 @@ class Poller:
         text=self.render_occurrence(w,o,session,held_by=held_by,message_held=message_held,
                                     cache_line=cache_line,handoffs=handoffs,held_reports=reports)
         from .wake_text import offers_stop_hint
+        if o.attempt<=1 and not is_keep_warm(w): self.count_live_thread(session)
         offered=not is_keep_warm(w) and offers_stop_hint(w,session,stop_hint=self.policy.stop_hint,
             stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',message_held=message_held)
         s.set_meta('stop_hint_offered:'+o.id,'1' if offered else '')
@@ -1922,6 +1924,19 @@ class Poller:
                 self.terminal_one_shot(s.get_wake(w.id))
                 governor.error(self,s.get_wake(w.id))
             else: self.refund_claimed(o,'inject_failed')
+
+    def count_live_thread(self,session):
+        # Counts only, per local day (last 14 days): how many wake turns landed while the owner was mid-conversation.
+        from .wake_text import live_thread
+        s=self.store
+        try: counts=json.loads(s.get_meta(LIVE_THREAD_COUNTS) or '{}')
+        except ValueError: counts={}
+        if not isinstance(counts,dict): counts={}
+        day=local_day(self.clock.now(),self.policy.resolved_timezone())
+        try: live,total=(int(n) for n in counts.get(day) or (0,0))
+        except (TypeError,ValueError): live,total=0,0
+        counts[day]=[live+int(live_thread(session,self.clock.now())),total+1]
+        s.set_meta(LIVE_THREAD_COUNTS,json.dumps({k:counts[k] for k in sorted(counts)[-14:]}))
 
     def render_occurrence(self,w,o,session,*,held_by='',message_held='',cache_line='',handoffs='',held_reports=''):
         s=self.store

@@ -145,7 +145,8 @@ def test_wake_contract_and_optional_message_hold(engine):
     e = engine
     w = arm(e, 'every')
     o = pending(e, w)
-    s = e.store.get_session(KEY)
+    # The owner wrote two hours ago, so no conversation is live and the ordinary contract applies.
+    s = replace(e.store.get_session(KEY), last_human_at=e.clock.now() - 7200)
     ordinary = render_wake(w, o, s, clock=e.clock)
     assert '\n'.join(CONTRACT) in ordinary
     assert 'Avoid writing files' not in ordinary

@@ -148,6 +148,9 @@ def test_own_time_holds_messages_and_model_cap_drops(engine, hold):
 def test_desk_prompt_placement_and_settled_line(engine, kind):
     e = engine
     w = own(e) if kind == 'own' else arm(e, 'self', role=True, scratch='notes')
+    # The owner wrote two hours ago, so no conversation is live and the ordinary contract applies.
+    s = e.store.get_session(KEY)
+    e.store.cas_session(KEY, {'last_human_at': s.last_human_at}, last_human_at=e.clock.now() - 7200)
     e.dispatch(pending(e, w))
     text = e.ctx.calls[-1][0]
     assert 'Your desk:' in text and 'subject was settled' not in text

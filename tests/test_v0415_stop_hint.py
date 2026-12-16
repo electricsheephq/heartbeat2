@@ -240,6 +240,9 @@ def test_commands_preview_reads_chat_fact_without_writing_either_fact(runtime):
     e = runtime.get_engine()
     configure(e, 'first_per_chat')
     w = arm(e)
+    # The owner wrote two hours ago: the ordinary contract keeps the hint inside the preview's 1500 characters.
+    s = e.store.get_session(KEY)
+    e.store.cas_session(KEY, {'last_human_at': s.last_human_at}, last_human_at=e.clock.now() - 7200)
     for _ in range(2):
         assert HINT in commands.handle(f'test {w.id}', runtime)
         assert e.store.get_meta('stop_hint_shown') is None
