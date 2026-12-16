@@ -820,3 +820,38 @@ def test_review_gate_max_fires_retires_at_successful_handoff(engine, kind):
     assert (current.status, current.status_reason, current.fires) == ('done', 'max_fires', 1)
     assert not current.model_turns and not e.store.list_occurrences(w.id)
     assert len(inbox(e, role)) == 1 and e.daily(KEY) == counts
+
+
+# CodeRabbit review: a gate's own `/pulse why` shows its latest check, since a gate has no occurrences of its own.
+def test_why_gate_shows_latest_check(engine):
+    e = engine
+    role = create(e)
+    w = gate(e, role)
+    check(e, w, ['a', 'b'])
+    text = pulse(e, 'why '+w.id)
+    assert f'Gate for role {role.id}' in text and 'fire, 2 items' in text
+
+
+# CodeRabbit review: a lowered hard lifetime stops a gate from accepting work before the scheduler expires it.
+def test_gate_past_current_lifetime_hands_off_nothing(engine):
+    e = engine
+    role = create(e)
+    w = gate(e, role)
+    e.clock.advance(2*86400)
+    e.policy = replace(e.policy, max_lifetime_days=1)
+    check(e, w, ['a'])
+    assert not inbox(e, role)
+
+
+# CodeRabbit review: overflow counts survive only a widened filter, because their payloads can't be rechecked.
+@pytest.mark.parametrize('updated,kept', [(['👍'], 0), (['👍', '✅', '🎉'], 2)])
+def test_blocked_event_overflow_cleared_when_filter_narrows(engine, updated, kept):
+    e = engine
+    role = create(e)
+    w = gate(e, role, 'reaction', emojis=['👍', '✅'])
+    e.store.cas_wake(role.id, 'active', status='paused', status_reason='command')
+    e.save_gate_events(w.id, {'id-1': {'emojis': ['👍']}}, 2)
+    result = e.tool.handle(dict(action='update', id=w.id, trigger={'kind': w.kind, 'emojis': updated}),
+                           session_id='sid')
+    assert result.get('ok'), result
+    assert e.read_gate_events(w.id)[1] == kept

@@ -521,7 +521,8 @@ class Poller:
                 pending,overflow=self.read_gate_events(new.id)
                 kept={identity:payload for identity,payload in pending.items()
                       if (widened if payload is None else event_matches(new,payload))}
-                self.save_gate_events(new.id,kept,overflow)
+                # Discarded overflow payloads can't be rechecked, so their count survives only a widened filter.
+                self.save_gate_events(new.id,kept,overflow if widened else 0)
             else:
                 self.store.set_meta('gate_events:'+new.id,'')
         if supersede:
@@ -1110,7 +1111,8 @@ class Poller:
         s,now=self.store,self.clock.now()
         session=s.get_session(w.session_key)
         if (not self.policy.enabled or self.paused() or not session.enabled
-                or (session.paused_until or 0)>now or w.expires_at is not None and w.expires_at<=now):
+                or (session.paused_until or 0)>now or w.expires_at is not None and w.expires_at<=now
+                or w.created_at+self.policy.max_life_s(w)<=now):
             return {'unavailable':True}
         key='gate_handed:'+w.id
         handed=json.loads(s.get_meta(key) or '{}')

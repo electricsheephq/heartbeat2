@@ -255,7 +255,11 @@ def app_closed_hold(engine, wake):
 def _gate_details(engine,wake):
     s=engine.store
     if target:=engine.gate_target(wake):
-        return f'\nGate for role {target}'
+        # A gate has no occurrences of its own, so its latest check is the only place a failed probe shows.
+        check=json.loads(s.get_meta('gate_check:'+wake.id) or '{}')
+        line=(f'\nGate for role {target} · last check {_time(engine,check.get("at"))}, '
+              f'{check.get("result","not checked")}, {check.get("count",0)} items')
+        return line+(f' · held: {check["held"]}' if check.get('held') else '')
     if not wake.role: return ''
     gates=[gate for gate in s.list_wakes(wake.session_key) if gate.status not in FINISHED_STATUSES
            and engine.gate_target(gate)==wake.id]
