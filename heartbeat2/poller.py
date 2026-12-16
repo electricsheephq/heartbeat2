@@ -1934,8 +1934,10 @@ class Poller:
         try: counts=json.loads(s.get_meta(LIVE_THREAD_COUNTS) or '{}')
         except ValueError: counts={}
         if not isinstance(counts,dict): counts={}
-        tz=self.policy.resolved_timezone()
-        day=local_day(self.clock.now(),tz); cutoff=local_day(self.clock.now()-13*86400,tz)
+        from datetime import datetime,timedelta
+        today=datetime.fromtimestamp(self.clock.now(),zone(self.policy.resolved_timezone())).date()
+        # Calendar days, so a DST change can't drop or keep an extra day.
+        day=today.isoformat(); cutoff=(today-timedelta(days=13)).isoformat()
         try: n_live,total=(int(n) for n in counts.get(day) or (0,0))
         except (TypeError,ValueError): n_live,total=0,0
         counts[day]=[n_live+int(live),total+1]

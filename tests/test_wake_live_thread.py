@@ -141,3 +141,17 @@ def test_only_an_accepted_first_attempt_is_counted(engine):
     w2 = arm(e, 'every')
     e.dispatch(pending(e, w2))
     assert sum(total for _, total in json.loads(e.store.get_meta(LIVE_THREAD_COUNTS)).values()) == 1
+
+
+
+def test_count_retention_uses_local_calendar_days_across_dst():
+    from zoneinfo import ZoneInfo
+    store = {}
+    now = datetime(2026, 11, 2, 23, 30, tzinfo=ZoneInfo('America/New_York')).timestamp()
+    fake = SimpleNamespace(store=SimpleNamespace(get_meta=store.get, set_meta=store.__setitem__),
+                           clock=SimpleNamespace(now=lambda: now),
+                           policy=SimpleNamespace(resolved_timezone=lambda: 'America/New_York'))
+    store[LIVE_THREAD_COUNTS] = json.dumps({'2026-10-19': [0, 1], '2026-10-20': [0, 1], '2026-10-21': [0, 1]})
+    Poller.count_live_thread(fake, True)
+    # 13 calendar days before 2 Nov is 20 Oct, though the clocks went back on 1 Nov.
+    assert sorted(json.loads(store[LIVE_THREAD_COUNTS])) == ['2026-10-20', '2026-10-21', '2026-11-02']
