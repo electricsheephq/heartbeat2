@@ -1,5 +1,7 @@
 """Reconcile gateway wake replies against Hermes' read-only delivery ledger."""
 from contextlib import closing
+from functools import lru_cache
+import importlib
 import json
 from pathlib import Path
 import sqlite3
@@ -12,6 +14,7 @@ OBLIGATION = 'delivery_obligation:'
 WINDOW_S = 60  # Hermes records a reply right after the turn ends.
 # Hermes resends these itself once the connection or the rate limit recovers, so they aren't a refusal.
 WAITING = ('send_path_degraded', 'flood_control:', 'flood control exceeded')
+RELAY_DISCONNECTED = 'relay transport not connected'
 
 
 def reason_for(store, occurrence):
@@ -77,8 +80,21 @@ def _ambiguous(store, session, occurrence):
         (key, start, end, key, start, end, occurrence.wake_id, occurrence.dedupe_key)).fetchone()
 
 
+@lru_cache(maxsize=1)
+def _relay_reconnect_reclaim():
+    # Older Hermes leaves this error failed once its timer retries run out.
+    try:
+        replay = importlib.import_module('gateway.relay.obligation_replay')
+        return getattr(replay, 'RELAY_NOT_CONNECTED', None) == RELAY_DISCONNECTED
+    except Exception:
+        return False
+
+
 def _refused(state, error):
-    return state == 'abandoned' or (state == 'failed' and not (error or '').lower().startswith(WAITING))
+    return state == 'abandoned' or (
+        state == 'failed' and not (error or '').lower().startswith(WAITING)
+        and not (error == RELAY_DISCONNECTED and _relay_reconnect_reclaim())
+    )
 
 
 def _settle(engine, candidate, obligation, now):
