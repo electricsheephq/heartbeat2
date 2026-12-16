@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.4 — 2026-12-16
+
+- **A reply Hermes will still send is no longer called refused.** Some Hermes builds resend a reply when a dropped relay reconnects. On those, a reply that failed only with `relay transport not connected` now counts as waiting, like flood control: `/pulse why` doesn't show it as `delivered no`, it still counts as unanswered, and it isn't posted to a fallback chat. HeartBeat checks once per start whether the running Hermes does this. On Hermes that doesn't (v1.0.2 gives up after two retries), such a reply still counts as refused and can go to the fallback chat. An abandoned reply, and `relay transport closed`, count as refused as before.
+
+  (#351; PR #353)
+- Rolling back to 0.6.3 needs no database step.
+
 ## 0.6.3 — 2026-12-15
 
 - **A wake reply that Hermes couldn't deliver can reach you in another chat.** Since 0.6.2 HeartBeat knows when Hermes gave up delivering a wake's reply. Now an admin can name a fallback chat for those replies:
