@@ -252,6 +252,31 @@ def app_closed_hold(engine, wake):
     return 'held: app window is closed · since '+_time(engine,min(since)) if since else ''
 
 
+def _gate_details(engine,wake):
+    s=engine.store
+    if target:=engine.gate_target(wake):
+        return f'\nGate for role {target}'
+    if not wake.role: return ''
+    gates=[gate for gate in s.list_wakes(wake.session_key) if gate.status not in FINISHED_STATUSES
+           and engine.gate_target(gate)==wake.id]
+    if not gates: return ''
+    inbox=json.loads(s.get_meta('handoff_in:'+wake.id) or '[]')
+    lines=[]
+    for gate in gates:
+        check=json.loads(s.get_meta('gate_check:'+gate.id) or '{}')
+        handed=json.loads(s.get_meta('gate_handed:'+gate.id) or '{}')
+        new=sum(item['items_new'] for item in inbox if item.get('gate') and item['from']==gate.id)
+        next_refire=(handed['at']+parse_duration(gate.trigger_json.get('refire_after','4h'))
+                     if handed.get('items') and check.get('count') else None)
+        lines.append(f'Gate {gate.id}: last check {_time(engine,check.get("at"))}, '
+                     f'{check.get("result","not checked")}, {check.get("count",0)} items · '
+                     f'{new} new items since last turn · next re-fire {_time(engine,next_refire)}')
+        if wake.status=='paused':
+            lines[-1]+=f' · held: {check.get("held") or wake.status_reason or "paused"}'
+            if check.get('new'): lines[-1]+=f' · {check["new"]} new waiting'
+    return '\n'+'\n'.join(lines)
+
+
 def _occurrences(engine, wake):
     reasons={'held_unanswered':'held: waiting for your reply', 'held_daily_cap':'held: waiting for daily capacity', 'held_paused':'held: wake paused',
         'app_closed':'held: app window is closed', 'held_asleep':'held: chat asleep until you write',
@@ -358,6 +383,8 @@ class _DryRun(Exception):
 
 
 def _test(engine,w,session,cache_line,wake_cache=''):
+    if target:=engine.gate_target(w):
+        return f'Gate {w.id} hands off to role {target} without a turn. Use /pulse why {w.id} for the link.'
     # Preview what dispatch would send next: a waiting occurrence (its payload and any retry backoff), else a plain
     # scheduled fire. Dispatch claims first, so the turn carries the next attempt and the dispatch cache line.
     waiting=[x for x in engine.store.list_occurrences(w.id) if x.state=='pending']
@@ -749,7 +776,9 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if session.chat_type=='dm' and session.platform not in LOCAL_SURFACES:
                     grants = engine.store.grant_count()
                     if grants: lines.append(f'Telegram group grants: {grants}')
-                lines.extend(_item(engine,w,role_today.get(w.id)) for w in active)
+                gated={target for w in active if (target:=engine.gate_target(w))}
+                lines.extend(_item(engine,w,role_today.get(w.id))+(' · gated role' if w.role and w.id in gated else '')
+                             for w in active)
                 lines.extend(f'{w.id}: keep / slow / stop / watch' for w in active if w.status_reason.startswith('governor:') and not is_keep_warm(w))
                 return '\n'.join(lines)
             if action == 'list' and rest in {'','all'}:
@@ -834,7 +863,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                         span = next((span for span in spans if span.closed_at is None), spans[0] if spans else None)
                         if span is not None: output += '\n'+_span_line(engine,span,engine.store.span_occurrences(span.id))
                     if hint := fallback.hint(engine.store, session, wake.id): output += '\n' + hint
-                    return output
+                    return output+_gate_details(engine,wake)
                 try:
                     with engine.store.atomic():
                         lines.append(_transition(engine,session,wake,action,seconds))

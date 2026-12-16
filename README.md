@@ -167,6 +167,12 @@ A role shows its first results over a few hours, because it spreads its turns ac
 
 A role can name another role in the same chat with `handoff_to`: when it ends a turn with `progress` or `done` and a summary, the next role is brought forward within its usual limits and gets that result as work input. For example, research can hand off to drafting; an empty `handoff_to` clears the link.
 
+### Gated roles
+
+Set `handoff_to` on a JSON command watcher or a kanban completion, block, worker exit, reaction or message edit watcher to bring an active role in the same chat forward. The watcher runs no model turn. A JSON command can return up to 200 waiting IDs in `state.items`. New IDs bring the role forward, and a still-waiting set can re-fire after `trigger.refire_after` (4h by default, 1h to 24h). Without IDs, the watcher uses the state fingerprint. Each matching event counts as new work.
+
+Turns that take new work are exempt from the role's idle pause rules. New work can lift a no-op or low-value pause if there is room under the active-wake limits. Timers, re-fires and other pauses keep their usual behavior. The role still uses its normal turn and message limits. `/pulse status` marks gated roles, and `/pulse why <id>` explains the link and the latest check.
+
 Optional: set **Own time** (`own_time_hours`, for example 6) to give the agent regular turns with no assigned task. On Discord, WhatsApp or Matrix, set `display.platforms.<platform>.tool_progress: off` so silent turns don't post progress bubbles.
 
 Once own time is active, ask the agent for an **own-time span**, or let it open one during its own-time turn. By default a span lasts up to an hour with at most four turns, at least 15 minutes apart. It uses the same wake and counts against your daily turn and priced-spend limits. The opening receipt reports any limits that shortened the request. HeartBeat leaves room for later wakes when a span opens. Follow-ups the agent creates during the span use the usual budgets, so they can still use that room. Ordinary own-time scheduling resumes after the span closes. Resting still uses a model turn and appears in the ledger. An own-time `no_change` does not build an idle streak, and low activity alone does not pause own time.

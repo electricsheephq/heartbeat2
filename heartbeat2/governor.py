@@ -10,6 +10,7 @@ from .policy import cap_counts, is_keep_warm
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration
 
 VALUABLE = {'progress','done','needs_attention'}
+NEW_GATE_WORK = 'new_gate_work'
 
 
 def value(engine,o):
@@ -181,23 +182,28 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
         w=s.get_wake(w.id)
-    rule=pause_rule(engine,w)
+    rule=pause_rule(engine,w,ignore_idle=fire is not None and new_gate_work(s,fire))
     if rule: pause(engine,w,rule)
 
 
-def pause_rule(engine,w):
+def new_gate_work(store,occurrence):
+    return store.get_meta('handoff_shown:'+occurrence.id)==NEW_GATE_WORK
+
+
+def pause_rule(engine,w,*,ignore_idle=False):
     """The governor rule a wake's current streaks and value history break, if any."""
     # The report-back is HeartBeat's own one-shot: its silent answers already settle what it saw, and a pause card
     # would ask the owner about a wake the agent can't change (#185).
     if w.trigger_json.get('report_back'): return None
     s,p=engine.store,engine.policy
-    own_time=w.trigger_json.get('own_time')
+    idle_rules=not ignore_idle and not w.trigger_json.get('own_time')
     since=float(s.get_meta('ratio_since:'+w.id) or '-inf')
-    history=[o for o in s.list_occurrences(w.id) if o.state=='done' and o.ended_at is not None and o.ended_at>since][-20:]
-    return ('noop' if not own_time and w.noop_streak>=p.noop_pause_after else
+    history=[o for o in s.list_occurrences(w.id) if o.state=='done' and o.ended_at is not None and o.ended_at>since
+             and not new_gate_work(s,o)][-20:] if idle_rules else []
+    return ('noop' if idle_rules and w.noop_streak>=p.noop_pause_after else
             'ignored' if w.ignored_streak>=p.ignored_pause_after else
             'error' if w.error_streak>=p.error_pause_after else
-            'ratio' if not own_time and len(history)>=12 and sum(value(engine,o) for o in history)/len(history)<.1 else None)
+            'ratio' if len(history)>=12 and sum(value(engine,o) for o in history)/len(history)<.1 else None)
 
 
 def finish(engine,wake,occurrence):
@@ -218,7 +224,7 @@ def finish(engine,wake,occurrence):
         rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change'
         # Wake totals and ledger message slots count attempts, even if the gateway later refuses delivery.
         s.cas_wake(w.id,w.status,expected_version=w.version,
-            noop_streak=0 if useful else w.noop_streak+int(not rest),
+            noop_streak=w.noop_streak if new_gate_work(s,occurrence) else 0 if useful else w.noop_streak+int(not rest),
             error_streak=0,delivered=w.delivered+int(occurrence.delivered),
             **{k:getattr(w,k)+v for k,v in engine.usage_counts(occurrence).items()})
         engine.ledger(w,noops=1-useful,valuable=useful,delivered=int(occurrence.delivered),
@@ -266,6 +272,20 @@ def engagement(engine,o,*,next_check=None,late=False):
             engine.evaluate(s.get_wake(w.id),lambda:apply(engine,s.get_wake(w.id),next_check=next_check,fire=o))
         elif s.get_meta('governed:'+o.id):  # Not yet governed: finish applies the schedule with this credit counted.
             engine.evaluate(s.get_wake(w.id),lambda:_late(engine,w.id,backoff))
+
+
+def gate_hold(engine,w,new):
+    """Return a hold reason, lifting only an idle pause with room for this role."""
+    if w.status=='active': return ''
+    if not new or w.status!='paused' or w.status_reason not in {'governor:noop','governor:ratio'}:
+        return w.status_reason or w.status
+    s=engine.store
+    cap=engine.policy.cap_gate(*cap_counts(s,w.session_key))
+    if not cap.allowed and not w.trigger_json.get('builtin'): return cap.reason
+    if not s.cas_wake(w.id,'paused',expected_version=w.version,status='active',status_reason=''):
+        return 'concurrent_change'
+    s.set_meta('card:'+w.id,'')
+    return ''
 
 
 def _late(engine,wake_id,backoff):

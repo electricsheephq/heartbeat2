@@ -801,7 +801,8 @@ class Intake:
                 if not invalid and e.quiet_began_while_queued(w,o,now): invalid=True
                 # A report-back relays watcher results, which come from outside text, so it is fenced like the watcher turns
                 # that wrote them; role and own-time turns are never shown those reports (#137).
-                untrusted=reads_outside_text(o) or bool(w.trigger_json.get('report_back'))
+                untrusted=(reads_outside_text(o) or bool(w.trigger_json.get('report_back'))
+                           or (s.get_meta('handoff_shown:'+o.id) or '').startswith('{'))
                 flight=Flight(key,session_id,turn_id,wid,dedupe,attempt,untrusted,invalid)
                 existing=self.flights.get(session_id)
                 if existing and existing.wake_id==wid and existing.dedupe_key==dedupe and existing.attempt==attempt:
@@ -1290,8 +1291,11 @@ class Intake:
             if shown:
                 items=json.loads(s.get_meta('handoff_in:'+w.id) or '[]')
                 consumed=json.loads(shown)
-                s.set_meta('handoff_in:'+w.id,json.dumps([item for item in items if item['occ'] not in consumed]))
-                s.set_meta('handoff_shown:'+o.id,'')
+                gated=isinstance(consumed,dict)
+                ids=consumed['occ'] if gated else consumed
+                s.set_meta('handoff_in:'+w.id,json.dumps([item for item in items if item['occ'] not in ids]))
+                # Keep the new-work mark with the occurrence's existing GC-managed metadata.
+                s.set_meta('handoff_shown:'+o.id,governor.NEW_GATE_WORK if gated and consumed['new'] else '')
             if f.scratch is not None:
                 s.cas_wake(w.id,w.status,expected_version=w.version,scratch=f.scratch)
             owner_engaged=False
