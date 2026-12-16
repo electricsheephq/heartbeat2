@@ -19,6 +19,7 @@ from threading import Lock
 import uuid
 
 from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
+                    FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
@@ -33,6 +34,7 @@ _COMPRESSION_TIP_LOG_LOCK = Lock()
 _compression_tip_attribute_error_logged = False
 RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
+MAX_PENDING_GATE_EVENTS = 10
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
 OUTAGES_KEPT = 50
 ACK_TIMEOUT_S = 600      # an accepted gateway wake that hasn't started after this much quiet is sent again
@@ -470,6 +472,9 @@ class Poller:
     def cancel_occurrences(self,wid,reason,*,preserve_started=False):
         counts={'pending':0,'claimed':0,'started':0}
         wake=self.store.get_wake(wid)
+        if (wake is not None and wake.kind in EVENT_KINDS and wake.status in FINISHED_WAKE_STATUSES
+                and self.store.get_meta('gate_events:'+wid)):
+            self.store.set_meta('gate_events:'+wid,'')
         if wake is not None and wake.trigger_json.get('own_time') and wake.status!='active':
             counts['pending']+=self.close_wake_span(wid,'wake_inactive')
         for o in self.store.list_occurrences(wid):
@@ -506,6 +511,7 @@ class Poller:
         if self.gate_target(new):
             self.store.set_meta('gate_handed:'+new.id,'')
             self.store.set_meta('gate_check:'+new.id,'')
+            if self.store.get_meta('gate_events:'+new.id): self.store.set_meta('gate_events:'+new.id,'')
         # A wider filter still matches every event folded into a held count; only a narrower one makes it unknowable.
         ot,nt=old.trigger_json,new.trigger_json
         widened=(all(nt.get(k) is None or nt.get(k)==ot.get(k) for k in ('message_id','task_id','board'))
@@ -852,11 +858,37 @@ class Poller:
 
     def events(self):
         s=self.store
-        for event in s.pending_events():
-            for w in s.list_wakes(status='active'):
-                if w.kind==event['kind']:
-                    self.evaluate(w,lambda w=w,event=event:self._event(w,event))
-            s.consume_event(event['seq'])
+        with s.atomic():
+            for w in s.list_wakes(status='active')+s.list_wakes(status='paused'):
+                if w.kind in EVENT_KINDS and (queued:=s.get_meta('gate_events:'+w.id)):
+                    self.evaluate(w,lambda w=w,queued=queued:self.retry_gate_events(w,json.loads(queued)))
+            for event in s.pending_events():
+                for w in s.list_wakes(status='active'):
+                    if w.kind==event['kind']:
+                        self.evaluate(w,lambda w=w,event=event:self._event(w,event))
+                s.consume_event(event['seq'])
+
+    def retry_gate_events(self,w,identities):
+        s=self.store
+        key='gate_events:'+w.id
+        target_id=self.gate_target(w)
+        if not target_id or w.expires_at is not None and w.expires_at<=self.clock.now() or self.end_max_fires(w):
+            s.set_meta(key,'')
+            return
+        if w.status!='active' or self._watcher_refused(w,s.get_session(w.session_key)) or not self.family_enabled(w):
+            return
+        remaining=[]
+        for identity in identities:
+            if self.event_gate_held(w,target_id,identity): remaining.append(identity)
+            w=s.get_wake(w.id)
+            if w.status!='active' or self.end_max_fires(w):
+                remaining=[]
+                break
+        if remaining!=identities: s.set_meta(key,json.dumps(remaining) if remaining else '')
+
+    def event_gate_held(self,w,target_id,identity):
+        result=self.gate_handoff(w,target_id,{'fire':True,'message':f'{w.kind} matched'},event_id=identity)
+        return result.get('held') or result.get('unavailable')
 
     def _event(self,w,event):
         s=self.store
@@ -869,7 +901,12 @@ class Poller:
         if not event_matches(w,payload): return
         identity=hashlib.sha1(event['dedupe_key'].encode()).hexdigest()
         if target_id:=self.gate_target(w):
-            self.gate_handoff(w,target_id,{'fire':True,'message':f'{w.kind} matched'},event_id=identity)
+            if w.expires_at is not None and w.expires_at<=self.clock.now(): return
+            key='gate_events:'+w.id
+            pending=json.loads(s.get_meta(key) or '[]')
+            if (identity not in pending and self.event_gate_held(w,target_id,identity)
+                    and len(pending)<MAX_PENDING_GATE_EVENTS):
+                s.set_meta(key,json.dumps([*pending,identity]))
             return
         if w.kind=='api_error':
             last=float(s.get_meta('api_cooldown:'+w.id) or 0)
@@ -945,6 +982,8 @@ class Poller:
         if target_id:=self.gate_target(w):
             result=self.gate_handoff(w,target_id,result)
             if result.get('unavailable'): return
+            w=s.get_wake(w.id)
+            if w.status!='active': return
         if result.get('error'):
             governor.error(self,w)
             return
@@ -975,8 +1014,24 @@ class Poller:
         except Exception: return {'error':'probe_failed'}
 
     def times(self):
-        for w in self.store.list_wakes(status='active'):
+        s=self.store
+        idle_roles=[w for w in s.list_wakes(status='paused')
+                    if w.role and w.status_reason in {'governor:noop','governor:ratio'}]
+        for w in s.list_wakes(status='active')+idle_roles:
             self.evaluate(w,lambda w=w:self._time(w))
+
+    def retry_gate_work(self,w):
+        """An inbox receipt survives a skipped or overlapping turn until it is consumed."""
+        s=self.store
+        items=json.loads(s.get_meta('handoff_in:'+w.id) or '[]')
+        if not any(item.get('gate') and item['items_new']>0 for item in items): return
+        if w.status=='active' and w.next_due_at is not None and w.next_due_at<=self.clock.now(): return
+        if any(o.state in {'pending','claimed','started'} for o in s.list_occurrences(w.id)): return
+        session=s.get_session(w.session_key)
+        if not self.session_can_receive(session) or self._watcher_refused(w,session): return
+        if sleeps(w) and self.policy.asleep(session,self.clock.now()): return
+        if self.spend_hold(w) or self.daily(w.session_key)['model_turns']>=self.policy.max_model_wakes_per_day: return
+        if not governor.gate_hold(self,w,new=True): self.bring_role_forward(w.id)
 
     def bring_role_forward(self, wake_id):
         """Make work due without bypassing any of the normal dispatch gates."""
@@ -1024,7 +1079,7 @@ class Poller:
             result,items={'error':'invalid_gate_items'},[]
         fired=result.get('fire') and not result.get('error')
         if fired and not explicit and event_id is None:
-            items=[state.get('fingerprint') or hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()]
+            items=[hashlib.sha256(json.dumps(value,sort_keys=True).encode()).hexdigest()]
         items=set(items)
         previous=set(handed.get('items',[])) if handed.get('explicit')==explicit else set()
         new=1 if event_id is not None else len(items-previous) if fired else 0
@@ -1039,9 +1094,13 @@ class Poller:
             if reason:
                 self.log.info('gate handoff skipped: %s',reason)
                 check.update(held=reason,new=new)
+                result={**result,'held':reason}
             elif self.append_handoff(w,target,message=result.get('message','')[:500],items_new=new,
                                      gate=True,occ=f'{w.id}/g:{event_id or uuid.uuid4().hex}'):
                 s.set_meta(key,json.dumps({'items':sorted(items),'at':now,'explicit':explicit}))
+                if not s.cas_wake(w.id,'active',expected_version=w.version,fires=w.fires+1,last_fired_at=now):
+                    raise RuntimeError('gate changed during handoff')
+                self.end_max_fires(s.get_wake(w.id))
         s.set_meta('gate_check:'+w.id,json.dumps(check))
         return result
 
@@ -1084,6 +1143,9 @@ class Poller:
         s,now=self.store,self.clock.now()
         if self.end_max_fires(w): return
         if is_keep_warm(w): return  # keep_warm() schedules it from the chat's last cache touch.
+        if w.role and (w.expires_at is None or now<w.expires_at):
+            self.retry_gate_work(w)
+            w=s.get_wake(w.id)
         # Retain the existing schedule decisions, isolated per wake/savepoint.
         if w.status=='active':
             owed=self.owner_turn_owed(w,now)
@@ -1482,6 +1544,15 @@ class Poller:
             return 'daily_message_cap'
         return ''
 
+    def spend_hold(self,w):
+        tz=self.policy.resolved_timezone()
+        if w.role and self.store.dispatches_today(w.id,tz)>=self.policy.role_budget(w):
+            return 'role_budget'
+        if (not owner_class(w) and not is_keep_warm(w) and self.policy.daily_cost_limit_usd>0
+                and self.store.agent_cost_today(w.session_key,tz)['cost_microusd']/1e6>=self.policy.daily_cost_limit_usd):
+            return 'daily_cost_cap'
+        return ''
+
     def gate(self,w,o,s):
         span_id=span_id_from_key(o.dedupe_key)
         span=self.store.span_get(span_id) if span_id else None
@@ -1537,12 +1608,7 @@ class Poller:
                 health.pop('trial'); self.store.set_meta('provider_health',json.dumps(health))
         if health and not provider_early_attempt_available(w,health) and (health['until']>now or health.get('trial')):
             return 'provider_unavailable',True,health['until'] if health['until']>now else None
-        if w.role and self.store.dispatches_today(w.id,self.policy.resolved_timezone())>=self.policy.role_budget(w):
-            return 'role_budget',False,None
-        if (not owner_class(w) and not is_keep_warm(w) and self.policy.daily_cost_limit_usd>0
-                and self.store.agent_cost_today(w.session_key,self.policy.resolved_timezone())['cost_microusd']/1e6
-                    >=self.policy.daily_cost_limit_usd):
-            return 'daily_cost_cap',False,None
+        if reason:=self.spend_hold(w): return reason,False,None
         # Message gates silence agent recurring work and watchers; spend and dispatch gates
         # still apply. Other wakes retain the existing hold/drop ordering.
         message_held=self.message_hold_reason(w,s)
@@ -1707,6 +1773,7 @@ class Poller:
                     handoffs='\n'.join(lines)
                     ids=[item['occ'] for item in shown]
                     s.set_meta(handoff_key,json.dumps({'occ':ids,'new':any(item['items_new']>0 for item in gated)} if gated else ids))
+                    if gated: s.set_meta(GATE_INPUT_PREFIX+o.id,'1')
         with s.atomic():
             shown=s.get_meta('stop_hint_shown')
             if shown is None:

@@ -5,12 +5,11 @@ all value and pause decisions here use structured occurrence fields.
 """
 from dataclasses import replace
 import logging
-from .model import RECURRING_KINDS, PROBE_KINDS
+from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
 from .policy import cap_counts, is_keep_warm
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration
 
 VALUABLE = {'progress','done','needs_attention'}
-NEW_GATE_WORK = 'new_gate_work'
 
 
 def value(engine,o):
@@ -279,6 +278,7 @@ def gate_hold(engine,w,new):
     if w.status=='active': return ''
     if not new or w.status!='paused' or w.status_reason not in {'governor:noop','governor:ratio'}:
         return w.status_reason or w.status
+    if rule:=pause_rule(engine,w,ignore_idle=True): return 'governor:'+rule
     s=engine.store
     cap=engine.policy.cap_gate(*cap_counts(s,w.session_key))
     if not cap.allowed and not w.trigger_json.get('builtin'): return cap.reason

@@ -524,6 +524,11 @@ class Intake:
     def _rebind_recurring(self,w,session_id,reason):
         s=self.engine.store
         if s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id):
+            if w.role:
+                key='handoff_in:'+w.id
+                items=json.loads(s.get_meta(key) or '[]')
+                kept=[item for item in items if not item.get('gate')]
+                if kept!=items: s.set_meta(key,json.dumps(kept))
             # A turn claimed or running in the old conversation ends there, as an orphaned wake's does.
             for o in s.list_occurrences(w.id):
                 if o.state in {'claimed','started'}:
@@ -766,7 +771,8 @@ class Intake:
                             e.interrupt(o,'restart')
                             w=s.get_wake(wid)
                             s.cas_session(key,{'busy_since':None},busy_since=now,busy_epoch=e.epoch)  # this replay turn is running
-                        self.flights[session_id]=Flight(key,session_id,turn_id,wid,dedupe,attempt,untrusted=reads_outside_text(o) or bool(w.trigger_json.get('report_back')),invalid=True,replay=True)
+                        self.flights[session_id]=Flight(key,session_id,turn_id,wid,dedupe,attempt,
+                            untrusted=reads_outside_text(o,store=s) or bool(w.trigger_json.get('report_back')),invalid=True,replay=True)
                         stamp='resumed_turn:'+hashlib.sha256((session_id+':'+turn_id).encode()).hexdigest()
                         updates={'model_turns':w.model_turns+1}
                         if w.status!='paused' and (not w.status_reason or w.status in {'failed','done'}):
@@ -800,9 +806,8 @@ class Intake:
                     invalid=True
                 if not invalid and e.quiet_began_while_queued(w,o,now): invalid=True
                 # A report-back relays watcher results, which come from outside text, so it is fenced like the watcher turns
-                # that wrote them; role and own-time turns are never shown those reports (#137).
-                untrusted=(reads_outside_text(o) or bool(w.trigger_json.get('report_back'))
-                           or (s.get_meta('handoff_shown:'+o.id) or '').startswith('{'))
+                # that wrote them; role and own-time turns only get reports without outside text (#137).
+                untrusted=reads_outside_text(o,store=s) or bool(w.trigger_json.get('report_back'))
                 flight=Flight(key,session_id,turn_id,wid,dedupe,attempt,untrusted,invalid)
                 existing=self.flights.get(session_id)
                 if existing and existing.wake_id==wid and existing.dedupe_key==dedupe and existing.attempt==attempt:

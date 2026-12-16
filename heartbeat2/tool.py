@@ -463,6 +463,7 @@ class Tool:
                         continue
                     clamps = {}
                     owner_lowered = False
+                    gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
                             return {'error':'session_off'}
@@ -551,7 +552,7 @@ class Tool:
                                        and (candidate.kind == 'at' or candidate.kind in PROBE_KINDS|EVENT_KINDS))
                             if granted:
                                 candidate = replace(candidate,owner_requested=True)
-                            elif action == 'resume' or changed:
+                            elif action == 'resume' or changed or gate_changed:
                                 candidate = replace(candidate,owner_requested=False)
                         if action == 'resume':
                             candidate = replace(candidate,status='active',status_reason='')
@@ -563,12 +564,12 @@ class Tool:
                         candidate = replace(w,status='paused' if action=='pause' else 'cancelled',
                                             status_reason='agent_timed' if pause_seconds is not None else 'agent')
                     updates = {k:v for k,v in asdict(candidate).items() if k not in {'id','session_key','created_at','updated_at','version'} and v != getattr(w,k)}
-                    gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if (updates or gate_changed) and not e.store.cas_wake(w.id,w.status,expected_version=w.version,**updates):
                         return {'error':'concurrent_change'}
                     if gate_changed:
                         e.store.set_meta('gate_handed:'+w.id,'')
                         e.store.set_meta('gate_check:'+w.id,'')
+                        if e.store.get_meta('gate_events:'+w.id): e.store.set_meta('gate_events:'+w.id,'')
                         if not previous:
                             e.cancel_occurrences(w.id,'became_gate',preserve_started=True)
                     if action in {'pause','cancel'}:

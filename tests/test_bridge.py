@@ -429,20 +429,22 @@ def test_pointer_checks_confined_files_and_directories_without_reading(monkeypat
         assert path != 'playbox'
         return real_open(path, flags, **kwargs)
 
-    monkeypatch.setattr(os, 'open', open_directory)
     stat = own_time_file.stat_workspace_path
-    assert stat('./absent/file', manager) == ('missing', '')
-    assert stat('./empty', manager) == ('found', '')
-    assert stat('./inside.md', manager) == ('not_checked', 'file has multiple hard links')
-    assert stat('./escape', manager) == ('not_checked', 'outside the workspace')
-    assert stat('../missing', manager) == ('not_checked', 'outside the workspace')
-    assert stat('./.profile/secret', manager) == ('not_checked', 'inside the Hermes home')
-    assert stat('./.profile/absent', manager) == ('not_checked', 'inside the Hermes home')
-    assert stat('./pipe', manager) == ('not_checked', 'not a file or directory')
-    assert stat('~/not-checked', manager) == ('not_checked', "home-relative paths aren't checked")
-    assert stat('./playbox/document', manager, playbox=['playbox']) == ('not_checked', 'playbox paths are not checked')
+    # Restore os.open before pytest removes this test's temporary directory.
+    with monkeypatch.context() as fs_patch:
+        fs_patch.setattr(os, 'open', open_directory)
+        assert stat('./absent/file', manager) == ('missing', '')
+        assert stat('./empty', manager) == ('found', '')
+        assert stat('./inside.md', manager) == ('not_checked', 'file has multiple hard links')
+        assert stat('./escape', manager) == ('not_checked', 'outside the workspace')
+        assert stat('../missing', manager) == ('not_checked', 'outside the workspace')
+        assert stat('./.profile/secret', manager) == ('not_checked', 'inside the Hermes home')
+        assert stat('./.profile/absent', manager) == ('not_checked', 'inside the Hermes home')
+        assert stat('./pipe', manager) == ('not_checked', 'not a file or directory')
+        assert stat('~/not-checked', manager) == ('not_checked', "home-relative paths aren't checked")
+        assert stat('./playbox/document', manager, playbox=['playbox']) == ('not_checked', 'playbox paths are not checked')
 
-    assert stat(str(workspace / 'single.md'), manager) == ('found', '')
+        assert stat(str(workspace / 'single.md'), manager) == ('found', '')
     def protected(_):
         raise ValueError('protected file')
     monkeypatch.setattr(own_time_file, 'check_file_read', protected)
