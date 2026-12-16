@@ -1103,7 +1103,11 @@ class Poller:
                 item.get('gate') and item['from']==source.id and item['items_new']>0 for item in items):
             return False  # Keep the new-work receipt until the role can consume it.
         items.append({'from':source.id,'title':source.title or source.note,**details,'at':self.clock.now()})
-        self.store.set_meta(key,json.dumps(items[-10:]))
+        while len(items)>10:
+            # A zero-new gate re-fire goes first: evicting it loses nothing the gate won't report again, while a
+            # new-work receipt from another gate may be the role's only record of that work (#356).
+            items.pop(next((i for i,item in enumerate(items) if item.get('gate') and not item.get('items_new')),0))
+        self.store.set_meta(key,json.dumps(items))
         self.bring_role_forward(target.id)
         return True
 

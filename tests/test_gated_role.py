@@ -855,3 +855,18 @@ def test_blocked_event_overflow_cleared_when_filter_narrows(engine, updated, kep
                            session_id='sid')
     assert result.get('ok'), result
     assert e.read_gate_events(w.id)[1] == kept
+
+
+# CodeRabbit review (#356 item 1): another gate's zero-new re-fires never evict a pending new-work receipt.
+def test_zero_new_refires_from_other_gates_never_evict_new_work(engine):
+    e = engine
+    role = create(e)
+    a = gate(e, role)
+    b = gate(e, role)
+    a_wake, b_wake = e.store.get_wake(a.id), e.store.get_wake(b.id)
+    assert e.append_handoff(a_wake, role, message='A', items_new=1, gate=True, occ=f'{a.id}/g:new')
+    for n in range(12):
+        assert e.append_handoff(b_wake, role, message='B', items_new=0, gate=True, occ=f'{b.id}/g:{n}')
+    items = inbox(e, role)
+    assert len(items) == 10
+    assert [item['occ'] for item in items if item['items_new']] == [f'{a.id}/g:new']
