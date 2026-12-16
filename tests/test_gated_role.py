@@ -1,6 +1,7 @@
 """Gated roles through the fake gateway, real scheduler and durable store."""
 from dataclasses import replace
 from datetime import datetime, timezone
+import hashlib
 import json
 from types import SimpleNamespace
 
@@ -95,14 +96,16 @@ def test_same_smaller_empty_refire_and_fingerprint(engine, interval):
     check(e, w, ['b', 'a', 'a'])
     check(e, w, ['a'])
     assert [item['items_new'] for item in inbox(e, role)] == [2]
+    dispatch_target(e, role)
+    end(e)
     e.clock.advance(first+(3600 if interval else 14400)-e.clock.now())
     check(e, w, ['a'])
     check(e, w, [])
-    assert [item['items_new'] for item in inbox(e, role)] == [2, 0]
+    assert [item['items_new'] for item in inbox(e, role)] == [0]
     check(e, w, fingerprint='fp1', value={'count': 1})
     check(e, w, fingerprint='fp1', value={'count': 1})
     check(e, w, fingerprint='fp2', value={'count': 2})
-    assert [item['items_new'] for item in inbox(e, role)] == [2, 0, 1, 1]
+    assert [item['items_new'] for item in inbox(e, role)] == [0, 1, 1]
 
 
 # 3. Invalid destinations leave the waiting set eligible for the next check.
@@ -462,6 +465,38 @@ def test_review_held_gate_report_excluded_from_ordinary_role_prompt(engine, refi
     assert summary not in e.ctx.calls[-1][0]
 
 
+@pytest.mark.parametrize('mode', ['live', 'invalid', 'replay'])
+def test_delta_gate_summary_filtered_in_wake_tool_desk(engine, mode):
+    from conftest import clear_gateway_turn_registry
+    from heartbeat2.intake import Intake
+    from test_v013b import replay
+
+    e = engine
+    summary = 'Synthetic gate result'
+    dispatch_review_gate(e, refire=False, quiet=True)
+    end(e, 'progress', True, summary=summary)
+    assert summary in pulse(e, 'desk')
+    e.policy = replace(e.policy, quiet_hours='', wake_spacing_minutes=0)
+    ordinary = create(e)
+    e.dispatch(pending(e, ordinary))
+    if mode == 'invalid':
+        start(e, message=e.ctx.calls[-1][0].replace(' a:1⟧', ' a:2⟧', 1))
+    else:
+        start(e)
+        if mode == 'replay':
+            o, = e.store.list_occurrences(ordinary.id)
+            e.interrupt(o, 'restart')
+            clear_gateway_turn_registry()
+            e.intake = Intake(e)
+            replay(e, ordinary, o)
+    flight = e.intake.flight_for('sid', KEY)
+    assert not flight.untrusted and flight.invalid == (mode != 'live')
+    assert flight.replay == (mode == 'replay')
+    desk = e.tool.handle({'action': 'desk'}, session_id='sid')['desk']
+    assert summary not in desk
+    assert summary in pulse(e, 'desk')
+
+
 @pytest.mark.parametrize('edit', ['add', 'change', 'remove'])
 def test_review_gate_link_edit_requires_fresh_owner_proof(engine, edit):
     from test_v0113 import finish, owner_turn
@@ -504,6 +539,26 @@ def test_review_gate_inbox_respects_conversation_lineage(engine, transition):
     assert e.store.get_wake(w.id).status == ('active' if transition == 'compression' else 'orphaned')
     assert inbox(e, role)[:1] == [ordinary]
     assert len(inbox(e, role)) == (2 if transition == 'compression' else 1)
+
+
+@pytest.mark.parametrize('compression', [False, True])
+def test_delta_gate_handoff_after_marker_first_switch(engine, compression):
+    e = engine
+    role = create(e)
+    w = gate(e, role)
+    if compression:
+        e.compression_tip = lambda sid: 'next'
+    e.dispatch(pending(e, role))
+    start(e, sid='next')
+    assert e.store.get_wake(role.id).armed_session_id == 'next'
+    check(e, w, ['a'])
+    if compression:
+        assert e.store.get_wake(w.id).armed_session_id == 'next'
+        assert len(inbox(e, role)) == 1
+    else:
+        assert e.store.get_wake(w.id).armed_session_id == 'sid'
+        assert not inbox(e, role)
+        assert json.loads(e.store.get_meta('gate_check:'+w.id))['held'] == 'other_conversation'
 
 
 def test_review_json_gate_identity_ignores_changing_message(engine, monkeypatch):
@@ -551,6 +606,34 @@ def test_review_queued_gate_retries_after_daily_budget_resets(engine):
     assert 'Work waiting' in prompt and inbox(e, role) == [queued]
     end(e)
     assert not inbox(e, role) and e.store.get_occurrence(role.id, o.dedupe_key).state == 'done'
+
+
+def test_delta_ten_hourly_refires_preserve_new_work_past_midnight(engine):
+    e = engine
+    e.clock.wall = datetime(2026, 12, 16, 13, tzinfo=timezone.utc).timestamp()
+    role = create(e, budget={'turns_per_day': 1})
+    e.dispatch(pending(e, role, 'prior'))
+    start(e)
+    end(e, 'progress')
+    e.clock.advance(60)
+    w = gate(e, role, refire_after='1h')
+    check(e, w, ['a'])
+    e.times()
+    e.dispatch_pending()
+    assert e.store.list_occurrences(role.id)[-1].error == 'role_budget'
+    queued, = inbox(e, role)
+    for _ in range(10):
+        e.clock.advance(3600)
+        check(e, w, ['a'])
+        e.times()
+        e.dispatch_pending()
+    assert len(e.ctx.calls) == 1
+    assert [(item['occ'], item['items_new']) for item in inbox(e, role)] == [(queued['occ'], 1)]
+    e.clock.advance(59 * 60)  # Midnight UTC.
+    _, prompt = dispatch_target(e, role)
+    assert 'Work waiting' in prompt
+    end(e)
+    assert not inbox(e, role) and e.store.get_wake(role.id).noop_streak == 0
 
 
 def test_review_queued_gate_lifts_overlapping_sixth_noop_pause(engine):
@@ -621,8 +704,9 @@ def test_review_blocked_event_queue_is_bounded_and_stops_with_gate(engine, termi
         e.store.add_event(w.kind, str(event_id), {'task_id': 'task'})
     e.events()
     e.events()
-    queued = json.loads(e.store.get_meta('gate_events:'+w.id) or '[]')
-    assert len(queued) == len(set(queued)) == 10
+    queued = json.loads(e.store.get_meta('gate_events:'+w.id))
+    expected_ids = [hashlib.sha1(str(i).encode()).hexdigest() for i in range(10)]
+    assert list(queued if isinstance(queued, list) else queued['items']) == expected_ids
     if termination == 'cancel':
         assert e.tool.handle(dict(action='cancel', id=w.id), session_id='sid')['ok']
     if termination == 'expire':
@@ -631,6 +715,87 @@ def test_review_blocked_event_queue_is_bounded_and_stops_with_gate(engine, termi
     e.events()
     assert not e.store.get_meta('gate_events:'+w.id)
     assert len(inbox(e, role)) == (0 if termination else 10)
+    if not termination:
+        receipts = inbox(e, role)
+        assert [item['occ'] for item in receipts] == [f'{w.id}/g:{identity}' for identity in expected_ids]
+        assert 'and 2 more matching events while held' in receipts[0]['message']
+        assert all('while held' not in item['message'] for item in receipts[1:])
+
+
+@pytest.mark.parametrize(('initial', 'updated'), [
+    (['👍'], ['👍', '✅']),
+    (['👍', '✅'], ['👍']),
+], ids=['widen', 'narrow'])
+def test_delta_filter_edit_rechecks_blocked_event_payloads(engine, initial, updated):
+    e = engine
+    role = create(e)
+    w = gate(e, role, 'reaction', emojis=initial)
+    e.store.cas_wake(role.id, 'active', status='paused', status_reason='command')
+    for emoji in initial:
+        assert e.store.add_event(w.kind, emoji, {'emojis': [emoji], 'text': 'Synthetic outside text'}, session_key=KEY)
+    e.events()
+    assert not e.store.pending_events() and not inbox(e, role)
+    assert 'Synthetic outside text' not in e.store.get_meta('gate_events:'+w.id)
+    result = e.tool.handle(dict(action='update', id=w.id, trigger={'kind': w.kind, 'emojis': updated}),
+                           session_id='sid')
+    assert result.get('ok'), result
+    e.store.cas_wake(role.id, 'paused', status='active', status_reason='')
+    e.events()
+    e.events()
+    assert [item['occ'] for item in inbox(e, role)] == [
+        f'{w.id}/g:'+hashlib.sha1('👍'.encode()).hexdigest()]
+
+
+@pytest.mark.parametrize('terminal', ['inject_failed', 'ack_timeout', 'owner_interrupted', 'failed'])
+@pytest.mark.parametrize('already_pending', [False, True])
+def test_delta_gate_receipt_waits_for_ordinary_turn_after_terminal_dispatch(engine, terminal, already_pending):
+    from heartbeat2.poller import ACK_TIMEOUT_S, RETRY_DELAYS
+
+    e = engine
+    role = create(e)
+    w = gate(e, role)
+    if already_pending:
+        e.store.cas_wake(role.id, 'active', next_due_at=e.clock.now())
+        e.times()
+        e.clock.advance(1)
+    check(e, w, ['a'])
+    queued, = inbox(e, role)
+    e.times()
+    if terminal == 'inject_failed':
+        e.ctx.accept = False
+        for delay in RETRY_DELAYS:
+            e.dispatch_pending()
+            e.clock.advance(delay)
+        assert len(e.ctx.calls) == 5
+    elif terminal == 'ack_timeout':
+        for _ in range(3):
+            e.dispatch_pending()
+            e.clock.advance(ACK_TIMEOUT_S)
+            e.acks()
+        assert len(e.ctx.calls) == 3
+    else:
+        e.dispatch_pending()
+        start(e)
+        e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False,
+                                failed=terminal == 'failed', interrupted=terminal == 'owner_interrupted',
+                                turn_exit_reason='interrupted_by_user' if terminal == 'owner_interrupted' else '')
+        e.clock.advance(601)
+    occurrence, = e.store.list_occurrences(role.id)
+    assert (occurrence.state, occurrence.error) == (
+        'dead' if terminal in {'inject_failed', 'ack_timeout'} else 'interrupted', terminal)
+    next_due = e.store.get_wake(role.id).next_due_at
+    calls = len(e.ctx.calls)
+    e.ctx.accept = True
+    e.times()
+    e.dispatch_pending()
+    assert e.store.list_occurrences(role.id) == [occurrence]
+    assert e.store.get_wake(role.id).next_due_at == next_due
+    assert len(e.ctx.calls) == calls and inbox(e, role) == [queued]
+    e.clock.advance(next_due - e.clock.now())
+    _, prompt = dispatch_target(e, role)
+    assert 'Work waiting' in prompt
+    end(e)
+    assert not inbox(e, role)
 
 
 @pytest.mark.parametrize('kind', ['command', 'reaction'])

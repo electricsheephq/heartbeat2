@@ -360,7 +360,7 @@ class Tool:
                     turn = (e.store.get_occurrence(flight.wake_id, flight.dedupe_key)
                             if flight is not None and not flight.invalid else None)
                     return {'ok':True,'desk':render_desk(e,s,clock=e.clock,timezone=e.policy.resolved_timezone(),
-                                                         policy=e.policy,turn=turn)}
+                                                         policy=e.policy,turn=turn,wake_turn=created_in=='wake_turn')}
                 if action == 'off':
                     e.store.cas_session(s.session_key, {'enabled':s.enabled}, enabled=False)
                     for span in e.store.span_list(s.session_key, open_only=True):

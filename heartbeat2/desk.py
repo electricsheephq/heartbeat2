@@ -64,7 +64,7 @@ def _rhythm(wake) -> str:
     return wake.kind
 
 
-def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=len, turn=None) -> str:
+def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=len, turn=None, wake_turn=False) -> str:
     store = getattr(engine_or_store, 'store', engine_or_store)
     now, key = clock.now(), session.session_key
     # The existing command formatters/override resolver need only these read seams.
@@ -77,7 +77,7 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
 
     def last_result(o):
         # A wake's desk must not reintroduce gate text filtered out of its held reports.
-        summary = o.summary if turn is None or not reads_gate_text(store,o) else ''
+        summary = '' if (wake_turn or turn is not None) and reads_gate_text(store,o) else o.summary
         return _plain(_clip(_oneline(summary or o.outcome or o.state), 80))
 
     def handoff_suffix(w):

@@ -35,6 +35,7 @@ _compression_tip_attribute_error_logged = False
 RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
 MAX_PENDING_GATE_EVENTS = 10
+EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
 OUTAGES_KEPT = 50
 ACK_TIMEOUT_S = 600      # an accepted gateway wake that hasn't started after this much quiet is sent again
@@ -504,18 +505,25 @@ class Poller:
         supersede=(old.kind!=new.kind and (old.kind in watchers or new.kind in watchers)
                    or old.kind==new.kind and old.kind in PROBE_KINDS and target_changed)
         refilter=(old.kind==new.kind and new.kind in EVENT_KINDS
-                  and any(old.trigger_json.get(k)!=new.trigger_json.get(k) for k in ('emojis','message_id','task_id','board')))
+                  and any(old.trigger_json.get(k)!=new.trigger_json.get(k) for k in EVENT_FILTER_FIELDS))
         if new.kind in PROBE_KINDS and (old.kind!=new.kind or target_changed):
             self.store.set_meta('probe_generation:'+new.id,str(int(self.store.get_meta('probe_generation:'+new.id) or 0)+1))
         if not supersede and not refilter: return
         if self.gate_target(new):
             self.store.set_meta('gate_handed:'+new.id,'')
             self.store.set_meta('gate_check:'+new.id,'')
-            if self.store.get_meta('gate_events:'+new.id): self.store.set_meta('gate_events:'+new.id,'')
         # A wider filter still matches every event folded into a held count; only a narrower one makes it unknowable.
         ot,nt=old.trigger_json,new.trigger_json
         widened=(all(nt.get(k) is None or nt.get(k)==ot.get(k) for k in ('message_id','task_id','board'))
                  and (not nt.get('emojis') or bool(ot.get('emojis')) and set(ot['emojis'])<=set(nt['emojis'])))
+        if self.store.get_meta('gate_events:'+new.id):
+            if refilter:
+                pending,overflow=self.read_gate_events(new.id)
+                kept={identity:payload for identity,payload in pending.items()
+                      if (widened if payload is None else event_matches(new,payload))}
+                self.save_gate_events(new.id,kept,overflow)
+            else:
+                self.store.set_meta('gate_events:'+new.id,'')
         if supersede:
             for o in self.store.list_occurrences(old.id,state='claimed'):
                 self.store.set_meta('supersede_on_refund:'+o.id,'trigger_changed')
@@ -856,19 +864,29 @@ class Poller:
     def gate_target(self,w):
         return self.store.get_meta('handoff_to:'+w.id) if not w.role and is_watcher(w) else None
 
+    def read_gate_events(self,wake_id):
+        queued=json.loads(self.store.get_meta('gate_events:'+wake_id) or '[]')
+        # Older queues stored only hashes. Only widening proves those still match after an edit.
+        if isinstance(queued,list): return dict.fromkeys(queued),0
+        return queued['items'],queued['overflow']
+
+    def save_gate_events(self,wake_id,items,overflow):
+        self.store.set_meta('gate_events:'+wake_id,json.dumps({'items':items,'overflow':overflow})
+                            if items or overflow else '')
+
     def events(self):
         s=self.store
         with s.atomic():
             for w in s.list_wakes(status='active')+s.list_wakes(status='paused'):
-                if w.kind in EVENT_KINDS and (queued:=s.get_meta('gate_events:'+w.id)):
-                    self.evaluate(w,lambda w=w,queued=queued:self.retry_gate_events(w,json.loads(queued)))
+                if w.kind in EVENT_KINDS and s.get_meta('gate_events:'+w.id):
+                    self.evaluate(w,lambda w=w:self.retry_gate_events(w))
             for event in s.pending_events():
                 for w in s.list_wakes(status='active'):
                     if w.kind==event['kind']:
                         self.evaluate(w,lambda w=w,event=event:self._event(w,event))
                 s.consume_event(event['seq'])
 
-    def retry_gate_events(self,w,identities):
+    def retry_gate_events(self,w):
         s=self.store
         key='gate_events:'+w.id
         target_id=self.gate_target(w)
@@ -877,18 +895,24 @@ class Poller:
             return
         if w.status!='active' or self._watcher_refused(w,s.get_session(w.session_key)) or not self.family_enabled(w):
             return
-        remaining=[]
-        for identity in identities:
-            if self.event_gate_held(w,target_id,identity): remaining.append(identity)
+        pending,held_overflow=self.read_gate_events(w.id)
+        overflow=held_overflow
+        remaining={}
+        for identity,payload in pending.items():
+            result=self.event_gate_result(w,target_id,identity,overflow)
+            if result.get('held') or result.get('unavailable'): remaining[identity]=payload
+            if result.get('handed'): overflow=0
             w=s.get_wake(w.id)
             if w.status!='active' or self.end_max_fires(w):
-                remaining=[]
-                break
-        if remaining!=identities: s.set_meta(key,json.dumps(remaining) if remaining else '')
+                self.save_gate_events(w.id,{},0)
+                return
+        if remaining!=pending or overflow!=held_overflow:
+            self.save_gate_events(w.id,remaining,overflow)
 
-    def event_gate_held(self,w,target_id,identity):
-        result=self.gate_handoff(w,target_id,{'fire':True,'message':f'{w.kind} matched'},event_id=identity)
-        return result.get('held') or result.get('unavailable')
+    def event_gate_result(self,w,target_id,identity,overflow):
+        message=f'{w.kind} matched'
+        if overflow: message+=f' and {overflow} more matching events while held'
+        return self.gate_handoff(w,target_id,{'fire':True,'message':message},event_id=identity)
 
     def _event(self,w,event):
         s=self.store
@@ -902,11 +926,18 @@ class Poller:
         identity=hashlib.sha1(event['dedupe_key'].encode()).hexdigest()
         if target_id:=self.gate_target(w):
             if w.expires_at is not None and w.expires_at<=self.clock.now(): return
-            key='gate_events:'+w.id
-            pending=json.loads(s.get_meta(key) or '[]')
-            if (identity not in pending and self.event_gate_held(w,target_id,identity)
-                    and len(pending)<MAX_PENDING_GATE_EVENTS):
-                s.set_meta(key,json.dumps([*pending,identity]))
+            pending,overflow=self.read_gate_events(w.id)
+            if identity in pending: return
+            result=self.event_gate_result(w,target_id,identity,overflow)
+            if result.get('held') or result.get('unavailable'):
+                if len(pending)<MAX_PENDING_GATE_EVENTS:
+                    fields=payload if isinstance(payload,dict) else {}
+                    pending[identity]={field:fields[field] for field in EVENT_FILTER_FIELDS if field in fields}
+                else:
+                    overflow+=1
+                self.save_gate_events(w.id,pending,overflow)
+            elif result.get('handed') and overflow and s.get_wake(w.id).status=='active':
+                self.save_gate_events(w.id,pending,0)
             return
         if w.kind=='api_error':
             last=float(s.get_meta('api_cooldown:'+w.id) or 0)
@@ -1024,9 +1055,18 @@ class Poller:
         """An inbox receipt survives a skipped or overlapping turn until it is consumed."""
         s=self.store
         items=json.loads(s.get_meta('handoff_in:'+w.id) or '[]')
-        if not any(item.get('gate') and item['items_new']>0 for item in items): return
+        new_work=next((item for item in reversed(items) if item.get('gate') and item['items_new']>0),None)
+        if not new_work: return
         if w.status=='active' and w.next_due_at is not None and w.next_due_at<=self.clock.now(): return
-        if any(o.state in {'pending','claimed','started'} for o in s.list_occurrences(w.id)): return
+        occurrences=s.list_occurrences(w.id)
+        if any(o.state in {'pending','claimed','started'} for o in occurrences): return
+        # Terminal attempts keep their receipts for an ordinary turn. A later receipt can still bring the role forward.
+        for o in occurrences:
+            if o.state not in {'dead','interrupted'}: continue
+            if o.created_at>=new_work['at']: return
+            # An earlier occurrence may have been queued and only claimed after this receipt arrived.
+            shown=s.get_meta('handoff_shown:'+o.id) or ''
+            if shown.startswith('{') and new_work['occ'] in json.loads(shown)['occ']: return
         session=s.get_session(w.session_key)
         if not self.session_can_receive(session) or self._watcher_refused(w,session): return
         if sleeps(w) and self.policy.asleep(session,self.clock.now()): return
@@ -1058,6 +1098,9 @@ class Poller:
         key='handoff_in:'+target.id
         items=json.loads(self.store.get_meta(key) or '[]')
         if any(item['occ']==details['occ'] for item in items): return False
+        if details.get('gate') and not details['items_new'] and any(
+                item.get('gate') and item['from']==source.id and item['items_new']>0 for item in items):
+            return False  # Keep the new-work receipt until the role can consume it.
         items.append({'from':source.id,'title':source.title or source.note,**details,'at':self.clock.now()})
         self.store.set_meta(key,json.dumps(items[-10:]))
         self.bring_role_forward(target.id)
@@ -1089,8 +1132,12 @@ class Poller:
                'count':1 if event_id is not None else len(items)}
         if new or refire:
             target=s.get_wake(target_id)
-            reason=('invalid_target' if target is None or not target.role or target.session_key!=w.session_key
-                    else governor.gate_hold(self,target,new=bool(new)))
+            if target is None or not target.role or target.session_key!=w.session_key:
+                reason='invalid_target'
+            elif target.armed_session_id!=w.armed_session_id:
+                reason='other_conversation'
+            else:
+                reason=governor.gate_hold(self,target,new=bool(new))
             if reason:
                 self.log.info('gate handoff skipped: %s',reason)
                 check.update(held=reason,new=new)
@@ -1101,6 +1148,7 @@ class Poller:
                 if not s.cas_wake(w.id,'active',expected_version=w.version,fires=w.fires+1,last_fired_at=now):
                     raise RuntimeError('gate changed during handoff')
                 self.end_max_fires(s.get_wake(w.id))
+                result={**result,'handed':True}
         s.set_meta('gate_check:'+w.id,json.dumps(check))
         return result
 

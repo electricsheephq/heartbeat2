@@ -794,7 +794,12 @@ class Intake:
                 if not invalid and w.armed_session_id and w.armed_session_id!=session_id:
                     tip=e.compression_tip(w.armed_session_id)
                     if self._continues(tip,session_id,session):
-                        s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id)
+                        if s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id) and w.role:
+                            # A marker can be the first turn at the tip. Move its linked gates with the role.
+                            for gate in s.list_wakes(key):
+                                if (gate.armed_session_id==w.armed_session_id and gate.status in {'active','paused','proposed'}
+                                        and e.gate_target(gate)==w.id):
+                                    s.cas_wake(gate.id,gate.status,expected_version=gate.version,armed_session_id=session_id)
                         w=s.get_wake(wid)
                     else:
                         invalid=True
