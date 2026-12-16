@@ -1850,7 +1850,9 @@ class Poller:
         offered=not is_keep_warm(w) and offers_stop_hint(w,session,stop_hint=self.policy.stop_hint,
             stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',message_held=message_held)
         s.set_meta('stop_hint_offered:'+o.id,'1' if offered else '')
-        if o.attempt<=1 and not is_keep_warm(w): self.count_live_thread(w,session,message_held)
+        from .wake_text import live_thread
+        # Classified as rendered; counted below only if the injector accepts this first attempt.
+        live=None if o.attempt>1 or is_keep_warm(w) else live_thread(w,session,self.clock.now(),message_held=message_held)
         if not self.eligible():
             # Lost the home after claiming: give the claim back unsent, as it was.
             if health.get('trial')==o.id:
@@ -1891,6 +1893,7 @@ class Poller:
                     s.set_meta('accepted:'+o.id,'1')
             flood=[t for t in json.loads(s.get_meta('injections') or '[]') if self.clock.now()-t<60]
             s.set_meta('injections',json.dumps(flood+[self.clock.now()]))
+            if live is not None: self.count_live_thread(live)
             # A silent ping isn't a wake turn: it must not push the chat's real wakes back by wake spacing.
             if not s.backend and not is_keep_warm(w):
                 s.cas_session(session.session_key,{'last_wake_turn_at':session.last_wake_turn_at},last_wake_turn_at=self.clock.now())
@@ -1925,18 +1928,18 @@ class Poller:
                 governor.error(self,s.get_wake(w.id))
             else: self.refund_claimed(o,'inject_failed')
 
-    def count_live_thread(self,w,session,message_held=''):
-        # Counts only, per local day (last 14 days): how many wake turns landed while the owner was mid-conversation.
-        from .wake_text import live_thread
+    def count_live_thread(self,live):
+        # Counts only, per local day for the last 14 calendar days: accepted first wake turns that landed in a live thread.
         s=self.store
         try: counts=json.loads(s.get_meta(LIVE_THREAD_COUNTS) or '{}')
         except ValueError: counts={}
         if not isinstance(counts,dict): counts={}
-        day=local_day(self.clock.now(),self.policy.resolved_timezone())
-        try: live,total=(int(n) for n in counts.get(day) or (0,0))
-        except (TypeError,ValueError): live,total=0,0
-        counts[day]=[live+int(live_thread(w,session,self.clock.now(),message_held=message_held)),total+1]
-        s.set_meta(LIVE_THREAD_COUNTS,json.dumps({k:counts[k] for k in sorted(counts)[-14:]}))
+        tz=self.policy.resolved_timezone()
+        day=local_day(self.clock.now(),tz); cutoff=local_day(self.clock.now()-13*86400,tz)
+        try: n_live,total=(int(n) for n in counts.get(day) or (0,0))
+        except (TypeError,ValueError): n_live,total=0,0
+        counts[day]=[n_live+int(live),total+1]
+        s.set_meta(LIVE_THREAD_COUNTS,json.dumps({k:counts[k] for k in sorted(counts) if cutoff<=k<=day}))
 
     def render_occurrence(self,w,o,session,*,held_by='',message_held='',cache_line='',handoffs='',held_reports=''):
         s=self.store

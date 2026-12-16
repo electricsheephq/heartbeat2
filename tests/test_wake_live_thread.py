@@ -6,6 +6,7 @@ from types import SimpleNamespace
 from heartbeat2.model import Wake, Occurrence, Session
 from heartbeat2.poller import Poller, LIVE_THREAD_COUNTS
 from heartbeat2.wake_text import render_wake, live_thread, LIVE_THREAD_S
+from test_engine import engine  # noqa: F401  (fixture)
 
 NORMAL = 'Contract: this turn is yours to act on.'
 LIVE = 'Contract: the owner is in a live conversation with you'
@@ -82,23 +83,22 @@ def test_a_missed_reminder_stays_report_only_mid_thread(clock):
     assert 'Contract: report only.' in text and LIVE not in text
 
 
-def test_counts_per_local_day_are_kept_for_14_days():
+def test_counts_per_local_day_are_kept_for_14_calendar_days():
     store = {}
     fake = SimpleNamespace(store=SimpleNamespace(get_meta=store.get, set_meta=store.__setitem__),
                            clock=SimpleNamespace(now=lambda: now), policy=SimpleNamespace(resolved_timezone=lambda: 'UTC'))
     now = datetime.fromisoformat('2026-12-17T01:00:00+00:00').timestamp()
-    W = Wake('s', 'n', 'at', id='w_c', created_at=now - 3600)
-    Poller.count_live_thread(fake, W, Session('s', last_human_at=now - 60))
-    Poller.count_live_thread(fake, W, Session('s', last_human_at=now - 7200))
+    Poller.count_live_thread(fake, True)
+    Poller.count_live_thread(fake, False)
     assert json.loads(store[LIVE_THREAD_COUNTS]) == {'2026-12-17': [1, 2]}
-    store[LIVE_THREAD_COUNTS] = json.dumps({f'2026-11-{d:02d}': [0, 1] for d in range(1, 21)} | {'2026-12-17': 'bad'})
-    Poller.count_live_thread(fake, W, Session('s', last_human_at=None))
-    counts = json.loads(store[LIVE_THREAD_COUNTS])
-    assert len(counts) == 14 and counts['2026-12-17'] == [0, 1]
+    # Stale November days and a malformed entry for today: old days go by date, today restarts.
+    store[LIVE_THREAD_COUNTS] = json.dumps({f'2026-11-{d:02d}': [0, 1] for d in range(1, 21)}
+                                           | {'2026-12-04': [1, 1], '2026-12-03': [1, 1], '2026-12-17': 'bad'})
+    Poller.count_live_thread(fake, False)
+    assert json.loads(store[LIVE_THREAD_COUNTS]) == {'2026-12-04': [1, 1], '2026-12-17': [0, 1]}
     store[LIVE_THREAD_COUNTS] = 'not json'
-    Poller.count_live_thread(fake, W, Session('s'))
+    Poller.count_live_thread(fake, False)
     assert json.loads(store[LIVE_THREAD_COUNTS]) == {'2026-12-17': [0, 1]}
-
 
 def test_arming_message_alone_is_not_a_live_thread(clock):
     setup(clock)
@@ -128,3 +128,16 @@ def test_owner_asked_watcher_reports_in_the_flow(clock):
     text = render(clock, watcher, Session('s', last_human_at=clock.now() - 300))
     assert "Don't take that thread over" not in text
     assert 'a reminder for the owner or something they asked to be told, tell them in one line' in text
+
+
+def test_only_an_accepted_first_attempt_is_counted(engine):
+    from test_engine import arm, pending
+    e = engine
+    w = arm(e, 'every')
+    e.ctx.accept = False
+    e.dispatch(pending(e, w))
+    assert e.store.get_meta(LIVE_THREAD_COUNTS) is None
+    e.ctx.accept = True
+    w2 = arm(e, 'every')
+    e.dispatch(pending(e, w2))
+    assert sum(total for _, total in json.loads(e.store.get_meta(LIVE_THREAD_COUNTS)).values()) == 1
