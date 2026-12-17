@@ -462,6 +462,7 @@ def test_a_script_without_a_gateway_cannot_end_a_chat_conversation(tmp_path, clo
     ctx = GatewayCtx(tmp_path, settings=SETTINGS)
     if not served:
         ctx._manager.has_gateway_message_injector = False
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
     import heartbeat2.tool as tool_module
     monkeypatch.setattr(tool_module, 'session_env', lambda n: inherited if n == 'HERMES_SESSION_PLATFORM' else '')
     rt = boot(ctx, clock)
