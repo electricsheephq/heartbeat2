@@ -10,6 +10,11 @@ from heartbeat2 import commands
 from heartbeat2.model import Wake
 
 
+@pytest.fixture(autouse=True)
+def temporary_hermes_home(tmp_path, monkeypatch):
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+
+
 def reset(e):
     """The gateway's /new: the chat moves from sid to sid2 and wakes armed in sid are orphaned."""
     e.intake.on_session_reset(old_session_id='sid', new_session_id='sid2')
@@ -383,3 +388,19 @@ def test_window_counts_from_the_orphan_time_not_later_writes(runtime):
     out = commands.handle(f'resume {w.id}', runtime)
     assert out.startswith('Error') and '7 days' in out, out
     assert e.store.get_wake(w.id).status == 'orphaned'
+
+
+def test_proposal_past_its_expiry_can_still_be_approved(runtime):
+    e = runtime.get_engine()
+    due = e.clock.now() + 3600
+    w = arm(e, status='proposed', next_due_at=due, expires_at=due + 3600)  # an agent proposal's default expiry
+    reset(e)
+    e.clock.advance(3 * 3600)
+    out = commands.handle(f'resume {w.id}', runtime)
+    assert f'/pulse ok {w.id}' in out and e.store.get_wake(w.id).status == 'proposed', out
+    assert e.store.get_wake(w.id).expires_at > e.clock.now()
+    out = commands.handle(f'ok {w.id}', runtime)
+    assert not out.startswith('Error'), out
+    assert e.store.get_wake(w.id).status == 'active'
+    e.tick()
+    assert len(turns(e)) == 1

@@ -922,6 +922,11 @@ def _transition(engine,session,wake,action,seconds):
             result=_reschedule(engine,wake,late_due)
             candidate,clamps=result.wake,result.clamped
             changes={name:getattr(candidate,name) for name in ('next_due_at','base_interval_s','eff_interval_s','pacing_min_s','pacing_max_s','expires_at','max_fires','trigger_json')}
+        elif wake.kind=='at':
+            # /pulse ok must still be able to arm it: a lifetime that ran out while orphaned restarts as a new wake's would.
+            now=engine.clock.now()
+            fresh=engine.tool.feasible(replace(wake,next_due_at=max(wake.next_due_at or now,now)),extend=True)
+            changes={'expires_at':fresh.expires_at}
         else: changes={}
         changes.update(status=status,status_reason='resumed' if orphan else '')
         if orphan: changes['armed_session_id']=session.current_session_id
