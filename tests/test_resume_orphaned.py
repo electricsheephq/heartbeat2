@@ -1,4 +1,6 @@
 """Resuming wakes orphaned at a session boundary: the owner's /pulse resume, and the agent only for a false boundary."""
+import json
+
 import pytest
 
 from test_engine import engine, arm, start, KEY
@@ -69,7 +71,7 @@ def test_agent_resumes_only_when_armed_in_the_live_conversation(engine):
     w = arm(e, 'every', next_due_at=e.clock.now() + 3600)
     owner_turn(e, 'sid2', 'owner-1')  # the chat moved on: a real switch
     assert (e.store.get_wake(w.id).status, e.store.get_wake(w.id).status_reason) == ('orphaned', 'session_switched')
-    assert e.store.get_meta('orphaned_from:' + w.id) == 'active'
+    assert e.tool.orphan_record(e.store.get_wake(w.id))[0] == 'active'
     refused = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid2')
     assert refused['error'] == 'not_resumable' and f'/pulse resume {w.id}' in refused['detail']
     bulk = e.tool.handle({'action': 'resume', 'id': 'orphaned'}, session_id='sid2')
@@ -91,7 +93,7 @@ def test_agent_cannot_resume_a_wake_paused_before_the_switch(runtime):
     w = arm(e, 'every', status='paused', status_reason='command', next_due_at=e.clock.now() + 3600)
     owner_turn(e, 'sid2', 'owner-1')
     owner_turn(e, 'sid', 'owner-2')  # back in the conversation it was armed in
-    assert e.store.get_wake(w.id).status == 'orphaned' and e.store.get_meta('orphaned_from:' + w.id) == 'paused'
+    assert e.store.get_wake(w.id).status == 'orphaned' and e.tool.orphan_record(e.store.get_wake(w.id))[0] == 'paused'
     result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
     assert result['error'] == 'needs_owner' and f'/pulse resume {w.id}' in result['detail']
     assert e.store.get_wake(w.id).status == 'orphaned'
@@ -102,7 +104,7 @@ def test_agent_cannot_resume_a_wake_paused_before_the_switch(runtime):
 
 def test_agent_cannot_resume_a_legacy_orphan_without_a_record(runtime):
     e = runtime.get_engine()
-    w = arm(e, 'every', next_due_at=e.clock.now() + 3600)
+    w = arm(e, 'every', creator='user', next_due_at=e.clock.now() + 3600)
     assert e.store.cas_wake(w.id, 'active', status='orphaned', status_reason='session_switched')  # before this version
     assert e.store.get_session(KEY).current_session_id == e.store.get_wake(w.id).armed_session_id == 'sid'
     result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
@@ -115,7 +117,7 @@ def test_owner_resume_of_a_proposal_returns_it_to_proposed(runtime):
     e = runtime.get_engine()
     w = arm(e, status='proposed', next_due_at=e.clock.now() + 3600)
     reset(e)
-    assert e.store.get_meta('orphaned_from:' + w.id) == 'proposed'
+    assert e.tool.orphan_record(e.store.get_wake(w.id))[0] == 'proposed'
     out = commands.handle(f'resume {w.id}', runtime)
     assert not out.startswith('Error') and f'/pulse ok {w.id}' in out, out
     back = e.store.get_wake(w.id)
@@ -326,7 +328,7 @@ def test_agent_cannot_resume_a_former_proposal(runtime):
     w = arm(e, status='proposed', next_due_at=e.clock.now() + 3600)
     owner_turn(e, 'sid2', 'owner-1')
     owner_turn(e, 'sid', 'owner-2')  # back in the conversation it was proposed in
-    assert e.store.get_wake(w.id).status == 'orphaned' and e.store.get_meta('orphaned_from:' + w.id) == 'proposed'
+    assert e.store.get_wake(w.id).status == 'orphaned' and e.tool.orphan_record(e.store.get_wake(w.id))[0] == 'proposed'
     result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
     assert result['error'] == 'not_resumable' and f'/pulse resume {w.id}' in result['detail']
     assert e.store.get_wake(w.id).status == 'orphaned'
@@ -339,4 +341,45 @@ def test_roles_and_builtins_are_not_resumed(runtime, changes):
     result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
     assert result['error'] == 'not_resumable' and 'session switch or /new' in result['detail']
     assert 'session switch or /new' in commands.handle(f'resume {w.id}', runtime)
+    assert e.store.get_wake(w.id).status == 'orphaned'
+
+
+def legacy_orphan(e, w):
+    """Orphaned before this version: no record of what it was."""
+    assert e.store.cas_wake(w.id, w.status, status='orphaned', status_reason='session_switched')
+    assert e.store.get_meta('orphaned_from:' + w.id) is None
+    return e.store.get_wake(w.id)
+
+
+@pytest.mark.parametrize('bulk', [False, True])
+def test_legacy_agent_orphan_comes_back_proposed(runtime, bulk):
+    e = runtime.get_engine()
+    w = legacy_orphan(e, arm(e, 'every', next_due_at=e.clock.now() + 3600))
+    out = commands.handle('resume orphaned' if bulk else f'resume {w.id}', runtime)
+    assert f'/pulse ok {w.id}' in out, out
+    assert e.store.get_wake(w.id).status == 'proposed'
+    e.clock.advance(3601); e.tick()
+    assert not e.ctx.calls
+
+
+@pytest.mark.parametrize('bulk', [False, True])
+def test_legacy_owner_orphan_comes_back_active(runtime, bulk):
+    e = runtime.get_engine()
+    w = legacy_orphan(e, arm(e, 'every', creator='user', next_due_at=e.clock.now() + 3600))
+    out = commands.handle('resume orphaned' if bulk else f'resume {w.id}', runtime)
+    assert '/pulse ok' not in out and e.store.get_wake(w.id).status == 'active', out
+
+
+def test_window_counts_from_the_orphan_time_not_later_writes(runtime):
+    e = runtime.get_engine()
+    w = arm(e, 'every', next_due_at=e.clock.now() + 3600, expires_at=e.clock.now() + 14 * 86400)
+    reset(e)
+    record = json.loads(e.store.get_meta('orphaned_from:' + w.id))
+    assert record == {'status': 'active', 'at': e.clock.now()}
+    e.clock.advance(5 * 86400)
+    assert e.store.cas_wake(w.id, 'orphaned', ignored_streak=1)  # a later write refreshes updated_at
+    e.clock.advance(2.01 * 86400)
+    assert e.clock.now() - e.store.get_wake(w.id).updated_at < 7 * 86400
+    out = commands.handle(f'resume {w.id}', runtime)
+    assert out.startswith('Error') and '7 days' in out, out
     assert e.store.get_wake(w.id).status == 'orphaned'

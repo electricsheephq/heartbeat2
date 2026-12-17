@@ -549,7 +549,8 @@ class Intake:
             return False
         if w.status not in {'active','paused','proposed'}: return False
         if not s.cas_wake(w.id,w.status,expected_version=w.version,status='orphaned',status_reason='session_switched'): return False
-        s.set_meta('orphaned_from:'+w.id,w.status)  # what a resume brings back (tool.orphan_refusal)
+        # What a resume brings back, and since when (tool.orphan_record); later writes move updated_at.
+        s.set_meta('orphaned_from:'+w.id,json.dumps({'status':w.status,'at':e.clock.now()}))
         e.cancel_occurrences(w.id,'session_switched')
         self._fence(w.id)
         count=int(s.get_meta('switched_notice:'+w.session_key) or 0)+1
@@ -1381,7 +1382,7 @@ class Intake:
                     continue
                 if w.armed_session_id==old and w.status in {'active','paused','proposed'}:
                     if s.cas_wake(w.id,w.status,status='orphaned',status_reason='session_reset'):
-                        s.set_meta('orphaned_from:'+w.id,w.status)
+                        s.set_meta('orphaned_from:'+w.id,json.dumps({'status':w.status,'at':e.clock.now()}))
                     e.cancel_occurrences(w.id,'session_reset')
                     keys.add(w.session_key)
             for key in keys:

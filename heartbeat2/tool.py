@@ -791,6 +791,16 @@ class Tool:
         turn=self.orphan_turn(w)
         return turn[0] if turn else None
 
+    def orphan_record(self,w):
+        """(status before the boundary, when it was orphaned) as intake recorded them; ('', None) without a record.
+        An earlier value is the bare status."""
+        raw=self.engine.store.get_meta('orphaned_from:'+w.id) or ''
+        try: record=json.loads(raw)
+        except ValueError: return raw,None
+        if not isinstance(record,dict): return raw,None
+        at=record.get('at')
+        return str(record.get('status') or ''),(float(at) if isinstance(at,(int,float)) and not isinstance(at,bool) else None)
+
     def orphan_refusal(self,w,session,*,owner):
         """Shared tool/command check for resuming an orphaned wake; None when it may resume."""
         now=self.engine.clock.now()
@@ -800,9 +810,9 @@ class Tool:
         if w.status!='orphaned': return refuse('Only a paused wake, or one orphaned at a session boundary, can be resumed.')
         if w.status_reason not in ORPHAN_RESUME_REASONS or w.role or w.trigger_json.get('builtin'):
             return refuse(f'Only a wake orphaned by a session switch or /new can be resumed (this one ended: {w.status_reason or "orphaned"}).')
-        if now-(w.updated_at or 0)>ORPHAN_RESUME_DAYS*86400:
+        prior,since=self.orphan_record(w)
+        if now-(since if since is not None else w.updated_at or 0)>ORPHAN_RESUME_DAYS*86400:
             return refuse(f'It was orphaned more than {ORPHAN_RESUME_DAYS} days ago.')
-        prior=self.engine.store.get_meta('orphaned_from:'+w.id) or ''
         if not owner and prior=='paused':
             return {'error':'needs_owner','detail':f'It was paused before the session boundary; the owner can resume it with /pulse resume {w.id}.'}
         # Only a wake that was running, armed in this chat's live conversation; a proposal or an older orphan is the owner's.
@@ -821,7 +831,9 @@ class Tool:
 
     def resumed_status(self,w):
         """The status a resumed orphan returns to: a proposal stays one until /pulse ok; anything else runs."""
-        return 'proposed' if self.engine.store.get_meta('orphaned_from:'+w.id)=='proposed' else 'active'
+        prior,_=self.orphan_record(w)
+        # Orphaned before the record existed: the agent's own wake may have been a proposal, so it waits for /pulse ok.
+        return 'proposed' if prior=='proposed' or not prior and w.creator=='agent' else 'active'
 
     def clear_orphan(self,w):
         self.engine.store.connection.execute('DELETE FROM meta WHERE key=?',('orphaned_from:'+w.id,))
