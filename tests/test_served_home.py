@@ -449,14 +449,21 @@ def test_backend_role_loss_keeps_own_accepted_claim_held(backend_runtime):
     assert len(e.ctx.calls) == 1
 
 
-@pytest.mark.parametrize('served', [False, True])
-def test_a_script_without_a_gateway_cannot_end_a_chat_conversation(tmp_path, clock, served):
+@pytest.mark.parametrize('served,platform,inherited', [
+    (False, 'telegram', ''),   # the incident: a script passes the chat's platform
+    (False, '', 'telegram'),   # the platform comes only from the inherited session variables
+    (False, 'cli', 'telegram'),  # a one-shot CLI run from the chat's terminal
+    (True, 'telegram', ''),    # positive control: a served gateway still treats this as /new
+])
+def test_a_script_without_a_gateway_cannot_end_a_chat_conversation(tmp_path, clock, monkeypatch, served, platform, inherited):
     """A script that loads the plugins and fires pre_llm_call inherits the chat's session variables but not
     its turns: it must not orphan or rebind that chat's wakes. A served gateway still treats a new
     session id in the chat as /new (positive control)."""
     ctx = GatewayCtx(tmp_path, settings=SETTINGS)
     if not served:
         ctx._manager.has_gateway_message_injector = False
+    import heartbeat2.tool as tool_module
+    monkeypatch.setattr(tool_module, 'session_env', lambda n: inherited if n == 'HERMES_SESSION_PLATFORM' else '')
     rt = boot(ctx, clock)
     try:
         if served:
@@ -465,7 +472,7 @@ def test_a_script_without_a_gateway_cannot_end_a_chat_conversation(tmp_path, clo
         w = arm(e, 'at', creator='user', next_due_at=e.clock.now()+60)
         role = arm(e, 'cron', role=1, trigger_json={'cron': '0 9 * * *'}, next_due_at=e.clock.now()+600)
         before = {x.id: x.armed_session_id for x in (w, role)}
-        rt.hook('pre_llm_call', session_id='harness-1', turn_id='t1', user_message='probe', platform='telegram')
+        rt.hook('pre_llm_call', session_id='harness-1', turn_id='t1', user_message='probe', platform=platform)
         after = e.store.get_wake(w.id)
         if served:
             assert (after.status, after.status_reason) == ('orphaned', 'session_switched')

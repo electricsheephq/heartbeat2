@@ -248,8 +248,9 @@ class Runtime:
         if self._served_once or serving.state(self.ctx._manager)!=serving.NO_GATEWAY: return False
         from .policy import LOCAL_SURFACES
         from .tool import session_env
-        platform=platform or session_env('HERMES_SESSION_PLATFORM')
-        return bool(platform) and platform not in LOCAL_SURFACES|{'cli','local','subagent'}
+        # Check the inherited chat too: a one-shot CLI started from a chat's terminal says 'cli' but carries the chat.
+        platforms={platform,session_env('HERMES_SESSION_PLATFORM')}-{''}
+        return any(p not in LOCAL_SURFACES|{'cli','local','subagent'} for p in platforms)
 
     def hook(self,name,**kwargs):
         try:
