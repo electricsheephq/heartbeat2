@@ -774,14 +774,22 @@ class Tool:
             if e.other_backend_delivers(): text+='\n'+OTHER_BACKEND_WINDOW
         return text
 
+    def orphan_turn(self,w):
+        """An orphaned one-shot that had already come due: its newest superseded turn (by the boundary, or a pause before it)."""
+        if w.kind!='at' or w.next_due_at is not None: return None
+        turns=[]
+        for o in self.engine.store.list_occurrences(w.id):
+            if o.dedupe_key.startswith('t:') and o.state=='superseded':
+                try: turns.append((float(o.dedupe_key[2:]),o))
+                except ValueError: pass
+        return max(turns,key=lambda t: t[0]) if turns else None
+
     def orphan_due(self,w):
-        """When an orphaned one-shot was due: its stored due, or the turn the boundary superseded before it ran."""
+        """When an orphaned one-shot was due: its stored due, or the due of the turn it had queued."""
         if w.kind!='at': return None
         if w.next_due_at is not None: return w.next_due_at
-        keys=[o.dedupe_key for o in self.engine.store.list_occurrences(w.id)
-              if o.dedupe_key.startswith('t:') and o.state=='superseded' and o.error in ORPHAN_RESUME_REASONS]
-        try: return max(float(k[2:]) for k in keys) if keys else None
-        except ValueError: return None
+        turn=self.orphan_turn(w)
+        return turn[0] if turn else None
 
     def orphan_refusal(self,w,session,*,owner):
         """Shared tool/command check for resuming an orphaned wake; None when it may resume."""
@@ -800,9 +808,15 @@ class Tool:
         # Only a wake that was running, armed in this chat's live conversation; a proposal or an older orphan is the owner's.
         if not owner and not (prior=='active' and w.armed_session_id and w.armed_session_id==session.current_session_id):
             return refuse(f'It was armed in an earlier conversation; the owner can resume it with /pulse resume {w.id}.')
+        skip=lambda reason,detail: {'error':'not_resumable','id':w.id,'skipped':reason,'detail':detail}
+        turn=self.orphan_turn(w)
+        if turn and (turn[1].started_at is not None or turn[1].delivered):
+            return skip('started_before_boundary','Its turn had already started when its conversation ended; it stays ended.')
+        if w.kind!='at' and w.expires_at is not None and w.expires_at<=now:
+            return skip('expired','Its lifetime ended while it was orphaned; ask the agent to arm it again.')
         due=self.orphan_due(w)
         if due is not None and now-due>ORPHAN_LATE_LIMIT_S:
-            return {'error':'not_resumable','id':w.id,'skipped':'too_late','detail':f'It came due more than {ORPHAN_LATE_LIMIT_S//3600} h ago; it stays ended.'}
+            return skip('too_late',f'It came due more than {ORPHAN_LATE_LIMIT_S//3600} h ago; it stays ended.')
         return None
 
     def resumed_status(self,w):

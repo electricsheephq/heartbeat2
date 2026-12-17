@@ -45,13 +45,16 @@ def test_owner_resumes_all_orphans_in_bulk(runtime):
     a = arm(e, next_due_at=e.clock.now() + 3600)
     b = arm(e, 'every', next_due_at=e.clock.now() + 3600)
     paused = arm(e, 'every', status='paused', status_reason='command', next_due_at=None, armed_session_id='sid2')
-    replied = arm(e, status='cancelled', status_reason='owner_replied', armed_session_id='sid2')
+    replied = arm(e, next_due_at=e.clock.now() + 3600)
     reset(e)
+    # Orphaned too, but not by a session boundary: bulk leaves it out.
+    assert e.store.cas_wake(replied.id, 'orphaned', status_reason='owner_replied')
     out = commands.handle('resume orphaned', runtime)
-    assert a.id in out and b.id in out and paused.id not in out and replied.id not in out
+    listed = {line.split()[0] for line in out.splitlines() if line.startswith('w_')}
+    assert listed == {a.id, b.id}, out
     for w in (a, b):
         assert (e.store.get_wake(w.id).status, e.store.get_wake(w.id).armed_session_id) == ('active', 'sid2')
-    assert e.store.get_wake(paused.id).status == 'paused' and e.store.get_wake(replied.id).status == 'cancelled'
+    assert e.store.get_wake(paused.id).status == 'paused' and e.store.get_wake(replied.id).status == 'orphaned'
 
 
 def owner_turn(e, sid, mid):
@@ -175,8 +178,12 @@ def test_other_reasons_are_refused(runtime, status, reason):
     w = arm(e, next_due_at=e.clock.now() + 3600)
     assert e.store.cas_wake(w.id, 'active', status=status, status_reason=reason)
     result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
-    assert result['error'] in {'not_resumable', 'terminal_wake'}
-    assert commands.handle(f'resume {w.id}', runtime).startswith('Error')
+    assert result['error'] == 'not_resumable'
+    out = commands.handle(f'resume {w.id}', runtime)
+    if status == 'orphaned':
+        assert 'session switch or /new' in result['detail'] and 'session switch or /new' in out, (result, out)
+    else:
+        assert out == 'Error: item is terminal'
     assert e.store.get_wake(w.id).status == status
     # Control: the same wake, orphaned by a session switch, resumes.
     w = e.store.get_wake(w.id)
@@ -259,3 +266,77 @@ def test_paused_resume_unchanged(runtime):
     for w in (agent, owner):
         back = e.store.get_wake(w.id)
         assert (back.status, back.status_reason, back.armed_session_id) == ('active', '', 'sid')
+
+
+def test_paused_queued_one_shot_more_than_a_day_late_is_listed_not_fired(runtime):
+    e = runtime.get_engine()
+    w = arm(e, next_due_at=e.clock.now())
+    e.tick()
+    assert len(e.ctx.calls) == 1 and e.store.get_wake(w.id).next_due_at is None
+    assert not commands.handle(f'pause {w.id}', runtime).startswith('Error')
+    assert e.store.get_wake(w.id).status == 'paused'
+    reset(e)
+    e.clock.advance(5 * 86400)
+    out = commands.handle(f'resume {w.id}', runtime)
+    assert out.startswith('Error') and '24 h' in out, out
+    assert f'{w.id}: skipped' in commands.handle('resume orphaned', runtime)
+    for _ in range(3):
+        e.tick(); e.clock.advance(900)
+    assert len(turns(e)) == 1 and e.store.get_wake(w.id).status == 'orphaned'
+
+
+def test_turn_started_before_the_boundary_is_not_fired_again(runtime):
+    e = runtime.get_engine()
+    w = arm(e, next_due_at=e.clock.now())
+    e.tick()
+    start(e, sid='sid')  # the wake turn is running when the owner sends /new
+    reset(e)
+    out = commands.handle(f'resume {w.id}', runtime)
+    assert out.startswith('Error') and 'already started' in out, out
+    assert f'{w.id}: skipped' in commands.handle('resume orphaned', runtime)
+    session = e.store.get_session(KEY)
+    assert e.store.cas_wake(w.id, 'orphaned', armed_session_id=session.current_session_id)
+    item = e.tool.handle({'action': 'resume', 'id': 'orphaned'}, session_id='sid2')['results'][0]
+    assert (item['id'], item['skipped']) == (w.id, 'started_before_boundary')
+    for _ in range(3):
+        e.tick(); e.clock.advance(900)
+    assert len(turns(e)) == 1 and e.store.get_wake(w.id).status == 'orphaned'
+
+
+@pytest.mark.parametrize('late_h,fires', [(24.0, True), (24.01, False)])
+def test_late_limit_is_twenty_four_hours(runtime, late_h, fires):
+    e = runtime.get_engine()
+    due = e.clock.now() + 3600
+    w = arm(e, next_due_at=due)
+    reset(e)
+    e.clock.advance(3600 + late_h * 3600)
+    out = commands.handle(f'resume {w.id}', runtime)
+    assert out.startswith('Error') != fires, out
+    e.tick()
+    assert len(turns(e)) == int(fires)
+    if fires:
+        assert 'late by 1d' in e.ctx.calls[0][0]
+    else:
+        assert e.store.get_wake(w.id).status == 'orphaned'
+
+
+def test_agent_cannot_resume_a_former_proposal(runtime):
+    e = runtime.get_engine()
+    e.acquire()
+    w = arm(e, status='proposed', next_due_at=e.clock.now() + 3600)
+    owner_turn(e, 'sid2', 'owner-1')
+    owner_turn(e, 'sid', 'owner-2')  # back in the conversation it was proposed in
+    assert e.store.get_wake(w.id).status == 'orphaned' and e.store.get_meta('orphaned_from:' + w.id) == 'proposed'
+    result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
+    assert result['error'] == 'not_resumable' and f'/pulse resume {w.id}' in result['detail']
+    assert e.store.get_wake(w.id).status == 'orphaned'
+
+
+@pytest.mark.parametrize('changes', [dict(role=True), dict(trigger_json={'builtin': True})])
+def test_roles_and_builtins_are_not_resumed(runtime, changes):
+    e = runtime.get_engine()
+    w = orphan(e, arm(e, 'every', next_due_at=e.clock.now() + 3600, **changes))
+    result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
+    assert result['error'] == 'not_resumable' and 'session switch or /new' in result['detail']
+    assert 'session switch or /new' in commands.handle(f'resume {w.id}', runtime)
+    assert e.store.get_wake(w.id).status == 'orphaned'
