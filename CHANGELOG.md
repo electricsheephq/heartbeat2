@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.6.6 — 2026-12-18
+
+- **A wake that lands mid-conversation triages instead of taking the thread over.** When the owner wrote in the last 30 minutes, after the wake was armed and after the chat's last wake turn, the wake's contract changes:
+  - A reminder for the owner, or something they asked to be told, goes in one line in the flow of the conversation, and the agent carries on.
+  - Work the owner asked for at this time: the agent parks the thread in one line, does the work, then returns to the thread.
+  - Other work: the agent does it now only if it is urgent; otherwise it says in one line what came up and asks whether to do it after the current task, now, or hand it to a subagent.
+  - Roles, own time and the agent's own watchers don't take the thread over: they work quietly unless the owner must hear it now, then say it in one line.
+  - Outside a live conversation, and for held messages, report-back turns and other built-in wakes, the contract is unchanged.
+- HeartBeat counts, per local day for 14 days, how many accepted wake turns landed in a live conversation out of all wake turns (pulse.db meta `wake_live_thread_counts`; counts only, no content).
+- In a prompt-level check (one model, real wake text, no live install), 0 of 5 live-conversation scenarios were mis-sorted. A live round follows the install.
+- Rolling back to 0.6.5 needs no database step; the counts key is simply ignored.
+
+  (PR #358)
+
 ## 0.6.5 — 2026-12-17
 
 - **A role can wake only when there is work.** A JSON command watcher (`fire_on: json`) can set `handoff_to` to a role in the same chat, and so can a `kanban_completed`, `kanban_blocked`, `kanban_worker_exited`, `reaction` or `message_edited` watcher. That watcher is then a gate:
