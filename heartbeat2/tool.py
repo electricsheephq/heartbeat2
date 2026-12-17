@@ -539,7 +539,7 @@ class Tool:
                         try:
                             result = (self.reschedule(w,late_due=late_due) if action=='resume'
                                       else self.prepare(base,request,reschedule=fresh,reparse_deadline=fresh))
-                        except Infeasible as exc:
+                        except ValueError as exc:  # Infeasible, or a lifetime that ran out while it was orphaned
                             if not (orphan and bulk): raise
                             results.append({'id':w.id,'error':'invalid_request','detail':str(exc)})
                             continue

@@ -1,8 +1,9 @@
 """Resuming wakes orphaned at a session boundary: the owner's /pulse resume, and the agent only for a false boundary."""
 import pytest
 
-from test_engine import engine, arm, KEY
+from test_engine import engine, arm, start, KEY
 from test_commands import runtime
+from test_u10 import admitted
 from heartbeat2 import commands
 from heartbeat2.model import Wake
 
@@ -52,21 +53,61 @@ def test_owner_resumes_all_orphans_in_bulk(runtime):
     assert e.store.get_wake(paused.id).status == 'paused' and e.store.get_wake(replied.id).status == 'cancelled'
 
 
+def owner_turn(e, sid, mid):
+    admitted(e, mid)
+    e.intake.pre_llm_call(session_id=sid, turn_id=mid, user_message='hi', platform='telegram')
+    e.intake.on_session_end(session_id=sid, turn_id=mid, completed=True)
+
+
 def test_agent_resumes_only_when_armed_in_the_live_conversation(engine):
     e = engine
-    real = arm(e, next_due_at=e.clock.now() + 3600)
-    reset(e)
-    refused = e.tool.handle({'action': 'resume', 'id': real.id}, session_id='sid2')
-    assert refused['error'] == 'not_resumable' and f'/pulse resume {real.id}' in refused['detail']
-    assert e.store.get_wake(real.id).status == 'orphaned'
-    # The same chat's live conversation is the one this wake was armed in: the boundary was false.
-    false = orphan(e, arm(e, 'every', armed_session_id='sid2', next_due_at=e.clock.now() + 3600))
-    result = e.tool.handle({'action': 'resume', 'id': false.id}, session_id='sid2')
-    assert result['ok'] and result['armed'], result
-    back = e.store.get_wake(false.id)
-    assert (back.status, back.status_reason, back.armed_session_id) == ('active', 'resumed', 'sid2')
+    e.acquire()
+    w = arm(e, 'every', next_due_at=e.clock.now() + 3600)
+    owner_turn(e, 'sid2', 'owner-1')  # the chat moved on: a real switch
+    assert (e.store.get_wake(w.id).status, e.store.get_wake(w.id).status_reason) == ('orphaned', 'session_switched')
+    refused = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid2')
+    assert refused['error'] == 'not_resumable' and f'/pulse resume {w.id}' in refused['detail']
     bulk = e.tool.handle({'action': 'resume', 'id': 'orphaned'}, session_id='sid2')
-    assert [item['id'] for item in bulk['results']] == [real.id] and bulk['results'][0]['error'] == 'not_resumable'
+    assert [item['id'] for item in bulk['results']] == [w.id] and bulk['results'][0]['error'] == 'not_resumable'
+    assert e.store.get_wake(w.id).status == 'orphaned'
+    # The chat came back to the conversation the wake was armed in: the boundary was false.
+    owner_turn(e, 'sid', 'owner-2')
+    assert e.store.get_session(KEY).current_session_id == 'sid' and e.store.get_wake(w.id).status == 'orphaned'
+    result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
+    assert result['ok'] and result['armed'], result
+    back = e.store.get_wake(w.id)
+    assert (back.status, back.status_reason, back.armed_session_id) == ('active', 'resumed', 'sid')
+
+
+@pytest.mark.parametrize('kind', ['at', 'every'])
+def test_resumed_wake_runs_its_turn_in_the_new_conversation(runtime, kind):
+    e = runtime.get_engine()
+    e.acquire()
+    w = arm(e, kind, creator='user', next_due_at=e.clock.now() + 3600)
+    reset(e)
+    assert not commands.handle(f'resume {w.id}', runtime).startswith('Error')
+    e.clock.advance(3601); e.tick()
+    assert len(e.ctx.calls) == 1
+    start(e, sid='sid2')
+    assert e.tool.handle(dict(action='respond', outcome='no_change', notify=False, summary='same'), session_id='sid2')['ok']
+    e.intake.on_session_end(session_id='sid2', turn_id='turn', completed=True)
+    assert [o.state for o in e.store.list_occurrences(w.id)] == ['done']
+    owner_turn(e, 'sid2', 'owner-1')
+    assert e.store.get_wake(w.id).status == ('done' if kind == 'at' else 'active')
+
+
+def test_orphan_whose_lifetime_ran_out_is_skipped(runtime):
+    e = runtime.get_engine()
+    gone = arm(e, 'every', next_due_at=e.clock.now() + 3600, expires_at=e.clock.now() + 2 * 86400, armed_session_id='sid')
+    ok = arm(e, 'every', next_due_at=e.clock.now() + 3600, armed_session_id='sid')
+    for w in (gone, ok):
+        orphan(e, w)
+    e.clock.advance(3 * 86400)
+    bulk = e.tool.handle({'action': 'resume', 'id': 'orphaned'}, session_id='sid')
+    assert {item.get('id') or item['wake']['id']: 'error' in item for item in bulk['results']} == {gone.id: True, ok.id: False}
+    assert e.store.get_wake(ok.id).status == 'active'
+    assert f'{gone.id}: skipped' in commands.handle('resume orphaned', runtime)
+    assert e.store.get_wake(gone.id).status == 'orphaned'
 
 
 def test_other_chat_is_refused(runtime):
