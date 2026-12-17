@@ -22,6 +22,7 @@ def turns(e):
 def orphan(e, w, reason='session_switched'):
     """A boundary that turned out false: the chat's live conversation is still the one the wake was armed in."""
     assert e.store.cas_wake(w.id, w.status, status='orphaned', status_reason=reason)
+    e.store.set_meta('orphaned_from:' + w.id, w.status)  # as intake records it
     return e.store.get_wake(w.id)
 
 
@@ -65,6 +66,7 @@ def test_agent_resumes_only_when_armed_in_the_live_conversation(engine):
     w = arm(e, 'every', next_due_at=e.clock.now() + 3600)
     owner_turn(e, 'sid2', 'owner-1')  # the chat moved on: a real switch
     assert (e.store.get_wake(w.id).status, e.store.get_wake(w.id).status_reason) == ('orphaned', 'session_switched')
+    assert e.store.get_meta('orphaned_from:' + w.id) == 'active'
     refused = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid2')
     assert refused['error'] == 'not_resumable' and f'/pulse resume {w.id}' in refused['detail']
     bulk = e.tool.handle({'action': 'resume', 'id': 'orphaned'}, session_id='sid2')
@@ -77,6 +79,49 @@ def test_agent_resumes_only_when_armed_in_the_live_conversation(engine):
     assert result['ok'] and result['armed'], result
     back = e.store.get_wake(w.id)
     assert (back.status, back.status_reason, back.armed_session_id) == ('active', 'resumed', 'sid')
+    assert e.store.get_meta('orphaned_from:' + w.id) is None
+
+
+def test_agent_cannot_resume_a_wake_paused_before_the_switch(runtime):
+    e = runtime.get_engine()
+    e.acquire()
+    w = arm(e, 'every', status='paused', status_reason='command', next_due_at=e.clock.now() + 3600)
+    owner_turn(e, 'sid2', 'owner-1')
+    owner_turn(e, 'sid', 'owner-2')  # back in the conversation it was armed in
+    assert e.store.get_wake(w.id).status == 'orphaned' and e.store.get_meta('orphaned_from:' + w.id) == 'paused'
+    result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
+    assert result['error'] == 'needs_owner' and f'/pulse resume {w.id}' in result['detail']
+    assert e.store.get_wake(w.id).status == 'orphaned'
+    # The owner's resume means resume, as for a paused wake.
+    assert not commands.handle(f'resume {w.id}', runtime).startswith('Error')
+    assert e.store.get_wake(w.id).status == 'active' and e.store.get_meta('orphaned_from:' + w.id) is None
+
+
+def test_agent_cannot_resume_a_legacy_orphan_without_a_record(runtime):
+    e = runtime.get_engine()
+    w = arm(e, 'every', next_due_at=e.clock.now() + 3600)
+    assert e.store.cas_wake(w.id, 'active', status='orphaned', status_reason='session_switched')  # before this version
+    assert e.store.get_session(KEY).current_session_id == e.store.get_wake(w.id).armed_session_id == 'sid'
+    result = e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')
+    assert result['error'] == 'not_resumable' and f'/pulse resume {w.id}' in result['detail']
+    assert not commands.handle(f'resume {w.id}', runtime).startswith('Error')
+    assert e.store.get_wake(w.id).status == 'active'
+
+
+def test_owner_resume_of_a_proposal_returns_it_to_proposed(runtime):
+    e = runtime.get_engine()
+    w = arm(e, status='proposed', next_due_at=e.clock.now() + 3600)
+    reset(e)
+    assert e.store.get_meta('orphaned_from:' + w.id) == 'proposed'
+    out = commands.handle(f'resume {w.id}', runtime)
+    assert not out.startswith('Error') and f'/pulse ok {w.id}' in out, out
+    back = e.store.get_wake(w.id)
+    assert (back.status, back.armed_session_id) == ('proposed', 'sid2')
+    assert e.store.get_meta('orphaned_from:' + w.id) is None
+    e.clock.advance(3601); e.tick()
+    assert not e.ctx.calls  # nothing runs until the owner approves it
+    assert not commands.handle(f'ok {w.id}', runtime).startswith('Error')
+    assert e.store.get_wake(w.id).status == 'active'
 
 
 @pytest.mark.parametrize('kind', ['at', 'every'])
@@ -136,6 +181,7 @@ def test_other_reasons_are_refused(runtime, status, reason):
     # Control: the same wake, orphaned by a session switch, resumes.
     w = e.store.get_wake(w.id)
     assert e.store.cas_wake(w.id, status, status='orphaned', status_reason='session_switched')
+    e.store.set_meta('orphaned_from:' + w.id, 'active')
     assert e.tool.handle({'action': 'resume', 'id': w.id}, session_id='sid')['ok']
 
 

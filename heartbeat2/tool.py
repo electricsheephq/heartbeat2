@@ -51,7 +51,7 @@ RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
                       'summary': 'outside a wake turn, tell the owner in your reply'}
 DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
-               'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake, or one a session switch or /new orphaned while this conversation stayed live (id=orphaned for all); '
+               'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake, or a running wake a session switch or /new orphaned while this conversation stayed live (id=orphaned for all; the owner resumes the rest); '
                'cancel to end it; off to stop checks for this chat. A JSON command or supported event watcher can set handoff_to '
                'to feed a same-chat role without a turn of its own. Use span with optional minutes and turns during own time '
                'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
@@ -583,7 +583,8 @@ class Tool:
                                 candidate = replace(candidate,owner_requested=False)
                         if action == 'resume':
                             candidate = replace(candidate,status='active',status_reason='resumed' if orphan else '')
-                            if orphan: candidate = replace(candidate,armed_session_id=s.current_session_id)
+                            if orphan:  # the agent resumes only a wake that was active (orphan_refusal)
+                                candidate = replace(candidate,armed_session_id=s.current_session_id)
                         result = e.policy.clamp(candidate,cache_ttl=e.timing(candidate)['cache_ttl'])
                         candidate = result.wake
                         clamps.update(result.clamped)
@@ -610,7 +611,9 @@ class Tool:
                     elif action in {'resume','cancel'}:
                         e.store.set_meta('resume_after:'+w.id,'')
                     if action == 'resume': e.store.set_meta('card:'+w.id,'')
-                    if orphan and late_due is not None: self.queue_late(w,late_due)
+                    if orphan:
+                        self.clear_orphan(w)
+                        if late_due is not None: self.queue_late(w,late_due)
                     updated=e.store.get_wake(w.id)
                     if action=='update' and (w.kind!=updated.kind or w.trigger_json!=updated.trigger_json):
                         e.recheck_pending(w,updated)
@@ -791,12 +794,23 @@ class Tool:
             return refuse(f'Only a wake orphaned by a session switch or /new can be resumed (this one ended: {w.status_reason or "orphaned"}).')
         if now-(w.updated_at or 0)>ORPHAN_RESUME_DAYS*86400:
             return refuse(f'It was orphaned more than {ORPHAN_RESUME_DAYS} days ago.')
-        if not owner and not (w.armed_session_id and w.armed_session_id==session.current_session_id):
+        prior=self.engine.store.get_meta('orphaned_from:'+w.id) or ''
+        if not owner and prior=='paused':
+            return {'error':'needs_owner','detail':f'It was paused before the session boundary; the owner can resume it with /pulse resume {w.id}.'}
+        # Only a wake that was running, armed in this chat's live conversation; a proposal or an older orphan is the owner's.
+        if not owner and not (prior=='active' and w.armed_session_id and w.armed_session_id==session.current_session_id):
             return refuse(f'It was armed in an earlier conversation; the owner can resume it with /pulse resume {w.id}.')
         due=self.orphan_due(w)
         if due is not None and now-due>ORPHAN_LATE_LIMIT_S:
             return {'error':'not_resumable','id':w.id,'skipped':'too_late','detail':f'It came due more than {ORPHAN_LATE_LIMIT_S//3600} h ago; it stays ended.'}
         return None
+
+    def resumed_status(self,w):
+        """The status a resumed orphan returns to: a proposal stays one until /pulse ok; anything else runs."""
+        return 'proposed' if self.engine.store.get_meta('orphaned_from:'+w.id)=='proposed' else 'active'
+
+    def clear_orphan(self,w):
+        self.engine.store.connection.execute('DELETE FROM meta WHERE key=?',('orphaned_from:'+w.id,))
 
     def queue_late(self,w,due):
         """An orphaned one-shot that came due meanwhile fires once now; its key keeps the due, so the turn says it is late."""

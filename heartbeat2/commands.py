@@ -914,12 +914,16 @@ def _transition(engine,session,wake,action,seconds):
     clamps={}
     if action in {'resume','ok'}:
         _activation(engine,session,wake)
-        late_due=engine.tool.orphan_due(wake) if orphan else None
+        # A proposal orphaned before the owner approved it comes back as one: /pulse ok still arms it.
+        status=engine.tool.resumed_status(wake) if orphan else 'active'
+        late_due=engine.tool.orphan_due(wake) if orphan and status=='active' else None
         late_due=late_due if late_due is not None and late_due<=engine.clock.now() else None
-        result=_reschedule(engine,wake,late_due)
-        candidate,clamps=result.wake,result.clamped
-        changes={name:getattr(candidate,name) for name in ('next_due_at','base_interval_s','eff_interval_s','pacing_min_s','pacing_max_s','expires_at','max_fires','trigger_json')}
-        changes.update(status='active',status_reason='resumed' if orphan else '')
+        if status=='active':
+            result=_reschedule(engine,wake,late_due)
+            candidate,clamps=result.wake,result.clamped
+            changes={name:getattr(candidate,name) for name in ('next_due_at','base_interval_s','eff_interval_s','pacing_min_s','pacing_max_s','expires_at','max_fires','trigger_json')}
+        else: changes={}
+        changes.update(status=status,status_reason='resumed' if orphan else '')
         if orphan: changes['armed_session_id']=session.current_session_id
     elif action in {'cancel','stop'}: changes={'status':'cancelled','status_reason':'command'}
     else: changes={'status':'paused','status_reason':'watch_requested' if action=='watch' else 'command'}
@@ -929,12 +933,15 @@ def _transition(engine,session,wake,action,seconds):
     pause_until = pause_start + seconds if pause_start is not None else None
     engine.store.set_meta('resume_after:'+wake.id,str(pause_until) if pause_until is not None else '')
     if changes['status'] in {'paused','cancelled'}: engine.cancel_occurrences(wake.id,changes['status'])
-    if orphan and late_due is not None: engine.tool.queue_late(wake,late_due)
+    if orphan:
+        engine.tool.clear_orphan(wake)
+        if late_due is not None: engine.tool.queue_late(wake,late_due)
     engine.store.set_meta('card:'+wake.id,'')
     output=_item(engine,engine.store.get_wake(wake.id))+_clamps(clamps)
     if pause_until is not None and (notice := pause_skip_notice(engine, wake, pause_start, pause_until)):
         output+='\n'+notice[1]
     if action in {'ok','resume'}: output+='\n'+engine.tool.receipt(engine.store.get_wake(wake.id),session)
+    if changes['status']=='proposed': output+=f'\nIt was a proposal when its conversation ended, so it is one again: approve it with /pulse ok {wake.id}.'
     if action=='watch': output+='\nPaused. Ask your agent to turn it into a watcher (pulse update with a file, process, url or command trigger).'
     return output
 
