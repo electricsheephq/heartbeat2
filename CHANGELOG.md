@@ -15,10 +15,10 @@
   (PR #358)
 - **A process that never served the profile can no longer end a chat's conversation.** A script that loads the plugins and fires their hooks, or a one-shot CLI started from a chat's terminal, inherits the chat's session variables. HeartBeat used to treat such a hook call like `/new`: it orphaned the chat's one-shots, crons and command watchers and rebound its roles. Now a process with no gateway that has never served the profile ignores `pre_llm_call` for a messaging chat, and doesn't start the poller. A serving gateway still treats a new session in the chat as `/new`. (PR #360)
 - **Wakes orphaned at a false session boundary can be brought back.**
-  - The owner: `/pulse resume <id>` or `/pulse resume orphaned`, from the same chat, for wakes orphaned by a session switch or reset in the last 7 days. They come back active, including ones that were paused before the boundary; a former proposal comes back as a proposal and still needs `/pulse ok`.
+  - The owner: `/pulse resume <id>` or `/pulse resume orphaned`, from the same chat, for wakes orphaned by a session switch or reset in the last 7 days. They come back active, including ones that were paused before the boundary. Two exceptions come back as proposals that need `/pulse ok` before they run: a former proposal, and an agent-created wake orphaned before 0.6.6, since its earlier status wasn't recorded.
   - The agent: only when the wake was active and is still armed in the chat's live conversation.
   - A one-shot that came due while orphaned fires once, marked late, if it is at most 24 h late. Later ones, and turns that had already started, are listed, not fired.
-  - Wakes orphaned before 0.6.6 have no recorded orphan time: their 7-day window counts from the row's last update, and only the owner can resume them. (PR #361)
+  - Wakes orphaned before 0.6.6 have no recorded orphan time or status: their 7-day window counts from the row's last update, and only the owner can resume them. (PR #361)
 - Rolling back to 0.6.5: orphaned wakes stay orphaned; the `orphaned_from:` meta records are ignored.
 
 ## 0.6.5 — 2026-12-17
