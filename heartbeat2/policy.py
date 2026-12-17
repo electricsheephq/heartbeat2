@@ -483,7 +483,9 @@ class Policy:
 
     def mutation_gate(self, wake: Wake, *, action: str, session_key: str,
                       created_in: str, new_kind: str | None = None,
-                      babysit: bool | None = None, untrusted_payload: bool = False) -> Gate:
+                      babysit: bool | None = None, untrusted_payload: bool = False,
+                      orphan_resume: bool = False) -> Gate:
+        # orphan_resume: the caller already found this orphan resumable (tool.orphan_refusal); every other check still applies.
         if wake.session_key != session_key:
             return Gate(False, "wrong_session")
         if wake.trigger_json.get('report_back'):
@@ -500,9 +502,9 @@ class Policy:
             return Gate(False, "unknown_action")
         if action == "pause" and wake.status != "active":
             return Gate(False, "not_pausable")
-        if action == "resume" and wake.status != "paused" and wake.status != "proposed":
+        if action == "resume" and wake.status != "paused" and wake.status != "proposed" and not orphan_resume:
             return Gate(False, "not_resumable")
-        if wake.status in {"done", "cancelled", "orphaned", "expired", "failed"}:
+        if wake.status in {"done", "cancelled", "orphaned", "expired", "failed"} and not orphan_resume:
             return Gate(False, "terminal_wake")
         if action in {"pause", "cancel", "off"}:
             return Gate(True)

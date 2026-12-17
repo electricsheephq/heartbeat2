@@ -14,7 +14,7 @@ from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, 
                      observed_thread, private_status, requested_action, thread_unknown)
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
 from .schedule import parse_duration, quiet_end, local_day, _DURATION
-from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice
+from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
 LIST_RECENT_FINISHED = 10
@@ -25,7 +25,7 @@ HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h 
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
         'role every 1d [at 09:00] <charter> | role self <charter> | budget <id> <n>/day | '
         'run <id> (queue now, usual checks) | test <id> (preview, nothing sent) | '
-        'pause|resume|cancel <id|all> [for 3d] | off|on | warm on|off (keep this chat\'s cache warm) | owntime on|off | span [end] | '
+        'pause|resume|cancel <id|all> [for 3d] | resume orphaned | off|on | warm on|off (keep this chat\'s cache warm) | owntime on|off | span [end] | '
         'quiet <22:00-07:30|off|default|for 3h> | ok|keep|slow|stop|watch <id>')
 
 
@@ -100,8 +100,8 @@ def _activation(engine, session, wake):
     if event_route_refuses(wake.kind, session): raise ValueError('This watcher needs an unthreaded shared Telegram session.')
 
 
-def _reschedule(engine,wake):
-    return engine.tool.reschedule(wake)
+def _reschedule(engine,wake,late_due=None):
+    return engine.tool.reschedule(wake,late_due=late_due)
 
 
 def resume_timed(engine):
@@ -849,6 +849,9 @@ def handle(raw_args, runtime, *, proof=None, source=None):
             seconds = parse_duration(duration) if duration else None
             if wid == 'all' and action in {'pause','resume','cancel'}:
                 wakes = [w for w in engine.store.list_wakes(key) if w.status not in FINISHED_STATUSES]
+            elif wid == 'orphaned' and action == 'resume':
+                # Wakes a session boundary orphaned; one that can't come back is listed as skipped, with why.
+                wakes = [w for w in engine.store.list_wakes(key) if w.status == 'orphaned' and w.status_reason in ORPHAN_RESUME_REASONS]
             else:
                 wake = engine.store.get_wake(wid)
                 if wake is None or wake.session_key != key:
@@ -872,7 +875,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     with engine.store.atomic():
                         lines.append(_transition(engine,session,wake,action,seconds))
                 except (ValueError,TypeError,KeyError) as exc:
-                    if wid!='all': raise
+                    if wid not in {'all','orphaned'}: raise
                     lines.append(f'{wake.id}: skipped ({exc})')
             engine.signal()
             return '\n'.join(lines) or 'No matching items in this chat.'
@@ -885,7 +888,10 @@ def handle(raw_args, runtime, *, proof=None, source=None):
 
 
 def _transition(engine,session,wake,action,seconds):
-    if wake.status in FINISHED_STATUSES:
+    orphan = action=='resume' and wake.status=='orphaned'
+    if orphan and (refusal := engine.tool.orphan_refusal(wake,session,owner=True)):
+        raise ValueError(refusal['detail'])
+    if wake.status in FINISHED_STATUSES and not orphan:
         raise ValueError('item is terminal')
     if is_keep_warm(wake) and action not in {'pause','cancel','stop'}:
         raise ValueError('keep-warm is turned on with /pulse warm on and off with /pulse warm off')
@@ -903,15 +909,18 @@ def _transition(engine,session,wake,action,seconds):
     if action=='watch' and wake.status not in {'active','paused'}: raise ValueError('watch needs an active or paused item')
     if action=='watch' and (wake.role or wake.trigger_json.get('own_time')):
         raise ValueError('roles and own time stay recurring; use /pulse slow, /pulse budget or /pulse cancel')
-    if action=='resume' and wake.status!='paused': raise ValueError('resume needs a paused item')
+    if action=='resume' and wake.status!='paused' and not orphan: raise ValueError('resume needs a paused item')
     if action=='ok' and wake.status!='proposed': raise ValueError('ok needs a proposed item')
     clamps={}
     if action in {'resume','ok'}:
         _activation(engine,session,wake)
-        result=_reschedule(engine,wake)
+        late_due=engine.tool.orphan_due(wake) if orphan else None
+        late_due=late_due if late_due is not None and late_due<=engine.clock.now() else None
+        result=_reschedule(engine,wake,late_due)
         candidate,clamps=result.wake,result.clamped
         changes={name:getattr(candidate,name) for name in ('next_due_at','base_interval_s','eff_interval_s','pacing_min_s','pacing_max_s','expires_at','max_fires','trigger_json')}
-        changes.update(status='active',status_reason='')
+        changes.update(status='active',status_reason='resumed' if orphan else '')
+        if orphan: changes['armed_session_id']=session.current_session_id
     elif action in {'cancel','stop'}: changes={'status':'cancelled','status_reason':'command'}
     else: changes={'status':'paused','status_reason':'watch_requested' if action=='watch' else 'command'}
     if not engine.store.cas_wake(wake.id,wake.status,expected_version=wake.version,**changes):
@@ -920,6 +929,7 @@ def _transition(engine,session,wake,action,seconds):
     pause_until = pause_start + seconds if pause_start is not None else None
     engine.store.set_meta('resume_after:'+wake.id,str(pause_until) if pause_until is not None else '')
     if changes['status'] in {'paused','cancelled'}: engine.cancel_occurrences(wake.id,changes['status'])
+    if orphan and late_due is not None: engine.tool.queue_late(wake,late_due)
     engine.store.set_meta('card:'+wake.id,'')
     output=_item(engine,engine.store.get_wake(wake.id))+_clamps(clamps)
     if pause_until is not None and (notice := pause_skip_notice(engine, wake, pause_start, pause_until)):

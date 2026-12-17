@@ -51,7 +51,7 @@ RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
                       'summary': 'outside a wake turn, tell the owner in your reply'}
 DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
-               'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake; '
+               'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake, or one a session switch or /new orphaned while this conversation stayed live (id=orphaned for all); '
                'cancel to end it; off to stop checks for this chat. A JSON command or supported event watcher can set handoff_to '
                'to feed a same-chat role without a turn of its own. Use span with optional minutes and turns during own time '
                'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
@@ -68,6 +68,11 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                "a reminder then fires like the owner's own (not muted, not capped); a watcher's alerts are not held by the "
                "unanswered mute, but daily caps still apply. Never set it for your own follow-ups.")
 SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
+# A wake orphaned at a session boundary can come back (orphaned within ORPHAN_RESUME_DAYS); a one-shot that came due
+# meanwhile fires once, late, up to ORPHAN_LATE_LIMIT_S late. Other orphans stay ended.
+ORPHAN_RESUME_REASONS = frozenset({'session_switched', 'session_reset'})
+ORPHAN_RESUME_DAYS = 7
+ORPHAN_LATE_LIMIT_S = 24 * 3600
 NOT_IN_FLIGHT = {'error':'not_in_flight','detail':'respond is only for answering a wake turn; in an ordinary conversation, just reply to the owner (use create/update/cancel to manage wakes).'}
 
 
@@ -432,10 +437,14 @@ class Tool:
                     return item
                 if action not in {'update','pause','resume','cancel'}:
                     return {'error':'unknown_action'}
+                bulk = args.get('id') == 'all' or action == 'resume' and args.get('id') == 'orphaned'
                 if args.get('id') == 'all':
                     if action == 'update':
                         return {'error':'update_requires_id'}
                     wakes = [w for w in e.store.list_wakes(s.session_key) if w.status not in FINISHED_WAKE_STATUSES]
+                elif bulk:
+                    wakes = [w for w in e.store.list_wakes(s.session_key)
+                             if w.status == 'orphaned' and w.status_reason in ORPHAN_RESUME_REASONS]
                 else:
                     w = e.store.get_wake(args.get('id',''))
                     if w is None:
@@ -453,11 +462,18 @@ class Tool:
                                 else "Keep-warm is the owner's: they turn it on and off with /pulse warm on|off." if w.trigger_json.get('keep_warm')
                                 else "A report-back turn is HeartBeat's; it ends on its own." if w.trigger_json.get('report_back')
                                 else 'The check-in is controlled in Settings.'}
+                    # A tool call is the agent's: it resumes an orphan only when it was armed in this chat's live conversation.
+                    orphan = action == 'resume' and w.status == 'orphaned'
+                    if orphan and (refusal := self.orphan_refusal(w, s, owner=False)):
+                        if not bulk: return refusal
+                        results.append({'id':w.id, **refusal})
+                        continue
                     gate = e.policy.mutation_gate(w, action=action, session_key=s.session_key,
                         created_in=created_in, new_kind=(args.get('trigger') or {}).get('kind'),
-                        babysit=args.get('babysit'), untrusted_payload=bool(retained and retained.untrusted))
+                        babysit=args.get('babysit'), untrusted_payload=bool(retained and retained.untrusted),
+                        orphan_resume=orphan)
                     if not gate.allowed:
-                        if args.get('id') != 'all':
+                        if not bulk:
                             return {'error':gate.reason, **({'detail':gate.detail} if gate.detail else {})}
                         results.append({'id':w.id,'error':gate.reason, **({'detail':gate.detail} if gate.detail else {})})
                         continue
@@ -478,10 +494,13 @@ class Tool:
                             from .policy import INJECTION_CONFIG
                             return {'error':'injection_disabled','detail':INJECTION_CONFIG}
                         if action == 'resume':
-                            if w.status != 'paused':
+                            if w.status != 'paused' and not orphan:
                                 return {'error':'not_resumable'}
                             cap = e.policy.cap_gate(*cap_counts(e.store, s.session_key))
                             if not cap.allowed:
+                                if orphan and bulk:
+                                    results.append({'id':w.id,'error':cap.reason,'detail':cap.detail})
+                                    continue
                                 return {'error':'max_active','detail':cap.detail}
                         # An update without a trigger keeps a stored relative deadline instead of re-reading it.
                         fresh = 'trigger' in args
@@ -515,7 +534,15 @@ class Tool:
                             elif args.get('owner_asked') is True and evidence and budget < (ceiling or self.engine.policy.role_budget(w)):
                                 # A lowering the owner asked for becomes their ceiling; it can only narrow, never widen.
                                 owner_lowered = True
-                        result = self.reschedule(w) if action=='resume' else self.prepare(base,request,reschedule=fresh,reparse_deadline=fresh)
+                        late_due = self.orphan_due(w) if orphan else None
+                        late_due = late_due if late_due is not None and late_due <= e.clock.now() else None
+                        try:
+                            result = (self.reschedule(w,late_due=late_due) if action=='resume'
+                                      else self.prepare(base,request,reschedule=fresh,reparse_deadline=fresh))
+                        except Infeasible as exc:
+                            if not (orphan and bulk): raise
+                            results.append({'id':w.id,'error':'invalid_request','detail':str(exc)})
+                            continue
                         result.clamped.update(budget_clamps)
                         candidate, clamps = result.wake, result.clamped
                         until = args.get('until') if isinstance(args.get('until'),dict) else {}
@@ -555,7 +582,8 @@ class Tool:
                             elif action == 'resume' or changed or gate_changed:
                                 candidate = replace(candidate,owner_requested=False)
                         if action == 'resume':
-                            candidate = replace(candidate,status='active',status_reason='')
+                            candidate = replace(candidate,status='active',status_reason='resumed' if orphan else '')
+                            if orphan: candidate = replace(candidate,armed_session_id=s.current_session_id)
                         result = e.policy.clamp(candidate,cache_ttl=e.timing(candidate)['cache_ttl'])
                         candidate = result.wake
                         clamps.update(result.clamped)
@@ -582,6 +610,7 @@ class Tool:
                     elif action in {'resume','cancel'}:
                         e.store.set_meta('resume_after:'+w.id,'')
                     if action == 'resume': e.store.set_meta('card:'+w.id,'')
+                    if orphan and late_due is not None: self.queue_late(w,late_due)
                     updated=e.store.get_wake(w.id)
                     if action=='update' and (w.kind!=updated.kind or w.trigger_json!=updated.trigger_json):
                         e.recheck_pending(w,updated)
@@ -595,7 +624,7 @@ class Tool:
                     if pause_until is not None and (notice := pause_skip_notice(e, w, pause_start, pause_until)):
                         item['skips'], item['receipt'] = notice
                     results.append(item)
-                return results[0] if args.get('id') != 'all' and results else {'ok':True,'results':results}
+                return results[0] if not bulk and results else {'ok':True,'results':results}
         except ValueError as exc:
             return {'error':'invalid_request','detail':str(exc)}
         except (TypeError, KeyError, OverflowError, AttributeError):
@@ -621,8 +650,9 @@ class Tool:
         seconds = max(0,w.next_due_at-self.engine.clock.now()) if w.kind=='at' and w.next_due_at is not None else w.eff_interval_s
         return self.engine.cache_line(w,seconds=seconds,watcher=is_watcher(w) or w.kind=='owner_silent')
 
-    def feasible(self,w,*,explicit_expiry=False):
-        """Check the final due/deadline against the bounded lifetime before storing."""
+    def feasible(self,w,*,explicit_expiry=False,extend=False):
+        """Check the final due/deadline against the bounded lifetime before storing. `extend` gives a stored wake a new
+        wake's expiry when its due passed it (a resumed orphan)."""
         e,p=self.engine,self.engine.policy
         point,label=w.next_due_at,'due'
         if w.kind=='at' and point is not None and point<e.clock.now()-p.catch_up_hours*3600:
@@ -659,7 +689,7 @@ class Tool:
         if not w.role and point>=hard_end:
             raise Infeasible(f'{label} held past the maximum lifetime of {max_life/86400:g} days by quiet hours or wake spacing')
         if point<w.expires_at: return w
-        if explicit_expiry or e.store.get_wake(w.id) is not None:
+        if explicit_expiry or not extend and e.store.get_wake(w.id) is not None:
             local=lambda t: datetime.fromtimestamp(t,p.resolved_timezone()).strftime('%a %d %b %H:%M')
             raise Infeasible(f'{label} after expiry: {local(point)} >= {local(w.expires_at)}; set until.expires to extend it')
         # A long owner reminder keeps the grace a short one has, so downtime at its due time doesn't drop it.
@@ -741,8 +771,46 @@ class Tool:
             if e.other_backend_delivers(): text+='\n'+OTHER_BACKEND_WINDOW
         return text
 
-    def reschedule(self,w):
+    def orphan_due(self,w):
+        """When an orphaned one-shot was due: its stored due, or the turn the boundary superseded before it ran."""
+        if w.kind!='at': return None
+        if w.next_due_at is not None: return w.next_due_at
+        keys=[o.dedupe_key for o in self.engine.store.list_occurrences(w.id)
+              if o.dedupe_key.startswith('t:') and o.state=='superseded' and o.error in ORPHAN_RESUME_REASONS]
+        try: return max(float(k[2:]) for k in keys) if keys else None
+        except ValueError: return None
+
+    def orphan_refusal(self,w,session,*,owner):
+        """Shared tool/command check for resuming an orphaned wake; None when it may resume."""
+        now=self.engine.clock.now()
+        refuse=lambda detail: {'error':'not_resumable','detail':detail}
+        if w.session_key!=session.session_key:
+            return {'error':'wrong_session','detail':'That wake belongs to another chat; it can only be resumed there.'}
+        if w.status!='orphaned': return refuse('Only a paused wake, or one orphaned at a session boundary, can be resumed.')
+        if w.status_reason not in ORPHAN_RESUME_REASONS or w.role or w.trigger_json.get('builtin'):
+            return refuse(f'Only a wake orphaned by a session switch or /new can be resumed (this one ended: {w.status_reason or "orphaned"}).')
+        if now-(w.updated_at or 0)>ORPHAN_RESUME_DAYS*86400:
+            return refuse(f'It was orphaned more than {ORPHAN_RESUME_DAYS} days ago.')
+        if not owner and not (w.armed_session_id and w.armed_session_id==session.current_session_id):
+            return refuse(f'It was armed in an earlier conversation; the owner can resume it with /pulse resume {w.id}.')
+        due=self.orphan_due(w)
+        if due is not None and now-due>ORPHAN_LATE_LIMIT_S:
+            return {'error':'not_resumable','id':w.id,'skipped':'too_late','detail':f'It came due more than {ORPHAN_LATE_LIMIT_S//3600} h ago; it stays ended.'}
+        return None
+
+    def queue_late(self,w,due):
+        """An orphaned one-shot that came due meanwhile fires once now; its key keeps the due, so the turn says it is late."""
+        while self.engine.store.get_occurrence(w.id,f't:{due:.17g}') is not None:
+            due+=.001
+        self.engine.store.add_occurrence(w.id,f't:{due:.17g}')
+
+    def reschedule(self,w,*,late_due=None):
         """Shared tool/command resume: preserve stored one-shot due, fresh key."""
+        if late_due is not None:
+            # Already due: no next time; the lifetime is re-checked from now, as for a new wake, and queue_late fires it.
+            w=self.feasible(replace(w,next_due_at=self.engine.clock.now()),extend=True)
+            result=self.prepare(w,{},reschedule=False,reparse_deadline=False)
+            return replace(result,wake=replace(result.wake,next_due_at=None))
         if w.kind=='at': w=replace(w,next_due_at=max(w.next_due_at or self.engine.clock.now(),self.engine.clock.now()))
         result=self.prepare(w,{},reschedule=w.kind!='at',reparse_deadline=False)
         if w.kind=='at':
