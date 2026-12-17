@@ -241,6 +241,16 @@ class Runtime:
         if here in (serving.SERVED,serving.BACKEND): self._served_once=True
         return serving.REASONS[here] if here in (serving.FOREIGN,serving.UNKNOWN) else ''
 
+    def _foreign_chat_turn(self,platform):
+        """A messaging chat's turns run only in the gateway that serves this profile. A process that never
+        served it and has no gateway (a script that loads the plugins and fires their hooks) must not move,
+        end or wake that chat's conversation: it inherits the chat's session variables but not its turns."""
+        if self._served_once or serving.state(self.ctx._manager)!=serving.NO_GATEWAY: return False
+        from .policy import LOCAL_SURFACES
+        from .tool import session_env
+        platform=platform or session_env('HERMES_SESSION_PLATFORM')
+        return bool(platform) and platform not in LOCAL_SURFACES|{'cli','local','subagent'}
+
     def hook(self,name,**kwargs):
         try:
             if self.inactive(): return None
@@ -256,6 +266,7 @@ class Runtime:
                     return rewrite
             with home_scope(self.home):
                 if name=='pre_llm_call':
+                    if self._foreign_chat_turn(kwargs.get('platform','')): return None
                     from .intake import delegated_child
                     if not delegated_child(kwargs.get('platform','')) and (self._thread is None or not self._thread.is_alive()):
                         self.restart()
