@@ -217,6 +217,7 @@ pulse tool results name the ignored setting.
 | `/pulse test <id>` | Preview the checks, next fire, cache and wake text; sends nothing, calls no model and changes nothing |
 | `/pulse ledger [7d]` | Totals over the range: fires, checks, model turns, messages, replies, cache/cost and token splits |
 | `/pulse pause <id\|all> [for 3d]` · `resume` · `cancel` | Control one item or all of them |
+| `/pulse resume orphaned` · `resume <id>` | Bring back wakes a session switch or reset stopped in the last 7 days (same chat). They come back active; a former proposal, or an agent-created wake stopped before 0.6.6, comes back as a proposal for `/pulse ok`. A one-shot up to 24 h late fires once, marked late. These stay stopped and need setting again: a later one-shot, one whose turn had already started, and a recurring wake whose lifetime ran out while it was stopped (listed as skipped in bulk, an error for a single id) |
 | `/pulse quiet 22:00-07:30` · `quiet for 3h` · `quiet off` · `quiet default` | Quiet hours for this chat; `default` goes back to your settings |
 | `/pulse ok <id>` | Approve a wake the agent proposed (when *Agent can arm wakes* is `ask_first`) |
 | `/pulse keep\|slow\|stop\|watch <id>` | Answer the governor's card for a paused wake (`watch` pauses it and asks your agent to turn it into a watcher; the next watcher-only trigger or schedule conversion keeps it yours). Any other agent edit of the trigger, timing or note makes it the agent's: it gets the agent's interval floor and cache snap, and the unanswered mute applies. |
