@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.6.6 — 2026-12-18
+
+- **A wake that lands mid-conversation triages instead of taking the thread over.** When the owner wrote in the last 30 minutes, after the wake was armed and after the chat's last wake turn, the wake's contract changes:
+  - A reminder for the owner, or something they asked to be told, goes in one line in the flow of the conversation, and the agent carries on.
+  - Work the owner asked for at this time: the agent parks the thread in one line, does the work, then returns to the thread.
+  - Other work: the agent does it now only if it is urgent; otherwise it says in one line what came up and asks whether to do it after the current task, now, or hand it to a subagent.
+  - Roles, own time and the agent's own watchers don't take the thread over: they work quietly unless the owner must hear it now, then say it in one line.
+  - Outside a live conversation, and for held messages, report-back turns and other built-in wakes, the contract is unchanged.
+- HeartBeat counts, per local day for 14 days, how many accepted wake turns landed in a live conversation out of all wake turns (pulse.db meta `wake_live_thread_counts`; counts only, no content).
+- In a prompt-level check (one model, real wake text, no live install), 0 of 5 live-conversation scenarios were mis-sorted. A live round follows the install.
+- Rolling back to 0.6.5 needs no database step; the counts key is simply ignored.
+
+  (PR #358)
+- **A process that never served the profile can no longer end a chat's conversation.** A script that loads the plugins and fires their hooks, or a one-shot CLI started from a chat's terminal, inherits the chat's session variables. HeartBeat used to treat such a hook call like `/new`: it orphaned the chat's one-shots, crons and command watchers and rebound its roles. Now a process with no gateway that has never served the profile ignores `pre_llm_call` for a messaging chat, and doesn't start the poller. A serving gateway still treats a new session in the chat as `/new`. (PR #360)
+- **Wakes orphaned at a false session boundary can be brought back.**
+  - The owner: `/pulse resume <id>` or `/pulse resume orphaned`, from the same chat, for wakes orphaned by a session switch or reset in the last 7 days. They come back active, including ones that were paused before the boundary. Two exceptions come back as proposals that need `/pulse ok` before they run: a former proposal, and an agent-created wake orphaned before 0.6.6, since its earlier status wasn't recorded.
+  - The agent: only when the wake was active and is still armed in the chat's live conversation.
+  - A one-shot that came due while orphaned fires once, marked late, if it is at most 24 h late. Later ones, and turns that had already started, are listed, not fired.
+  - Wakes orphaned before 0.6.6 have no recorded orphan time or status: their 7-day window counts from the row's last update, and only the owner can resume them. (PR #361)
+- Rolling back to 0.6.5: orphaned wakes stay orphaned; the `orphaned_from:` meta records are ignored.
+
 ## 0.6.5 — 2026-12-17
 
 - **A role can wake only when there is work.** A JSON command watcher (`fire_on: json`) can set `handoff_to` to a role in the same chat, and so can a `kanban_completed`, `kanban_blocked`, `kanban_worker_exited`, `reaction` or `message_edited` watcher. That watcher is then a gate:
