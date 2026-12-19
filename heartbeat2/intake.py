@@ -353,6 +353,9 @@ class Intake:
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
+        # Chats whose admitted owner inbound began with a goal/heartbeat prefix
+        # but carried no platform id (confirmed at dispatch, consumed at pre_llm).
+        self.confirmed_prefixed=vars(state).setdefault('confirmed_prefixed', set())
 
     @property
     def postcard_epoch(self):
@@ -465,6 +468,9 @@ class Intake:
         if self.inbounds.intersection(younger):
             self.inbounds.difference_update(younger)
             self.inbounds.add(root)
+        if self.confirmed_prefixed.intersection(younger):
+            self.confirmed_prefixed.difference_update(younger)
+            self.confirmed_prefixed.add(root)
 
     def _key(self,sid='',key='',surface=''):
         e=self.engine
@@ -565,11 +571,10 @@ class Intake:
         text=getattr(event,'text','') or ''
         if getattr(event,'_heartbeat_session_id',None): return None
         self.close_private(event,gateway)
-        # A goal/heartbeat prefix is only a fallback: an event carrying a
-        # platform message id is an owner reply that begins with that text.
+        if pulse_command(text): return None
+        # A goal/heartbeat prefix is only a fallback classification; confirmed
+        # gateway provenance (below) outranks it.
         prefixed=text.startswith((HB_PREFIX,)+GOAL_PREFIXES)
-        if pulse_command(text) or (prefixed and not (getattr(event,'message_id','')
-                or getattr(getattr(event,'source',None),'message_id',None))): return None
         source=getattr(event,'source',None)
         platform=getattr(getattr(source,'platform',None),'value','')
         chat_id=str(getattr(source,'chat_id','') or '')
@@ -590,12 +595,21 @@ class Intake:
             if mid and key: self.engine.store.set_meta(f'nonhuman:{key}:{mid}','1')
             return None
         authorized=getattr(gateway,'_is_user_authorized_for_source',None)
-        if authorized and not authorized(source): return None
+        confirmed=bool(authorized and authorized(source))
+        if authorized and not confirmed: return None
+        # An admitted owner reply may begin with a goal/heartbeat prefix, with
+        # or without a platform message id (e.g. Signal). Without confirmed
+        # provenance or an id, the prefix fallback treats it as an agent turn.
+        if prefixed and not (mid or getattr(source,'message_id',None) or confirmed):
+            return None
         self.fallback_inbounds.pop(key, None)
         if resolved and (owner := fallback.observe_owner(self.engine.store, key, platform, event, gateway)):
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
-        if key: self.inbounds.add(key)
+        if key:
+            self.inbounds.add(key)
+            if prefixed and confirmed and not (mid or getattr(source,'message_id',None)):
+                self.confirmed_prefixed.add(key)
         if not mid and getattr(source,'message_id',None): return None
         # A leftover ORIGIN steer always becomes a turn; B owns its count.
         if text.startswith(ORIGIN): return None
@@ -700,7 +714,11 @@ class Intake:
             row=conversation_history[-1] if conversation_history else None
             if isinstance(row,dict) and row.get('role')=='user' and not row.get('display_kind'):
                 text=owner_text(row.get('content',''))
-                if (not text.startswith(GOAL_PREFIXES) or row.get('platform_message_id')) and not pulse_command(text):
+                row_mid=row.get('platform_message_id')
+                # A dispatch-marked bot row is not owner evidence, prefixed or not:
+                # count() would refuse it, so owner_seen must not be set either.
+                nonhuman=bool(row_mid) and any(s.get_meta('nonhuman:'+d) for d in keys_for(key,row_mid))
+                if not nonhuman and (not text.startswith(GOAL_PREFIXES) or row_mid) and not pulse_command(text):
                     if ORIGIN in text:
                         owner_seen=True
                         self._count_origins(key,text,turn_id,hashlib.sha256(text.encode()).hexdigest()[:16],platform=platform)
@@ -709,13 +727,30 @@ class Intake:
                         self.count(key,row['platform_message_id'],platform)
         last=conversation_history[-1] if conversation_history else None
         last_user=isinstance(last,dict) and last.get('role')=='user'
-        # Same fallback rule as dispatch: a prefixed history row with a
-        # platform message id (and no display_kind) is the owner's own reply.
-        owner_prefixed=(last_user and bool(last.get('platform_message_id'))
-                        and not last.get('display_kind')
-                        and owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,)))
+        # Same fallback rule as dispatch: a prefixed history row is the owner's
+        # own reply when it carries a non-bot platform message id, or dispatch
+        # confirmed an id-less owner inbound for this chat.
+        confirmed_prefixed=key in self.confirmed_prefixed
+        self.confirmed_prefixed.discard(key)
+        last_mid=last.get('platform_message_id') if last_user else None
+        last_nonhuman=bool(last_mid) and any(s.get_meta('nonhuman:'+d) for d in keys_for(key,last_mid))
+        history_text=owner_text(last.get('content','')) if last_user else ''
+        owner_prefixed=(last_user and not last.get('display_kind') and not last_nonhuman
+                        and (bool(last_mid) or confirmed_prefixed)
+                        and history_text.startswith(GOAL_PREFIXES+(HB_PREFIX,)))
+        # That provenance covers the matching row only: a model-side prompt with
+        # a different prefix (or the bare prompt after a longer owner reply)
+        # is a separate agent turn.
+        separate_prompt=(isinstance(user_message,str) and owner_prefixed
+                         and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))
+                         and (not history_text.startswith(user_message[:len(HB_PREFIX)])
+                              if user_message.startswith(HB_PREFIX)
+                              else next((g for g in GOAL_PREFIXES if user_message.startswith(g)),None)
+                                   != next((g for g in GOAL_PREFIXES if history_text.startswith(g)),None)
+                                   or (user_message in GOAL_PREFIXES and history_text!=user_message)))
         prefixed_message=(isinstance(user_message,str)
-                          and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,)) and not owner_prefixed)
+                          and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))
+                          and (separate_prompt or not owner_prefixed))
         # Hermes appends context durably to list content. Only a
         # string user row has the model-only api_content channel.
         plain_text = last_user and isinstance(last.get('content'), str) and isinstance(user_message, str)
@@ -730,9 +765,13 @@ class Intake:
                     fallback.post_pending(e, identity, owner, last)
                 except Exception as exc:
                     e.log.info('heartbeat2 fallback post deferred (%s)', type(exc).__name__)
-        if owner_seen:
+        if owner_seen and not (prefixed_message or prefixed_history):
             with s.thread_lock:
                 self.owner_turns[session_id]=turn_id
+        elif owner_seen:
+            # A fallback-classified agent turn gets no owner-turn proof; keep
+            # the queued owner evidence for the owner's actual turn.
+            self.inbounds.add(key)
         if previous and turn_id and previous.turn_id and previous.turn_id!=turn_id:
             # Apply the new owner row before terminal cleanup of a prior flight.
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
