@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Hermes' paused-goal blocker check and kanban continuation prompts are now recognised as agent turns, like the standing-goal continuations, so they no longer count as the owner speaking. (#366)
+
 ## 0.6.6 — 2026-12-18
 
 - **A wake that lands mid-conversation triages instead of taking the thread over.** When the owner wrote in the last 30 minutes, after the wake was armed and after the chat's last wake turn, the wake's contract changes:
