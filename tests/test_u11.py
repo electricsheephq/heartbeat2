@@ -207,6 +207,25 @@ def test_goal_continuation(engine,text,admission):
     unchanged(e,before,w)
 
 
+@pytest.mark.parametrize('text',[
+    '[Checking the blocker on your paused goal] still stuck?',
+    '[Continuing toward this kanban task — judge says it is not done yet] wait',
+])
+@pytest.mark.parametrize('admission',[False,True])
+def test_owner_reply_beginning_with_goal_prefix(engine,text,admission):
+    # A platform message id is owner provenance: copying a goal prompt at the
+    # start of a reply still counts (and cancels cancel-on-reply wakes),
+    # unlike the id-less goal turn in test_goal_continuation.
+    e=engine; w=arm(e,cancel_on_reply=True,next_due_at=e.clock.now()+3600)
+    e.clock.advance(5)
+    if admission:
+        e.intake.pre_gateway_dispatch(event=event(text,'201','201'),
+            gateway=NS(_is_user_authorized_for_source=lambda src:True))
+    llm(e,{'role':'user','content':text,'platform_message_id':'201'})
+    count(e,'201')
+    assert e.store.get_wake(w.id).status=='cancelled'
+
+
 def test_own_wake_stale_env(engine,monkeypatch):
     e=engine; before=e.store.get_session(KEY)
     from heartbeat2 import tool

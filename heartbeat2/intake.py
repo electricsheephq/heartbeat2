@@ -565,7 +565,11 @@ class Intake:
         text=getattr(event,'text','') or ''
         if getattr(event,'_heartbeat_session_id',None): return None
         self.close_private(event,gateway)
-        if pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES): return None
+        # A goal/heartbeat prefix is only a fallback: an event carrying a
+        # platform message id is an owner reply that begins with that text.
+        prefixed=text.startswith((HB_PREFIX,)+GOAL_PREFIXES)
+        if pulse_command(text) or (prefixed and not (getattr(event,'message_id','')
+                or getattr(getattr(event,'source',None),'message_id',None))): return None
         source=getattr(event,'source',None)
         platform=getattr(getattr(source,'platform',None),'value','')
         chat_id=str(getattr(source,'chat_id','') or '')
@@ -696,7 +700,7 @@ class Intake:
             row=conversation_history[-1] if conversation_history else None
             if isinstance(row,dict) and row.get('role')=='user' and not row.get('display_kind'):
                 text=owner_text(row.get('content',''))
-                if not text.startswith(GOAL_PREFIXES) and not pulse_command(text):
+                if (not text.startswith(GOAL_PREFIXES) or row.get('platform_message_id')) and not pulse_command(text):
                     if ORIGIN in text:
                         owner_seen=True
                         self._count_origins(key,text,turn_id,hashlib.sha256(text.encode()).hexdigest()[:16],platform=platform)
@@ -704,12 +708,19 @@ class Intake:
                         owner_seen=True
                         self.count(key,row['platform_message_id'],platform)
         last=conversation_history[-1] if conversation_history else None
-        prefixed_message=isinstance(user_message,str) and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))
         last_user=isinstance(last,dict) and last.get('role')=='user'
+        # Same fallback rule as dispatch: a prefixed history row with a
+        # platform message id (and no display_kind) is the owner's own reply.
+        owner_prefixed=(last_user and bool(last.get('platform_message_id'))
+                        and not last.get('display_kind')
+                        and owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,)))
+        prefixed_message=(isinstance(user_message,str)
+                          and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,)) and not owner_prefixed)
         # Hermes appends context durably to list content. Only a
         # string user row has the model-only api_content channel.
         plain_text = last_user and isinstance(last.get('content'), str) and isinstance(user_message, str)
-        prefixed_history=last_user and owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,))
+        prefixed_history=(last_user and not owner_prefixed
+                          and owner_text(last.get('content','')).startswith(GOAL_PREFIXES+(HB_PREFIX,)))
         agent_turn=prefixed_message or prefixed_history or (last_user and bool(last.get('display_kind')))
         if not parsed and not agent_turn and last_user:
             owner = self.fallback_inbounds.get(key)
