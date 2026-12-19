@@ -207,6 +207,63 @@ def test_goal_continuation(engine,text,admission):
     unchanged(e,before,w)
 
 
+@pytest.mark.parametrize('text',[
+    '[Checking the blocker on your paused goal] still stuck?',
+    '[Continuing toward this kanban task — judge says it is not done yet] wait',
+])
+@pytest.mark.parametrize('admission',[False,True])
+def test_owner_reply_beginning_with_goal_prefix(engine,text,admission):
+    # A platform message id is owner provenance: copying a goal prompt at the
+    # start of a reply still counts (and cancels cancel-on-reply wakes),
+    # unlike the id-less goal turn in test_goal_continuation.
+    e=engine; w=arm(e,cancel_on_reply=True,next_due_at=e.clock.now()+3600)
+    e.clock.advance(5)
+    if admission:
+        e.intake.pre_gateway_dispatch(event=event(text,'201','201'),
+            gateway=NS(_is_user_authorized_for_source=lambda src:True))
+    llm(e,{'role':'user','content':text,'platform_message_id':'201'})
+    count(e,'201')
+    assert e.store.get_wake(w.id).status=='cancelled'
+
+
+def test_idless_authorized_owner_reply_beginning_with_goal_prefix(engine):
+    # Signal-style: no platform id, but the gateway confirms the owner, so a
+    # reply beginning with a goal prompt still counts and keeps owner proof.
+    e=engine; session(e,platform='signal')
+    w=arm(e,cancel_on_reply=True,next_due_at=e.clock.now()+3600)
+    e.clock.advance(5)
+    text='[Checking the blocker on your paused goal] still stuck?'
+    e.intake.pre_gateway_dispatch(event=event(text,None,None,platform='signal'),
+        gateway=NS(_is_user_authorized_for_source=lambda src:True))
+    llm(e,{'role':'user','content':text},platform='signal')
+    count(e,None)
+    assert e.store.get_wake(w.id).status=='cancelled'
+    assert e.intake.owner_turns['sid']=='human'
+    assert 'sid' not in e.intake.span_blocked_turns
+
+
+def test_bot_reply_beginning_with_goal_prefix_is_not_owner_evidence(engine):
+    e=engine; w=arm(e,cancel_on_reply=True,next_due_at=e.clock.now()+3600)
+    before=e.store.get_session(KEY); e.clock.advance(5)
+    text='[Continuing toward your standing goal] bot copy'
+    ev=event(text,'202','202'); ev.source.is_bot=True
+    e.intake.pre_gateway_dispatch(event=ev)
+    llm(e,{'role':'user','content':text,'platform_message_id':'202'})
+    unchanged(e,before,w)
+    assert e.intake.owner_turns.get('sid')!='human'
+    assert e.intake.span_blocked_turns['sid']=='human'
+
+
+def test_queued_owner_evidence_survives_a_goal_turn(engine):
+    e=engine
+    e.intake.pre_gateway_dispatch(event=event('wait','203','203'),
+        gateway=NS(_is_user_authorized_for_source=lambda src:True))
+    llm(e,{'role':'user','content':GOALS[0]},'goal')
+    assert e.intake.owner_turns.get('sid')!='goal'
+    llm(e,{'role':'user','content':'wait','platform_message_id':'203'},'owner')
+    assert e.intake.owner_turns['sid']=='owner'
+
+
 def test_own_wake_stale_env(engine,monkeypatch):
     e=engine; before=e.store.get_session(KEY)
     from heartbeat2 import tool
