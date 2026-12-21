@@ -1,8 +1,10 @@
 """Acceptance scenarios against a real gateway and real Telegram adapter."""
 import json
+import os
 import re
 import threading
 import time
+from pathlib import Path
 
 import pytest
 
@@ -315,7 +317,17 @@ def test_planned_restart_during_a_silent_wake(make_rig):
         assert len(rig.llm.main_requests()) == requests_before, "Hermes replayed the interrupted wake"
 
 
-@pytest.mark.xfail(strict=True, raises=Finding,
+def hermes_settles_skipped_turns():
+    """Hermes v1.0.7 fires on_session_end when an early return, exception or interrupt skips the turn finalizer
+    (agent/turn_observer_lifecycle.py). Before it, a provider error left the wake started and the chat busy."""
+    path = Path(os.environ.get("HEARTBEAT2_E2E_HERMES", "")) / "agent" / "turn_observer_lifecycle.py"
+    try:
+        return "observe_turn_completion" in path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+@pytest.mark.xfail(not hermes_settles_skipped_turns(), strict=True, raises=Finding,
                    reason="provider error leaves occurrence started and busy after gateway idle (#136749)")
 def test_provider_error_backoff(make_rig):
     rig = make_rig()
