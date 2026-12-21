@@ -26,3 +26,12 @@ def test_the_owners_own_turn_still_counts(engine):
     owner_turn(engine)
     w, result = create(engine)
     assert flag(w) is True and 'owner_asked_ignored' not in result
+
+
+def test_the_queued_owner_message_still_counts_in_its_own_turn(engine):
+    admit(engine, mid='q1', text=ASK)
+    synthetic_turn(engine, GOAL_PREFIXES[0])
+    engine.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message=ASK, platform='telegram',
+                               conversation_history=[{'role': 'user', 'content': ASK, 'platform_message_id': 'q1'}])
+    w, result = create(engine)
+    assert flag(w) is True and 'owner_asked_ignored' not in result
