@@ -21,7 +21,15 @@ GOAL_PREFIXES = ('[Continuing toward your standing goal]',
                  # kanban goal-loop templates in goals/kanban_loop.py (goals.py in v1.0.2).
                  '[Checking the blocker on your paused goal]',
                  '[Continuing toward this kanban task — judge says it is not done yet]',
-                 '[The work looks complete, but the task is still open]')
+                 '[The work looks complete, but the task is still open]',
+                 # hermes_cli/loops.py WAKEUP_PROMPT_TEMPLATE(_WITH_UNTIL) (every supported pin): Desktop and TUI send a /loop tick
+                 # with no display kind, so only its text says Hermes started it (#392).
+                 '[/loop wakeup #',
+                 # The same poller's single process notifications (agent/completion_notices/rendering.py
+                 # format_process_notification; terminal_backends/process_registry.py watch messages, v1.0.7).
+                 '[IMPORTANT: Background process ', '[Background process ',
+                 '[IMPORTANT: Watch patterns disabled for process ', '[IMPORTANT: Watch-pattern overflow: ',
+                 '[IMPORTANT: Watch-pattern notifications resumed.')
 HB_PREFIX = '[Heartbeat — recurring instruction'
 # Full-note match, never a prefix: gateway/run.py:1030 and run_turn_runner.py:1645
 # agree at v0.21.6 (818c13be), v0.21.7 (71d34bad), main (04eb00ce).
@@ -159,14 +167,16 @@ def origin_ids(text):
     for _,mid in origin_headers(text): yield mid
 
 
-def origin_sender_ids(text):
-    """Every message id an ORIGIN header names, in either field, for deciding who sent a row."""
+def origin_sender_ids(text,bots_only=False):
+    """Every message id an ORIGIN header names, in either field, for deciding who sent a row.
+
+    bots_only keeps the headers Hermes marks "from_bot" (0.23.2 and later)."""
     for match in re.finditer(re.escape(ORIGIN)+r'\n(\{[^\n]*\})\n',text):
         try:
             data=json.loads(match[1])
         except ValueError:
             continue
-        if isinstance(data,dict):
+        if isinstance(data,dict) and (not bots_only or data.get('from_bot') is True):
             for field in ('message_id','source_message_id'):
                 if data.get(field): yield str(data[field])
 
@@ -368,6 +378,7 @@ class Intake:
         self.span_blocked_turns=vars(state).setdefault('span_blocked_turns', {})
         self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
         self.agent_children=vars(state).setdefault('agent_children', {})  # Running delegate of an agent turn -> its parent session.
+        self.agent_child_turns=vars(state).setdefault('agent_child_turns', {})  # The same delegate -> the root agent turn id.
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
@@ -408,8 +419,13 @@ class Intake:
             # The parent may itself be such a delegate, under a compressed session id.
             if flight is None and self.agent_turn(parent_session_id):
                 self.agent_children[child_session_id]=parent_session_id
+                # Recorded now: the delegate keeps charging this turn's limits after its parent moves on (#382).
+                root=self.agent_turn_id(parent_session_id)
+                if root: self.agent_child_turns[child_session_id]=root
                 # subagent_stop drops a finished delegate; this bound only backstops hosts that never report one.
-                while len(self.agent_children)>4096: self.agent_children.pop(next(iter(self.agent_children)))
+                while len(self.agent_children)>4096:
+                    old=next(iter(self.agent_children))
+                    self.agent_children.pop(old); self.agent_child_turns.pop(old,None)
         return None
 
     def subagent_stopped(self,child_session_id='',child_status=''):
@@ -419,6 +435,7 @@ class Intake:
         with self.engine.store.thread_lock:
             self.agent_turn(child_session_id)  # Follows the delegate's own compression to its current id.
             self.agent_children.pop(child_session_id,None)
+            self.agent_child_turns.pop(child_session_id,None)
 
     def agent_turn(self,sid):
         """A turn Hermes started itself (goal, heartbeat, notification), or a delegate of one (#375)."""
@@ -430,8 +447,14 @@ class Intake:
             for old in list(self.agent_children):
                 if self.engine.compression_tip(old)!=sid: continue
                 self.agent_children[sid]=self.agent_children.pop(old)
+                if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns.pop(old)
                 return True
         return False
+
+    def agent_turn_id(self,sid):
+        """The agent turn whose per-turn limits sid creates under: its own, or the one its delegate chain started in (#382)."""
+        if not self.agent_turn(sid): return ''  # Also follows a delegate's compression.
+        return self.turns.get(sid) or self.agent_child_turns.get(sid,'')
 
     def _drop_children(self,flight):
         """Forget the delegates of one ended flight, in place, so another parent's new delegate is never lost."""
@@ -561,6 +584,19 @@ class Intake:
     def count(self,key,mid,platform='',source=None):
         self.human(key,platform,source,keys_for(key,mid) if mid else None)
 
+    def _mark_bot_origins(self,key,text):
+        """Record the ids of every ORIGIN header Hermes marks from a bot as nonhuman (#384).
+
+        A message that reaches a busy chat is steered or queued without passing the dispatch hook, so its header is the
+        only sign it came from a bot. An id already recorded as the owner's is left alone."""
+        s=self.engine.store
+        for i in origin_sender_ids(text,bots_only=True):
+            for d in keys_for(key,i):
+                if not s.get_meta('human:'+d) and not s.get_meta('nonhuman:'+d): s.set_meta('nonhuman:'+d,'1')
+
+    def _nonhuman(self,key,mid):
+        return bool(mid) and any(self.engine.store.get_meta('nonhuman:'+d) for d in keys_for(key,mid))
+
     def _count_origins(self,key,text,turn_id,fp,ordinal=1,platform=''):
         for mid in origin_ids(text):
             if mid: self.count(key,mid,platform)
@@ -610,8 +646,10 @@ class Intake:
         text=getattr(event,'text','') or ''
         if getattr(event,'_heartbeat_session_id',None): return None
         self.close_private(event,gateway)
-        if pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES): return None
         source=getattr(event,'source',None)
+        is_bot=bool(getattr(source,'is_bot',False))
+        # A bot's message is recorded as nonhuman whatever its text says (#384).
+        if not is_bot and (pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES)): return None
         platform=getattr(getattr(source,'platform',None),'value','')
         chat_id=str(getattr(source,'chat_id','') or '')
         key=''
@@ -627,8 +665,10 @@ class Intake:
         mid=getattr(event,'message_id','')
         # SessionSource.to_dict() drops is_bot; preserve the real event verdict
         # for the later admission/human branch, never inspect an absent dict key.
-        if getattr(source,'is_bot',False):
-            if mid and key: self.engine.store.set_meta(f'nonhuman:{key}:{mid}','1')
+        if is_bot:
+            # Under both ids the gateway may give, raw and hashed, as an ORIGIN header may name either (#384).
+            for i in {str(i) for i in (mid,getattr(source,'message_id',None)) if i not in (None,'')} if key else ():
+                for d in keys_for(key,i): self.engine.store.set_meta('nonhuman:'+d,'1')
             return None
         authorized=getattr(gateway,'_is_user_authorized_for_source',None)
         if authorized and not authorized(source): return None
@@ -714,6 +754,7 @@ class Intake:
         message_seen=bool(mid) and any(s.get_meta('human:'+d) for d in keys_for(key,mid))
         # A message the dispatch hook saw from a bot is never the owner's, whatever chat-wide evidence says (#378).
         # The row's own message id decides; quoted ORIGIN headers count only for a row without one.
+        if isinstance(row,dict): self._mark_bot_origins(key,owner_text(row.get('content','')))
         ids=[mid] if mid else list(origin_sender_ids(owner_text(row.get('content','')))) if isinstance(row,dict) else []
         bot_turn=any(s.get_meta('nonhuman:'+d) for i in ids for d in keys_for(key,i))
         secret=s.get_meta('marker_secret')
@@ -1032,6 +1073,7 @@ class Intake:
         if not key: return None
         state=anchor[1]
         rows=list(origin_records(conversation_history))
+        for _,_,text in rows: self._mark_bot_origins(key,text)
         new_count=0
         platform=self.engine.store.get_session(key).platform
         def retire(fps):
@@ -1044,6 +1086,8 @@ class Intake:
                 if adopt and state.unadopted[bfp]>held[bfp]:
                     state.unadopted[bfp]-=1
                     continue
+                # A bot's steer is not the owner replying, so it neither counts nor folds (#384).
+                if self._nonhuman(key,mid): continue
                 if mid: self.count(key,mid,platform)
                 else: self.human(key,platform,dedupe=dedupe(i))
                 count+=1
@@ -1136,7 +1180,8 @@ class Intake:
             state.unadopted.update(fps)
             state.tracked[id(row)]=(row,fps,fp)
             state.occupancy[fp]=current[fp]
-            new_count+=1
+            ids=list(origin_ids(text))
+            new_count+=not (ids and all(self._nonhuman(key,i) for i in ids))
         f=self.flights.get(session_id)
         if new_count and f and f.turn_id==turn_id: mark_fold(f)
         return None
