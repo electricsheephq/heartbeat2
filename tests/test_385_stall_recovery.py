@@ -124,7 +124,7 @@ def test_the_restart_limit_belongs_to_the_process_not_the_shared_database(engine
     restarts = stall(e)
     goal_turn(e, turn_id='g1')
     assert restarts == [True] and not e.store.get_meta('stall_restart_tick')
-    del e.stall_restart  # another process: its own limit, same database
+    e.stall_state = {}  # another process: its own limit, same database
     goal_turn(e, turn_id='g2')
     assert restarts == [True, True]
 
@@ -199,3 +199,37 @@ def test_a_second_stall_inside_the_quiet_hour_is_announced_once_the_hour_is_over
     e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 3200))
     goal_turn(e, turn_id='g-late')
     assert STALLED in owner_turn(e, mid='m3')
+
+
+def test_every_engine_view_of_a_runtime_shares_one_restart_record(tmp_path, clock):
+    # Review: a serving-state switch can hand hooks a second engine view; it must see the first view's restart.
+    from heartbeat2.registration import Runtime
+    from test_engine import GatewayCtx
+    rt = Runtime(GatewayCtx(tmp_path / 'p'), clock=clock)
+    try:
+        first = rt.get_engine()
+        rt._engine = None  # the next call builds a fresh view, as a serving-state switch does
+        second = rt.get_engine()
+        assert first is not second
+        assert first.stall_state is rt.stall_state is second.stall_state
+    finally:
+        rt.close()
+
+
+def test_a_fold_keeps_the_newer_stall_stamps(engine):
+    # Review: a stale root stamp must not win over the child's newer one.
+    e = engine
+    root, child = 'agent:desktop:dm:root', 'agent:desktop:dm:child'
+    for key, sid in ((root, 'root-sid'), (child, 'child-sid')):
+        e.store.upsert_session(Session(key, 'desktop', 'dm', key.rsplit(':', 1)[1], sid, e.clock.now(),
+                                       e.clock.now(), 'episode'))
+    now = e.clock.now()
+    e.store.set_meta('stall_notice:' + root, str(now - 90000)); e.store.set_meta('stall_shown:' + root, str(now - 90000))
+    e.store.set_meta('stall_notice:' + child, str(now - 60)); e.store.set_meta('stall_shown:' + child, str(now))
+    assert e.store.fold_chat(root, [child]) == {child}
+    assert e.store.get_meta('stall_notice:' + root) == str(now - 60)
+    assert e.store.get_meta('stall_shown:' + root) == str(now)
+    e.store.set_meta('stall_shown:' + child, str(now - 99999))  # an older child stamp never replaces the root's
+    e.store.upsert_session(Session(child, 'desktop', 'dm', 'child', 'child-sid', now, now, 'episode'))
+    e.store.fold_chat(root, [child])
+    assert e.store.get_meta('stall_shown:' + root) == str(now)

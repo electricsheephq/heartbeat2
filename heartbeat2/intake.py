@@ -927,10 +927,12 @@ class Intake:
                 # Stalls and restarts belong to this process, so the restart limit is kept here, not in the shared
                 # database. It is time alone: a replacement writes last_tick_at when its first tick starts, before that tick
                 # completes. A restart whose thread still has not ticked 10 minutes later is tried again.
-                at=getattr(e,'stall_restart',None)
+                # One record per process: the runtime shares it with each of its engine views.
+                state=vars(e).setdefault('stall_state',{})
+                at=state.get('restart')
                 if at is None or e.clock.monotonic()-at>=600:
                     e.restart()
-                    e.stall_restart=e.clock.monotonic()
+                    state['restart']=e.clock.monotonic()
                 # The replacement's own last_tick_at is not a new stall for an owner who was just told. A stall seen
                 # inside that hour is not stamped, so it is announced once the hour is over if it still lasts.
                 if (s.get_meta('stall_notice:'+key)!=last_tick
