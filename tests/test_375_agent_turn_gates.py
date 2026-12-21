@@ -126,3 +126,26 @@ def test_an_agent_turn_lowers_a_role_budget_and_stores_no_new_kind(engine, kind)
     created = handle(engine, {'action': 'create', 'note': 'Check later.', 'trigger': {'kind': 'at', 'at': 'in 1h'}})
     assert created.get('ok'), created
     assert engine.store.get_wake(created['wake']['id']).created_in == 'human_turn'
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_a_delegate_inherits_its_parents_turn(engine, kind):
+    # Review: a delegate's own pre_llm_call returns early, so it is judged by the turn that started it.
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    turn(engine, kind)
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='child')
+    result = engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'Check something else.'}, session_id='child')
+    if kind == 'owner':
+        assert result.get('ok'), result
+    else:
+        assert result.get('error') == 'owner_item', result
+        assert engine.store.get_wake(w.id).note == w.note
+
+
+def test_a_delegate_of_an_agent_turn_stays_one_after_the_parent_moves_on(engine):
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    agent_turn(engine, 'goal')
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='child')
+    owner_turn(engine)  # The parent reaches the owner's own turn while its delegate still runs.
+    result = engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'Check something else.'}, session_id='child')
+    assert result.get('error') == 'owner_item', result

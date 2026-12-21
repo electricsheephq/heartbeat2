@@ -320,9 +320,8 @@ class Tool:
                 flight = e.intake.flight_for(session_id, s.session_key)
                 created_in = 'wake_turn' if flight or e.intake.in_wake_turn(session_id, s.session_key) else 'human_turn'
                 evidence = self.owner_turn_evidence(session_id, created_in)
-                # A turn Hermes starts itself (goal, heartbeat) has no flight but is still not the owner's turn (#375).
-                agent_turn = (created_in == 'human_turn' and bool(turn := e.intake.turns.get(session_id))
-                              and e.intake.span_agent_turns.get(session_id) == turn)
+                # A turn Hermes starts itself (goal, heartbeat), or its delegate, has no flight but is not the owner's turn (#375).
+                agent_turn = created_in == 'human_turn' and e.intake.agent_turn(session_id)
                 if action == 'span':
                     return self.open_span(args, s, session_id, flight, evidence)
                 if action == 'bridge':
