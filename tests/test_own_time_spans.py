@@ -9,6 +9,10 @@ import yaml
 
 from heartbeat2 import commands, governor
 from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX, Intake, limits_fingerprint
+
+# Hermes goal prompts as they arrive (hermes_cli/goals/manager.py, goals/kanban_loop.py at v1.0.3 and v1.0.7).
+BLOCKER_PROMPT = '[Checking the blocker on your paused goal]\nGoal: ship the report'
+KANBAN_PROMPT = '[Continuing toward this kanban task — judge says it is not done yet]\nTask: ship the report'
 from heartbeat2.model import RUN_KEY_PREFIX, span_next_due
 from heartbeat2.policy import Policy
 from heartbeat2.poller import Poller
@@ -69,8 +73,8 @@ def test_open_requires_current_chat_owner_or_valid_own_time_flight(engine, monke
     sid = 'sid'
     expected = 'not_owner_turn'
     if case in {'goal', 'goal_quality', 'goal_blocker', 'kanban_goal', 'heartbeat'}:
-        owner(e, {'goal': GOAL_PREFIXES[0], 'goal_quality': GOAL_PREFIXES[1], 'goal_blocker': GOAL_PREFIXES[2],
-                  'kanban_goal': GOAL_PREFIXES[3], 'heartbeat': HB_PREFIX}[case])
+        owner(e, {'goal': GOAL_PREFIXES[0], 'goal_quality': GOAL_PREFIXES[1], 'goal_blocker': BLOCKER_PROMPT,
+                  'kanban_goal': KANBAN_PROMPT, 'heartbeat': HB_PREFIX}[case])
     elif case == 'prefixed_history':
         owner(e, history=[{'role': 'user', 'content': HB_PREFIX}])
     elif case == 'expired':
@@ -135,7 +139,7 @@ def test_open_inside_own_time_does_not_count_parent_or_create_a_wake(engine, dis
     assert e.store.span_turns_used(rows(e, span)) == 1
 
 
-@pytest.mark.parametrize('prefix', [*GOAL_PREFIXES, HB_PREFIX])
+@pytest.mark.parametrize('prefix', [GOAL_PREFIXES[0], BLOCKER_PROMPT, KANBAN_PROMPT, HB_PREFIX])
 def test_span_prefix_refusal_follows_own_time_flight_across_compaction(engine, prefix):
     e = engine
     w = own(e)
