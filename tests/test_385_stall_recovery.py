@@ -116,3 +116,14 @@ def test_a_restart_that_never_ticks_is_tried_again_after_ten_minutes(engine):
     e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 800))
     goal_turn(e, turn_id='g3')
     assert restarts == [True, True]
+
+
+def test_the_restart_limit_belongs_to_the_process_not_the_shared_database(engine):
+    # Review: an idle process that shares the profile's database must not hold back the live process's restart.
+    e = engine
+    restarts = stall(e)
+    goal_turn(e, turn_id='g1')
+    assert restarts == [True] and not e.store.get_meta('stall_restart_tick')
+    del e.stall_restart  # another process: its own limit, same database
+    goal_turn(e, turn_id='g2')
+    assert restarts == [True, True]
