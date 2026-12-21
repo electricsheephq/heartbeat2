@@ -533,7 +533,8 @@ class Policy:
                 return Gate(False, "needs_owner_ok")
         if created_in == "wake_turn" and untrusted_payload and kind != "at":
             return Gate(False, "untrusted_rearm")
-        if (wake.babysit if babysit is None else babysit) and created_in != "human_turn":
+        # Only an update applies the requested flag; resume keeps the stored one, so it is the one that counts (#375).
+        if (babysit if babysit is not None and action == "update" else wake.babysit) and created_in != "human_turn":
             return Gate(False, "babysit_human_turn")
         return Gate(True, status=wake.status)
 

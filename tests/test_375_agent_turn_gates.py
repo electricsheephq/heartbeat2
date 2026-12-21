@@ -160,3 +160,18 @@ def test_a_delegate_of_an_agent_turn_stays_one_after_compressing(engine):
     result = engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'Check something else.'}, session_id='child2')
     assert result.get('error') == 'owner_item', result
     assert engine.intake.agent_children == {'child2': 'sid'}
+
+
+@pytest.mark.parametrize('kind', TURNS)
+@pytest.mark.parametrize('flag', [None, False])
+def test_resuming_a_paused_babysit_wake(engine, kind, flag):
+    # Review (Codex): resume keeps the stored babysit flag, so passing babysit=false must not get past the gate.
+    w = arm(engine, 'every', trigger_json=EVERY, babysit=True, status='paused', status_reason='agent')
+    turn(engine, kind)
+    result = handle(engine, {'action': 'resume', 'id': w.id, **({} if flag is None else {'babysit': flag})})
+    if kind == 'owner':
+        assert result.get('ok'), result
+        assert engine.store.get_wake(w.id).status == 'active'
+    else:
+        assert result.get('error') == 'babysit_human_turn', result
+        assert engine.store.get_wake(w.id).status == 'paused'
