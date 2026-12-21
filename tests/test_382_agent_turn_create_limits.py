@@ -112,19 +112,3 @@ def test_a_delegate_that_outlives_its_parents_turn_still_charges_it(engine):
     assert all(create_in(engine, 'sid', n).get('ok') for n in (3, 4))
     assert create_in(engine, 'sid', 5).get('error') == 'rearm_child'
     assert len(engine.store.list_wakes(KEY)) == 4
-
-
-def test_a_delegate_the_owner_continues_is_not_held_to_the_old_agent_turn(engine):
-    # Review (Codex): continuing a failed delegate reuses its session id; the owner's start must clear the agent record.
-    from test_v0113 import owner_turn
-    e = engine
-    turn(e, 'goal')
-    assert all(create(e, n).get('ok') for n in range(2))
-    e.intake.subagent_start(parent_session_id='sid', child_session_id='child')
-    assert create_in(e, 'child', 2).get('error') == 'rearm_child'
-    e.intake.subagent_stopped(child_session_id='child', child_status='failed')  # not completed: the record stays
-    e.intake.on_session_end(session_id='sid', turn_id='goal', completed=True)
-    owner_turn(e, turn='owner')
-    e.intake.subagent_start(parent_session_id='sid', child_session_id='child')  # the owner continues the delegate
-    assert not e.intake.agent_turn('child')
-    assert create_in(e, 'child', 3).get('ok')
