@@ -158,14 +158,16 @@ def origin_ids(text):
     for _,mid in origin_headers(text): yield mid
 
 
-def origin_sender_ids(text):
-    """Every message id an ORIGIN header names, in either field, for deciding who sent a row."""
+def origin_sender_ids(text,bots_only=False):
+    """Every message id an ORIGIN header names, in either field, for deciding who sent a row.
+
+    bots_only keeps the headers Hermes marks "from_bot" (0.23.2 and later)."""
     for match in re.finditer(re.escape(ORIGIN)+r'\n(\{[^\n]*\})\n',text):
         try:
             data=json.loads(match[1])
         except ValueError:
             continue
-        if isinstance(data,dict):
+        if isinstance(data,dict) and (not bots_only or data.get('from_bot') is True):
             for field in ('message_id','source_message_id'):
                 if data.get(field): yield str(data[field])
 
@@ -560,6 +562,16 @@ class Intake:
     def count(self,key,mid,platform='',source=None):
         self.human(key,platform,source,keys_for(key,mid) if mid else None)
 
+    def _mark_bot_origins(self,key,text):
+        """Record the ids of every ORIGIN header Hermes marks from a bot as nonhuman (#384).
+
+        A message that reaches a busy chat is steered or queued without passing the dispatch hook, so its header is the
+        only sign it came from a bot. An id already recorded as the owner's is left alone."""
+        s=self.engine.store
+        for i in origin_sender_ids(text,bots_only=True):
+            for d in keys_for(key,i):
+                if not s.get_meta('human:'+d) and not s.get_meta('nonhuman:'+d): s.set_meta('nonhuman:'+d,'1')
+
     def _nonhuman(self,key,mid):
         return bool(mid) and any(self.engine.store.get_meta('nonhuman:'+d) for d in keys_for(key,mid))
 
@@ -720,6 +732,7 @@ class Intake:
         message_seen=bool(mid) and any(s.get_meta('human:'+d) for d in keys_for(key,mid))
         # A message the dispatch hook saw from a bot is never the owner's, whatever chat-wide evidence says (#378).
         # The row's own message id decides; quoted ORIGIN headers count only for a row without one.
+        if isinstance(row,dict): self._mark_bot_origins(key,owner_text(row.get('content','')))
         ids=[mid] if mid else list(origin_sender_ids(owner_text(row.get('content','')))) if isinstance(row,dict) else []
         bot_turn=any(s.get_meta('nonhuman:'+d) for i in ids for d in keys_for(key,i))
         secret=s.get_meta('marker_secret')
@@ -1028,6 +1041,7 @@ class Intake:
         if not key: return None
         state=anchor[1]
         rows=list(origin_records(conversation_history))
+        for _,_,text in rows: self._mark_bot_origins(key,text)
         new_count=0
         platform=self.engine.store.get_session(key).platform
         def retire(fps):

@@ -48,39 +48,61 @@ def test_a_redacted_origin_header_naming_a_bot_is_a_bot_turn(engine):
     assert flag(w) is False and result['owner_asked_ignored'] == 'not_owner_turn'
 
 
-def test_a_bot_turn_whose_header_ids_differ_records_no_owner_activity(engine):
-    # Review of #386: the header names the event's message id and the bot's id only on the source.
-    dispatch(engine, mid='ev1', source_mid='bot1')
-    content = header(message_id='ev1', source_message_id='bot1') + ASK
+def test_a_queued_bot_message_the_hook_never_saw_is_a_bot_turn(engine):
+    # Review: a message that reaches a busy chat is queued or steered without the dispatch hook; only its header says bot.
+    content = header(message_id='ev1', source_message_id='bot1', from_bot=True) + ASK
     engine.intake.pre_llm_call(session_id='sid', turn_id='bot-turn', user_message=content, platform='telegram',
                                conversation_history=[{'role': 'user', 'content': content}])
     count(engine)  # no human_message event for either id
+    w, result = create(engine)
+    assert flag(w) is False and result['owner_asked_ignored'] == 'not_owner_turn'
 
 
-def steer(e, row, text):
+def test_a_header_marked_from_bot_never_overrides_an_owner_id(engine):
+    # An owner message already recorded keeps its credit even if a later header names its id as a bot's.
+    dispatch(engine, text=ASK, mid='h1', source_mid='h1', is_bot=False)
+    content = header(message_id='h1', from_bot=True) + ASK
+    engine.intake.pre_llm_call(session_id='sid', turn_id='owner-turn', user_message=content, platform='telegram',
+                               conversation_history=[{'role': 'user', 'content': content, 'platform_message_id': 'h1'}])
+    assert not any(engine.store.get_meta('nonhuman:' + KEY + ':' + v) for v in ('h1', hashed('h1')))
+
+
+def steer(e, row, text, uid=None):
     baseline = [row]
     e.intake.pre_llm_call(session_id='sid', turn_id='wake', user_message=row['content'], conversation_history=baseline)
     folded = {'role': 'user', 'content': '[OUT-OF-BAND USER MESSAGE — respond]\n' + text + '\n[/OUT-OF-BAND USER MESSAGE]',
-              'display_kind': 'steer'}
+              'display_kind': 'steer', **({'message_uid': uid} if uid else {})}
     history = baseline + [{'role': 'assistant', 'content': ''}, {'role': 'tool', 'content': 'result'}, folded]
     e.intake.pre_api_request(session_id='sid', turn_id='wake', conversation_history=history, platform='telegram')
 
 
-def test_a_bots_steer_folded_into_a_wake_is_not_the_owner_replying(engine):
+@pytest.mark.parametrize('uid', [None, 'u-steer'], ids=['untracked_row', 'message_uid_row'])
+def test_a_bots_steer_folded_into_a_wake_is_not_the_owner_replying(engine, uid):
     e = engine
     w, row = wake(e)
     dispatch(e, text='Status: green', mid='bot7', source_mid='bot7')
-    steer(e, row, header(message_id='bot7') + 'Status: green')
+    steer(e, row, header(message_id='bot7') + 'Status: green', uid)
     assert not e.intake.flights['sid'].owner_replied
     count(e)
 
 
-def test_an_owner_steer_beside_a_bots_still_folds(engine):
+@pytest.mark.parametrize('uid', [None, 'u-steer'], ids=['untracked_row', 'message_uid_row'])
+def test_a_bot_steer_the_hook_never_saw_is_not_the_owner_replying(engine, uid):
+    # Review: Hermes steers a message into a running turn without the dispatch hook; its header says from_bot.
+    e = engine
+    w, row = wake(e)
+    steer(e, row, header(message_id='bot7', from_bot=True) + 'Status: green', uid)
+    assert not e.intake.flights['sid'].owner_replied
+    count(e)
+
+
+@pytest.mark.parametrize('uid', [None, 'u-steer'], ids=['untracked_row', 'message_uid_row'])
+def test_an_owner_steer_beside_a_bots_still_folds(engine, uid):
     e = engine
     w, row = wake(e)
     dispatch(e, text='Status: green', mid='bot7', source_mid='bot7')
-    text = header(message_id='bot7') + 'Status: green\n\n' + header(message_id='h8') + 'Stop that.'
-    steer(e, row, text)
+    text = header(message_id='bot7', from_bot=True) + 'Status: green\n\n' + header(message_id='h8') + 'Stop that.'
+    steer(e, row, text, uid)
     assert e.intake.flights['sid'].owner_replied
     count(e, 'h8')
 
