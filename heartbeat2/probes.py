@@ -426,6 +426,7 @@ def _url(wake, policy):
 
 
 def _kill_group(proc):
+    kill_failed = False
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
@@ -437,9 +438,14 @@ def _kill_group(proc):
         if proc.poll() is None:
             try:
                 proc.kill()
-            except (ProcessLookupError, PermissionError):
+            except ProcessLookupError:
                 pass
-    proc.wait()
+            except PermissionError:
+                kill_failed = True
+    try:
+        proc.wait(timeout=0.5 if kill_failed else None)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _command_env(secrets=()):
