@@ -659,9 +659,9 @@ class Intake:
                       f'pending_human:{identity.platform}:{identity.chat_id}'):
             pending=s.get_meta(stamp)
             if pending:
-                owner_seen=True
                 pending=json.loads(pending)
                 if 0<=e.clock.now()-pending['at']<=3600:
+                    owner_seen=True
                     route={'thread_id':pending['thread_id']} if 'thread_id' in pending else None
                     self.count(key,pending.get('mid'),identity.platform,route)
                 s.set_meta(stamp,'')
@@ -670,6 +670,10 @@ class Intake:
         row=conversation_history[-1] if conversation_history else None
         mid=row.get('platform_message_id') if isinstance(row,dict) else None
         message_seen=bool(mid) and any(s.get_meta('human:'+d) for d in keys_for(key,mid))
+        # A message the dispatch hook saw from a bot is never the owner's, whatever chat-wide evidence says (#378).
+        ids=[mid] if mid else []
+        if isinstance(row,dict): ids+=[i for i in origin_ids(owner_text(row.get('content',''))) if i]
+        bot_turn=any(s.get_meta('nonhuman:'+d) for i in ids for d in keys_for(key,i))
         secret=s.get_meta('marker_secret')
         require_tag=identity.chat_type!='dm'
         previous=self.flights.get(session_id)
@@ -704,9 +708,7 @@ class Intake:
                         owner_seen=True
                         self._count_origins(key,text,turn_id,hashlib.sha256(text.encode()).hexdigest()[:16],platform=platform)
                     elif row.get('platform_message_id'):
-                        # A message the dispatch hook saw from a bot is never the owner's (#378).
-                        if not any(s.get_meta('nonhuman:'+d) for d in keys_for(key,row['platform_message_id'])):
-                            owner_seen=True
+                        owner_seen=True
                         self.count(key,row['platform_message_id'],platform)
         last=conversation_history[-1] if conversation_history else None
         prefixed_message=isinstance(user_message,str) and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))
@@ -724,6 +726,7 @@ class Intake:
                     fallback.post_pending(e, identity, owner, last)
                 except Exception as exc:
                     e.log.info('heartbeat2 fallback post deferred (%s)', type(exc).__name__)
+        if bot_turn: owner_seen=False
         if owner_seen:
             with s.thread_lock:
                 self.owner_turns[session_id]=turn_id
