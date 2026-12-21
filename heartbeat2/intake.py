@@ -924,9 +924,11 @@ class Intake:
                 # The scheduler is the profile's, so any turn restarts it, once per stall (#385). Each chat that sees
                 # the stall keeps a flag for its owner's turn, which a full notice queue can't evict.
                 last_tick=s.get_meta('last_tick_at') or 'before_first_tick'
-                if s.get_meta('stall_restart_tick')!=last_tick:
+                tick,_,at=(s.get_meta('stall_restart_tick') or '').partition('|')
+                # A restart whose thread still has not ticked 10 minutes later is tried again.
+                if tick!=last_tick or e.clock.now()-float(at or 0)>=600:
                     e.restart()
-                    s.set_meta('stall_restart_tick',last_tick)
+                    s.set_meta('stall_restart_tick',f'{last_tick}|{e.clock.now()}')
                 if s.get_meta('stall_notice:'+key)!=last_tick:
                     s.set_meta('stall_notice:'+key,last_tick)
                     s.set_meta('stall_pending:'+key,'1')

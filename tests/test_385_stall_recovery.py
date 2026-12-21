@@ -100,3 +100,19 @@ def test_a_healthy_scheduler_is_never_restarted(engine):
     goal_turn(e, sid='sid2')
     assert restarts == []
     assert 'stalled' not in context
+
+
+def test_a_restart_that_never_ticks_is_tried_again_after_ten_minutes(engine):
+    # Review: with one profile-wide stamp, a failed restart must not leave the scheduler stalled for good.
+    e = engine
+    restarts = stall(e)
+    goal_turn(e, turn_id='g1')
+    assert restarts == [True]
+    e.clock.advance(300)
+    e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 500))  # still stalled, same last tick
+    goal_turn(e, turn_id='g2')
+    assert restarts == [True]                    # too soon to try again
+    e.clock.advance(301)
+    e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 800))
+    goal_turn(e, turn_id='g3')
+    assert restarts == [True, True]
