@@ -560,6 +560,9 @@ class Intake:
     def count(self,key,mid,platform='',source=None):
         self.human(key,platform,source,keys_for(key,mid) if mid else None)
 
+    def _nonhuman(self,key,mid):
+        return bool(mid) and any(self.engine.store.get_meta('nonhuman:'+d) for d in keys_for(key,mid))
+
     def _count_origins(self,key,text,turn_id,fp,ordinal=1,platform=''):
         for mid in origin_ids(text):
             if mid: self.count(key,mid,platform)
@@ -609,8 +612,10 @@ class Intake:
         text=getattr(event,'text','') or ''
         if getattr(event,'_heartbeat_session_id',None): return None
         self.close_private(event,gateway)
-        if pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES): return None
         source=getattr(event,'source',None)
+        is_bot=bool(getattr(source,'is_bot',False))
+        # A bot's message is recorded as nonhuman whatever its text says (#384).
+        if not is_bot and (pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES)): return None
         platform=getattr(getattr(source,'platform',None),'value','')
         chat_id=str(getattr(source,'chat_id','') or '')
         key=''
@@ -626,8 +631,10 @@ class Intake:
         mid=getattr(event,'message_id','')
         # SessionSource.to_dict() drops is_bot; preserve the real event verdict
         # for the later admission/human branch, never inspect an absent dict key.
-        if getattr(source,'is_bot',False):
-            if mid and key: self.engine.store.set_meta(f'nonhuman:{key}:{mid}','1')
+        if is_bot:
+            # Under both ids the gateway may give, raw and hashed, as an ORIGIN header may name either (#384).
+            for i in {str(i) for i in (mid,getattr(source,'message_id',None)) if i not in (None,'')} if key else ():
+                for d in keys_for(key,i): self.engine.store.set_meta('nonhuman:'+d,'1')
             return None
         authorized=getattr(gateway,'_is_user_authorized_for_source',None)
         if authorized and not authorized(source): return None
@@ -1033,6 +1040,8 @@ class Intake:
                 if adopt and state.unadopted[bfp]>held[bfp]:
                     state.unadopted[bfp]-=1
                     continue
+                # A bot's steer is not the owner replying, so it neither counts nor folds (#384).
+                if self._nonhuman(key,mid): continue
                 if mid: self.count(key,mid,platform)
                 else: self.human(key,platform,dedupe=dedupe(i))
                 count+=1
@@ -1125,7 +1134,8 @@ class Intake:
             state.unadopted.update(fps)
             state.tracked[id(row)]=(row,fps,fp)
             state.occupancy[fp]=current[fp]
-            new_count+=1
+            ids=list(origin_ids(text))
+            new_count+=not (ids and all(self._nonhuman(key,i) for i in ids))
         f=self.flights.get(session_id)
         if new_count and f and f.turn_id==turn_id: mark_fold(f)
         return None
