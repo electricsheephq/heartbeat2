@@ -398,8 +398,10 @@ class Intake:
                 while len(self.agent_children)>4096: self.agent_children.pop(next(iter(self.agent_children)))
         return None
 
-    def subagent_stopped(self,child_session_id=''):
-        if not child_session_id: return
+    def subagent_stopped(self,child_session_id='',child_status=''):
+        # Only a completed delegate has surely ended: an interrupted parent reports its pending workers stopped while
+        # they may still run. Others stay until the bound.
+        if not child_session_id or child_status!='completed': return
         with self.engine.store.thread_lock:
             self.agent_turn(child_session_id)  # Follows the delegate's own compression to its current id.
             self.agent_children.pop(child_session_id,None)
@@ -1426,7 +1428,7 @@ class Intake:
 
     @fail_open
     def event(self,kind,session_id='',parent_session_id='',dedupe_extra='',**kwargs):
-        if kind=='subagent_done': self.subagent_stopped(kwargs.get('child_session_id') or '')
+        if kind=='subagent_done': self.subagent_stopped(kwargs.get('child_session_id') or '',kwargs.get('child_status') or '')
         key=self._key()
         # Board events can be profile-wide; API/subagent events must resolve to
         # their actual parent session rather than a foreign ambient turn.

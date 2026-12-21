@@ -200,3 +200,16 @@ def test_a_running_delegate_is_kept_while_finished_ones_are_dropped(engine):
     assert engine.intake.agent_children == {'long': 'sid'}
     result = engine.tool.handle({'action': 'cancel', 'id': w.id}, session_id='long')
     assert result.get('error') == 'owner_item', result
+
+
+@pytest.mark.parametrize('status', ['interrupted', 'timeout', 'failed', ''])
+def test_a_delegate_reported_stopped_but_not_completed_keeps_its_status(engine, status):
+    # Review (Codex): an interrupted parent reports its pending workers stopped while they may still run.
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    agent_turn(engine, 'goal')
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='worker')
+    engine.intake.event('subagent_done', parent_session_id='sid', child_session_id='worker', child_status=status)
+    assert engine.intake.agent_children == {'worker': 'sid'}
+    result = engine.tool.handle({'action': 'cancel', 'id': w.id}, session_id='worker')
+    assert result.get('error') == 'owner_item', result
+    assert engine.store.get_wake(w.id).status == 'active'
