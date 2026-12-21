@@ -1,4 +1,6 @@
 """A turn Hermes starts itself never consumes or acknowledges the owner's held reports (#379)."""
+from types import SimpleNamespace
+
 import pytest
 
 from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX
@@ -43,3 +45,52 @@ def test_the_owners_own_turn_then_receives_them(engine):
     e.intake.on_session_end(session_id='sid', turn_id='back', completed=True)
     assert not e.store.held_reports(KEY)
     assert e.store.get_occurrence(o.wake_id, o.dedupe_key).held_reason == 'reported:quiet_hours'
+
+
+def bot_says(e, mid, text='Build finished.'):
+    source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), chat_type='dm', chat_id='unit',
+                             message_id=mid, is_bot=True)
+    e.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=mid, text=text))
+    return e.intake.pre_llm_call(session_id='sid', turn_id=mid, user_message=text, platform='telegram',
+                                 conversation_history=[{'role': 'user', 'content': text, 'platform_message_id': mid}])
+
+
+def test_a_bot_turn_after_a_goal_turn_leaves_held_reports_for_the_owner(engine):
+    e = engine
+    e.intake.gateway_platform_event(platform='telegram', event_type='reaction',
+                                    payload={'chat_id': 'unit', 'message_id': 'r1', 'emoji': 'ok'})
+    synthetic(e, GOAL)                                   # leaves the reaction's owner context in place
+    e.intake.on_session_end(session_id='sid', turn_id='goal', completed=True)
+    e.clock.advance(1)
+    _, o = held_turn(e)                                  # a wake's report is held after the goal turn
+    result = bot_says(e, 'bot1')
+    assert OWNER_HEADER not in (result or {}).get('context', '')
+    assert not e.store.get_meta('owner_report:sid')
+    e.intake.on_session_end(session_id='sid', turn_id='bot1', completed=True)
+    assert e.store.get_occurrence(o.wake_id, o.dedupe_key).held_reason == 'message_held:quiet_hours'
+    e.clock.advance(1)
+    admit(e, mid='back', text="I'm back.")
+    result = e.intake.pre_llm_call(session_id='sid', turn_id='back', user_message="I'm back.", platform='telegram',
+                                   conversation_history=[{'role': 'user', 'content': "I'm back.",
+                                                          'platform_message_id': 'back'}])
+    assert OWNER_HEADER in result['context'] and SUMMARY in result['context']
+    e.intake.on_session_end(session_id='sid', turn_id='back', completed=True)
+    assert e.store.get_occurrence(o.wake_id, o.dedupe_key).held_reason == 'reported:quiet_hours'
+
+
+def test_a_goal_turn_restarts_a_stalled_scheduler_and_the_owner_still_hears_of_it(engine):
+    e = engine
+    admit(e, mid='back', text="I'm back.")              # the owner's signal sets the chat's owner context
+    e.store.set_meta('last_tick_at', str(e.clock.now() - 200))
+    e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 200))
+    restarts = []
+    e.restart = lambda: restarts.append(True)
+    result = synthetic(e, GOAL)
+    assert restarts == [True]
+    assert 'stalled' not in (result or {}).get('context', '')
+    e.intake.on_session_end(session_id='sid', turn_id='goal', completed=True)
+    result = e.intake.pre_llm_call(session_id='sid', turn_id='back', user_message="I'm back.", platform='telegram',
+                                   conversation_history=[{'role': 'user', 'content': "I'm back.",
+                                                          'platform_message_id': 'back'}])
+    assert restarts == [True]
+    assert result['context'].count('scheduler was stalled') == 1
