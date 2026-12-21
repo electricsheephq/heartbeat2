@@ -175,3 +175,28 @@ def test_resuming_a_paused_babysit_wake(engine, kind, flag):
     else:
         assert result.get('error') == 'babysit_human_turn', result
         assert engine.store.get_wake(w.id).status == 'paused'
+
+
+def test_a_compressed_delegate_passes_its_status_to_its_own_delegate(engine):
+    # Review (Codex): an orchestrator delegate may compress, then delegate again.
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    agent_turn(engine, 'goal')
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='child')
+    engine.compression_tip = lambda sid: 'child2' if sid == 'child' else sid
+    engine.intake.subagent_start(parent_session_id='child2', child_session_id='grandchild')
+    result = engine.tool.handle({'action': 'cancel', 'id': w.id}, session_id='grandchild')
+    assert result.get('error') == 'owner_item', result
+    assert engine.store.get_wake(w.id).status == 'active'
+
+
+def test_a_running_delegate_is_kept_while_finished_ones_are_dropped(engine):
+    # Review (Codex): many later delegates must not push out one that is still running.
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    agent_turn(engine, 'goal')
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='long')
+    for n in range(300):
+        engine.intake.subagent_start(parent_session_id='sid', child_session_id=f'short{n}')
+        engine.intake.event('subagent_done', parent_session_id='sid', child_session_id=f'short{n}', child_status='completed')
+    assert engine.intake.agent_children == {'long': 'sid'}
+    result = engine.tool.handle({'action': 'cancel', 'id': w.id}, session_id='long')
+    assert result.get('error') == 'owner_item', result

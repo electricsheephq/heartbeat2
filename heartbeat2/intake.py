@@ -353,7 +353,7 @@ class Intake:
         # A reloaded gateway can be sharing the pre-span TurnState object.
         self.span_blocked_turns=vars(state).setdefault('span_blocked_turns', {})
         self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
-        self.agent_children=vars(state).setdefault('agent_children', {})  # Delegate of an agent turn -> its parent session.
+        self.agent_children=vars(state).setdefault('agent_children', {})  # Running delegate of an agent turn -> its parent session.
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
@@ -391,12 +391,18 @@ class Intake:
                 if key: flight=self.flight_for(parent_session_id,key)
             if flight is not None: self.children[child_session_id]=flight
             # A delegate of a turn Hermes started itself is no more the owner's than its parent, for its whole run (#375).
-            turn=self.turns.get(parent_session_id)
-            if flight is None and (turn and self.span_agent_turns.get(parent_session_id)==turn
-                                   or parent_session_id in self.agent_children):
+            # The parent may itself be such a delegate, under a compressed session id.
+            if flight is None and self.agent_turn(parent_session_id):
                 self.agent_children[child_session_id]=parent_session_id
-                while len(self.agent_children)>256: self.agent_children.pop(next(iter(self.agent_children)))
+                # subagent_stop drops a finished delegate; this bound only backstops hosts that never report one.
+                while len(self.agent_children)>4096: self.agent_children.pop(next(iter(self.agent_children)))
         return None
+
+    def subagent_stopped(self,child_session_id=''):
+        if not child_session_id: return
+        with self.engine.store.thread_lock:
+            self.agent_turn(child_session_id)  # Follows the delegate's own compression to its current id.
+            self.agent_children.pop(child_session_id,None)
 
     def agent_turn(self,sid):
         """A turn Hermes started itself (goal, heartbeat, notification), or a delegate of one (#375)."""
@@ -1420,6 +1426,7 @@ class Intake:
 
     @fail_open
     def event(self,kind,session_id='',parent_session_id='',dedupe_extra='',**kwargs):
+        if kind=='subagent_done': self.subagent_stopped(kwargs.get('child_session_id') or '')
         key=self._key()
         # Board events can be profile-wide; API/subagent events must resolve to
         # their actual parent session rather than a foreign ambient turn.
