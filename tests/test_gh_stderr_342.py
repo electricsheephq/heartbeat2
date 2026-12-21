@@ -111,3 +111,15 @@ def test_only_change_state_carries_the_mark_and_json_keeps_its_capacity(tmp_path
     result = check(wake(fire_on='json'), tmp_path)
     assert 'error' not in result and result['fire']
     assert len(json.dumps(result['state']).encode()) == probes.MAX_STATE
+
+
+def test_output_limit_preserves_value_error_when_killpg_raises_permission_error(tmp_path, monkeypatch):
+    """On macOS, killpg() can raise PermissionError on a just-exited process group (#370)."""
+    monkeypatch.setattr(probes, 'MAX_BODY', 64)
+    fake_gh(monkeypatch, 'x' * 40, stderr='y' * 40)
+
+    def raise_eperm(pgid, sig):
+        raise PermissionError(1, 'Operation not permitted')
+
+    monkeypatch.setattr(probes.os, 'killpg', raise_eperm)
+    assert check(wake(fire_on='success'), tmp_path).get('error') == 'ValueError'
