@@ -931,11 +931,12 @@ class Intake:
                 if at is None or e.clock.monotonic()-at>=600:
                     e.restart()
                     e.stall_restart=e.clock.monotonic()
-                if s.get_meta('stall_notice:'+key)!=last_tick:
+                # The replacement's own last_tick_at is not a new stall for an owner who was just told. A stall seen
+                # inside that hour is not stamped, so it is announced once the hour is over if it still lasts.
+                if (s.get_meta('stall_notice:'+key)!=last_tick
+                        and e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)>=3600):
                     s.set_meta('stall_notice:'+key,last_tick)
-                    # The replacement's own last_tick_at is not a new stall for an owner who was just told.
-                    if e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)>=3600:
-                        s.set_meta('stall_pending:'+key,'1')
+                    s.set_meta('stall_pending:'+key,'1')
             if not s.get_meta('human_context:'+key): return {'context':lines[0]} if lines else None
             # A turn Hermes starts itself (goal, heartbeat, notification) or a known bot's turn is not the owner's reply:
             # it leaves the owner's context, held reports included, for the owner's own turn (#379).

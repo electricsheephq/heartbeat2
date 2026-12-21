@@ -184,3 +184,18 @@ def test_a_folded_chat_that_was_told_is_not_told_again_at_its_root(engine, root_
     goal_turn(e, sid='root-sid')
     assert restarts == [True]
     assert not e.store.get_meta('stall_pending:' + root)
+
+
+def test_a_second_stall_inside_the_quiet_hour_is_announced_once_the_hour_is_over(engine):
+    # Review: a stall seen while the owner was just told must not be stamped as told, or it is never announced.
+    e = engine
+    stall(e)
+    assert STALLED in owner_turn(e, mid='m1')                # first stall, shown
+    e.clock.advance(900)
+    e.store.set_meta('last_tick_at', str(e.clock.now() - 200))       # a second stall, new frozen tick
+    e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 200))
+    assert STALLED not in owner_turn(e, mid='m2')            # inside the hour: not announced again
+    e.clock.advance(3000)                                    # past the hour; the same stall still lasts
+    e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 3200))
+    goal_turn(e, turn_id='g-late')
+    assert STALLED in owner_turn(e, mid='m3')
