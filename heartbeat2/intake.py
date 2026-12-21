@@ -873,7 +873,9 @@ class Intake:
                 from .notifier import rearm_failed_wake
                 if title:=rearm_failed_wake(e,key,session_id):
                     lines.append(f"HeartBeat re-queued '{title}'; it runs as its own turn next, so only acknowledge.")
-            if not s.get_meta('human_context:'+key): return {'context':lines[0]} if lines else None
+            # A turn Hermes starts itself (goal, heartbeat, notification) is not the owner's reply: it leaves the owner's
+            # context, held reports included, for the owner's own turn (#379).
+            if agent_turn or not s.get_meta('human_context:'+key): return {'context':lines[0]} if lines else None
             s.set_meta('human_context:'+key,'')
             from .desk import held_report_lines
             owner_session=s.get_session(key)
