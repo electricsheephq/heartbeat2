@@ -894,7 +894,7 @@ class Intake:
             if not s.get_meta('human_context:'+key): return {'context':lines[0]} if lines else None
             # A turn Hermes starts itself (goal, heartbeat, notification) or a known bot's turn is not the owner's reply:
             # it leaves the owner's context, held reports included, for the owner's own turn (#379).
-            if agent_turn or (last_user and mid and any(s.get_meta('nonhuman:'+d) for d in keys_for(key,mid))):
+            if agent_turn or bot_turn:
                 # Stall recovery still runs here; its notice waits for the owner's turn.
                 last_tick=s.get_meta('last_tick_at') or 'before_first_tick'
                 if e.needs_restart() and s.get_meta('stall_notice:'+key)!=last_tick:

@@ -3,7 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX
+import json
+
+from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX, ORIGIN
 from test_engine import KEY, admit, engine
 from test_v037 import OWNER_HEADER, SUMMARY, held_turn
 
@@ -47,15 +49,21 @@ def test_the_owners_own_turn_then_receives_them(engine):
     assert e.store.get_occurrence(o.wake_id, o.dedupe_key).held_reason == 'reported:quiet_hours'
 
 
-def bot_says(e, mid, text='Build finished.'):
+def bot_says(e, mid, text='Build finished.', origin_only=False):
     source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), chat_type='dm', chat_id='unit',
                              message_id=mid, is_bot=True)
     e.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=mid, text=text))
-    return e.intake.pre_llm_call(session_id='sid', turn_id=mid, user_message=text, platform='telegram',
-                                 conversation_history=[{'role': 'user', 'content': text, 'platform_message_id': mid}])
+    if origin_only:  # A steer row that names the bot's message only in its ORIGIN header (#380).
+        content = ORIGIN + '\n' + json.dumps({'platform': 'telegram', 'chat_id': 'unit', 'message_id': mid}) + '\n' + text
+        row = {'role': 'user', 'content': content}
+    else:
+        content, row = text, {'role': 'user', 'content': text, 'platform_message_id': mid}
+    return e.intake.pre_llm_call(session_id='sid', turn_id=mid, user_message=content, platform='telegram',
+                                 conversation_history=[row])
 
 
-def test_a_bot_turn_after_a_goal_turn_leaves_held_reports_for_the_owner(engine):
+@pytest.mark.parametrize('origin_only', [False, True], ids=['row_id', 'origin_only'])
+def test_a_bot_turn_after_a_goal_turn_leaves_held_reports_for_the_owner(engine, origin_only):
     e = engine
     e.intake.gateway_platform_event(platform='telegram', event_type='reaction',
                                     payload={'chat_id': 'unit', 'message_id': 'r1', 'emoji': 'ok'})
@@ -63,7 +71,7 @@ def test_a_bot_turn_after_a_goal_turn_leaves_held_reports_for_the_owner(engine):
     e.intake.on_session_end(session_id='sid', turn_id='goal', completed=True)
     e.clock.advance(1)
     _, o = held_turn(e)                                  # a wake's report is held after the goal turn
-    result = bot_says(e, 'bot1')
+    result = bot_says(e, 'bot1', origin_only=origin_only)
     assert OWNER_HEADER not in (result or {}).get('context', '')
     assert not e.store.get_meta('owner_report:sid')
     e.intake.on_session_end(session_id='sid', turn_id='bot1', completed=True)
