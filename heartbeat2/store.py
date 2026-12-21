@@ -1250,7 +1250,8 @@ class Store:
         def pair(prefix):
             return self.get_meta(prefix+root), self.get_meta(prefix+key)
 
-        for prefix in ('human_context:', 'stop_hint_chat:', 'pending_human:key:', 'own_time_off:', 'own_time_on:', 'stall_pending:'):
+        for prefix in ('human_context:', 'stop_hint_chat:', 'pending_human:key:', 'own_time_off:', 'own_time_on:', 'stall_notice:',
+                       'stall_pending:', 'stall_shown:'):
             before, child = pair(prefix)
             if not before and child: self.set_meta(prefix+root,child)
         private_flags = pair('private_chat:')
@@ -1291,7 +1292,7 @@ class Store:
                                         for field in ('cost_microusd','unpriced_calls')}))
             self.connection.execute("DELETE FROM meta WHERE key=?", (name,))
         prefixes = ('human_context:', 'switched_notice:', 'notice:', 'stop_hint_chat:', 'quiet:',
-                    'own_time_off:', 'own_time_on:', 'stall_notice:', 'stall_pending:', 'pending_human:key:',
+                    'own_time_off:', 'own_time_on:', 'stall_notice:', 'stall_pending:', 'stall_shown:', 'pending_human:key:',
                     'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
         self.connection.executemany("DELETE FROM meta WHERE key=?", ((prefix+key,) for prefix in prefixes))
         nonhuman = 'nonhuman:'+key+':'

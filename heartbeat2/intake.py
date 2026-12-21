@@ -924,15 +924,18 @@ class Intake:
                 # The scheduler is the profile's, so any turn restarts it, once per stall (#385). Each chat that sees
                 # the stall keeps a flag for its owner's turn, which a full notice queue can't evict.
                 last_tick=s.get_meta('last_tick_at') or 'before_first_tick'
-                # Stalls and restarts belong to this process, so the once-per-stall limit is kept here, not in the shared
-                # database. A restart whose thread still has not ticked 10 minutes later is tried again.
-                tick,at=getattr(e,'stall_restart',('',0.0))
-                if tick!=last_tick or e.clock.now()-at>=600:
+                # Stalls and restarts belong to this process, so the restart limit is kept here, not in the shared
+                # database. It is time alone: a replacement writes last_tick_at when its first tick starts, before that tick
+                # completes. A restart whose thread still has not ticked 10 minutes later is tried again.
+                at=getattr(e,'stall_restart',None)
+                if at is None or e.clock.monotonic()-at>=600:
                     e.restart()
-                    e.stall_restart=(last_tick,e.clock.now())
+                    e.stall_restart=e.clock.monotonic()
                 if s.get_meta('stall_notice:'+key)!=last_tick:
                     s.set_meta('stall_notice:'+key,last_tick)
-                    s.set_meta('stall_pending:'+key,'1')
+                    # The replacement's own last_tick_at is not a new stall for an owner who was just told.
+                    if e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)>=3600:
+                        s.set_meta('stall_pending:'+key,'1')
             if not s.get_meta('human_context:'+key): return {'context':lines[0]} if lines else None
             # A turn Hermes starts itself (goal, heartbeat, notification) or a known bot's turn is not the owner's reply:
             # it leaves the owner's context, held reports included, for the owner's own turn (#379).
@@ -957,10 +960,13 @@ class Intake:
             notices=json.loads(s.get_meta('notice:'+key) or '[]')
             # STALLED in the queue is from an older version; the poller's late notice says the same thing (#385).
             stall_notice = bool(s.get_meta('stall_pending:'+key)) or STALLED in notices
+            # The restarted thread queues LATE for wakes the stall delayed; within the hour after STALLED, it is the same news.
+            quiet=stall_notice or e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)<3600
             if stall_notice:
                 lines.append(STALLED)
                 s.set_meta('stall_pending:'+key,'')
-            lines+=[n for n in notices if not (stall_notice and n in (STALLED,LATE))]
+                s.set_meta('stall_shown:'+key,str(e.clock.now()))
+            lines+=[n for n in notices if not (quiet and n in (STALLED,LATE))]
             if notices: s.set_meta('notice:'+key,'[]')
             wakes=s.list_wakes(key)
             armed=sum(w.status=='active' for w in wakes); proposed=sum(w.status=='proposed' for w in wakes)

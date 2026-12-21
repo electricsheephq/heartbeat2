@@ -127,3 +127,60 @@ def test_the_restart_limit_belongs_to_the_process_not_the_shared_database(engine
     del e.stall_restart  # another process: its own limit, same database
     goal_turn(e, turn_id='g2')
     assert restarts == [True, True]
+
+
+def test_a_turn_during_the_replacements_first_tick_does_not_restart_it(engine):
+    # Review: the replacement writes last_tick_at when its first tick starts; until that tick completes, needs_restart()
+    # still holds. A turn in that window must neither restart the healthy replacement nor tell the owner again.
+    e = engine
+    restarts = stall(e)
+    assert owner_turn(e, mid='h1', text='hello').count(STALLED) == 1
+    assert restarts == [True]
+    e.clock.advance(30)
+    e.store.set_meta('last_tick_at', str(e.clock.now()))   # the replacement's tick has started, not completed
+    assert e.needs_restart()
+    goal_turn(e, turn_id='g1')
+    assert restarts == [True]
+    assert 'stalled' not in owner_turn(e, mid='h2', text='hello again')
+    assert restarts == [True]
+
+
+def healthy(e):
+    e.store.set_meta('last_tick_at', str(e.clock.now() - 5))
+    e.store.set_meta('last_tick_monotonic', str(e.clock.monotonic() - 5))
+
+
+def test_the_pollers_late_notice_after_the_stall_line_is_not_shown_again_within_the_hour(engine):
+    # Review: the restarted thread finds its wakes late and queues LATE after the owner already saw STALLED.
+    e = engine
+    stall(e)
+    assert owner_turn(e, mid='h1', text='hello').count(STALLED) == 1
+    healthy(e)
+    e.notice(KEY, POLLER_LATE)
+    context = owner_turn(e, mid='h2', text='hello again')
+    assert 'stalled' not in context and POLLER_LATE not in context
+    e.clock.advance(3601)
+    healthy(e)
+    e.notice(KEY, POLLER_LATE)
+    assert POLLER_LATE in owner_turn(e, mid='h3', text='an hour later')
+
+
+@pytest.mark.parametrize('root_stamp', [False, True], ids=['root_unstamped', 'root_stamped_by_an_older_stall'])
+def test_a_folded_chat_that_was_told_is_not_told_again_at_its_root(engine, root_stamp):
+    # Review: a compaction fold must carry the child's dedup stamps, or the root repeats the notice during the same stall.
+    e = engine
+    restarts = stall(e)
+    root, child = 'agent:desktop:dm:root', 'agent:desktop:dm:child'
+    for key, sid in ((root, 'root-sid'), (child, 'child-sid')):
+        e.store.upsert_session(Session(key, 'desktop', 'dm', key.rsplit(':', 1)[1], sid, e.clock.now(),
+                                       e.clock.now(), 'episode'))
+    if root_stamp:
+        e.store.set_meta('stall_notice:' + root, str(e.clock.now() - 90000))
+    last_tick = e.store.get_meta('last_tick_at')
+    e.store.set_meta('stall_notice:' + child, last_tick)         # the child saw this stall
+    e.store.set_meta('stall_shown:' + child, str(e.clock.now()))  # and its owner was told
+    assert e.store.fold_chat(root, [child]) == {child}
+    e.tool.session_key_fn = lambda: root
+    goal_turn(e, sid='root-sid')
+    assert restarts == [True]
+    assert not e.store.get_meta('stall_pending:' + root)
