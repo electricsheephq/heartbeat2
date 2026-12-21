@@ -402,7 +402,14 @@ class Intake:
         """A turn Hermes started itself (goal, heartbeat, notification), or a delegate of one (#375)."""
         turn=self.turns.get(sid)
         if turn: return self.span_agent_turns.get(sid)==turn
-        return sid in self.agent_children
+        if sid in self.agent_children: return True
+        # Follow a delegate's own compression to its new session id, as _child does.
+        if sid and self.agent_children and sid not in self.bindings and sid not in self.flights:
+            for old in list(self.agent_children):
+                if self.engine.compression_tip(old)!=sid: continue
+                self.agent_children[sid]=self.agent_children.pop(old)
+                return True
+        return False
 
     def _drop_children(self,flight):
         """Forget the delegates of one ended flight, in place, so another parent's new delegate is never lost."""

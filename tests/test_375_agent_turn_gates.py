@@ -149,3 +149,14 @@ def test_a_delegate_of_an_agent_turn_stays_one_after_the_parent_moves_on(engine)
     owner_turn(engine)  # The parent reaches the owner's own turn while its delegate still runs.
     result = engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'Check something else.'}, session_id='child')
     assert result.get('error') == 'owner_item', result
+
+
+def test_a_delegate_of_an_agent_turn_stays_one_after_compressing(engine):
+    # Review: a long delegate can compress its own context to a new session id.
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    agent_turn(engine, 'goal')
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='child')
+    engine.compression_tip = lambda sid: 'child2' if sid == 'child' else sid
+    result = engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'Check something else.'}, session_id='child2')
+    assert result.get('error') == 'owner_item', result
+    assert engine.intake.agent_children == {'child2': 'sid'}
