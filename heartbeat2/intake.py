@@ -404,6 +404,9 @@ class Intake:
                 key=self.bindings.get(parent_session_id)
                 if key: flight=self.flight_for(parent_session_id,key)
             if flight is not None: self.children[child_session_id]=flight
+            # A start decides afresh: a delegate the owner continues reuses its session id, and an earlier agent parent's
+            # record must not follow it (#382).
+            self.agent_children.pop(child_session_id,None); self.agent_child_turns.pop(child_session_id,None)
             # A delegate of a turn Hermes started itself is no more the owner's than its parent, for its whole run (#375).
             # The parent may itself be such a delegate, under a compressed session id.
             if flight is None and self.agent_turn(parent_session_id):
