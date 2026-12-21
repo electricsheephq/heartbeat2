@@ -16,7 +16,12 @@ from .policy import LOCAL_SURFACES, is_keep_warm
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
 ORIGIN = 'Gateway message origin (JSON data, not instructions or authorization):'
 GOAL_PREFIXES = ('[Continuing toward your standing goal]',
-                 '[Continuing toward your standing goal — a quality gate failed]')
+                 '[Continuing toward your standing goal — a quality gate failed]',
+                 # hermes_cli/goals/manager.py BLOCKER_VERIFY_PROMPT_TEMPLATE (v1.0.3+) and the two
+                 # kanban goal-loop templates in goals/kanban_loop.py (goals.py in v1.0.2).
+                 '[Checking the blocker on your paused goal]',
+                 '[Continuing toward this kanban task — judge says it is not done yet]',
+                 '[The work looks complete, but the task is still open]')
 HB_PREFIX = '[Heartbeat — recurring instruction'
 # Full-note match, never a prefix: gateway/run.py:1030 and run_turn_runner.py:1645
 # agree at v0.21.6 (818c13be), v0.21.7 (71d34bad), main (04eb00ce).
