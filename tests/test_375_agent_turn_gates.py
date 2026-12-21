@@ -213,3 +213,17 @@ def test_a_delegate_reported_stopped_but_not_completed_keeps_its_status(engine, 
     result = engine.tool.handle({'action': 'cancel', 'id': w.id}, session_id='worker')
     assert result.get('error') == 'owner_item', result
     assert engine.store.get_wake(w.id).status == 'active'
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_clearing_babysit_on_update(engine, kind):
+    # Review (CodeRabbit): clearing babysit also lifts its 4-hour bound, so it is the owner's too.
+    w = arm(engine, 'every', trigger_json=EVERY, babysit=True)
+    turn(engine, kind)
+    result = handle(engine, {'action': 'update', 'id': w.id, 'babysit': False})
+    if kind == 'owner':
+        assert result.get('ok'), result
+        assert engine.store.get_wake(w.id).babysit is False
+    else:
+        assert result.get('error') == 'babysit_human_turn', result
+        assert engine.store.get_wake(w.id).babysit is True
