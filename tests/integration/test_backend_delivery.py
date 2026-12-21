@@ -421,6 +421,12 @@ def test_tui_probe_observes_real_hermes_queue_and_drain(hosts, monkeypatch, capl
     pytest.importorskip('tui_gateway')
     from tui_gateway import server
     from heartbeat2.tui_probe import queued_or_inflight
+    try:
+        from tui_gateway import session_auto_continue
+    except ImportError:
+        session_auto_continue = None
+    # Hermes v1.0.7 drains every queued prompt as one turn (_ac_claim_batch); before it, an image prompt ran alone.
+    batched_drain = hasattr(session_auto_continue, '_ac_claim_batch')
 
     _, backend = hosts
     wid = arm_backend_wake(backend, monkeypatch)
@@ -512,7 +518,7 @@ def test_tui_probe_observes_real_hermes_queue_and_drain(hosts, monkeypatch, capl
     session['agent'] = SimpleNamespace()
     monkeypatch.setattr(server, '_start_session_work', start_hook)
     assert server._drain_queued_prompt('fixture', sid, session)
-    if queued_first == 'image':
+    if queued_first == 'image' and not batched_drain:
         assert started == []
         assert server._drain_queued_prompt('fixture', sid, session)
     assert started == ['started']
