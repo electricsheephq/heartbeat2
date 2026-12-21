@@ -367,6 +367,7 @@ class Intake:
         self.span_blocked_turns=vars(state).setdefault('span_blocked_turns', {})
         self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
         self.agent_children=vars(state).setdefault('agent_children', {})  # Running delegate of an agent turn -> its parent session.
+        self.agent_child_turns=vars(state).setdefault('agent_child_turns', {})  # The same delegate -> the root agent turn id.
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
@@ -407,8 +408,13 @@ class Intake:
             # The parent may itself be such a delegate, under a compressed session id.
             if flight is None and self.agent_turn(parent_session_id):
                 self.agent_children[child_session_id]=parent_session_id
+                # Recorded now: the delegate keeps charging this turn's limits after its parent moves on (#382).
+                root=self.agent_turn_id(parent_session_id)
+                if root: self.agent_child_turns[child_session_id]=root
                 # subagent_stop drops a finished delegate; this bound only backstops hosts that never report one.
-                while len(self.agent_children)>4096: self.agent_children.pop(next(iter(self.agent_children)))
+                while len(self.agent_children)>4096:
+                    old=next(iter(self.agent_children))
+                    self.agent_children.pop(old); self.agent_child_turns.pop(old,None)
         return None
 
     def subagent_stopped(self,child_session_id='',child_status=''):
@@ -418,6 +424,7 @@ class Intake:
         with self.engine.store.thread_lock:
             self.agent_turn(child_session_id)  # Follows the delegate's own compression to its current id.
             self.agent_children.pop(child_session_id,None)
+            self.agent_child_turns.pop(child_session_id,None)
 
     def agent_turn(self,sid):
         """A turn Hermes started itself (goal, heartbeat, notification), or a delegate of one (#375)."""
@@ -429,8 +436,14 @@ class Intake:
             for old in list(self.agent_children):
                 if self.engine.compression_tip(old)!=sid: continue
                 self.agent_children[sid]=self.agent_children.pop(old)
+                if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns.pop(old)
                 return True
         return False
+
+    def agent_turn_id(self,sid):
+        """The agent turn whose per-turn limits sid creates under: its own, or the one its delegate chain started in (#382)."""
+        if not self.agent_turn(sid): return ''  # Also follows a delegate's compression.
+        return self.turns.get(sid) or self.agent_child_turns.get(sid,'')
 
     def _drop_children(self,flight):
         """Forget the delegates of one ended flight, in place, so another parent's new delegate is never lost."""

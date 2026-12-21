@@ -395,9 +395,11 @@ class Tool:
                     parent = e.store.get_wake(retained.wake_id) if retained else None
                     child_key = e.child_key(retained) if retained else ''
                     # A turn Hermes starts itself creates under a wake turn's per-turn child limit and role-budget cap; with no
-                    # parent wake there is no rearm chain (#382).
+                    # parent wake there is no rearm chain (#382). The limit is the root turn's, shared by its delegates and kept
+                    # across compression, which moves the turn id unchanged.
                     if agent_turn and not child_key:
-                        child_key = f"children:agent:{session_id}:{e.intake.turns.get(session_id) or ''}"
+                        root = e.intake.agent_turn_id(session_id)
+                        child_key = f"children:agent:{root}" if root else f"children:agent:{session_id}:{e.intake.turns.get(session_id) or ''}"
                     if args.get('role') and (args.get('trigger') or {}).get('kind') not in RECURRING_KINDS:
                         return {'error':'role_needs_recurring'}
                     parent_role = bool(parent and (parent.role or parent.trigger_json.get('own_time')))
