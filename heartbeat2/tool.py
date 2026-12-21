@@ -242,8 +242,10 @@ class Tool:
     def owner_turn_evidence(self, session_id, created_in):
         # Keyed on the turn's provenance, not the live flight: a wake turn stays one after its occurrence is stopped (#144).
         e = self.engine
+        # A turn Hermes started itself (a goal, heartbeat or internal turn) never counts, even when an owner message
+        # queued before it marked the chat as seen (#373); open_span already applies the same exclusion.
         return (created_in == 'human_turn' and bool(session_id) and bool(turn := e.intake.turns.get(session_id))
-                and e.intake.owner_turns.get(session_id) == turn)
+                and e.intake.owner_turns.get(session_id) == turn and e.intake.span_agent_turns.get(session_id) != turn)
 
     def open_span(self, args, session, session_id, flight, owner_evidence):
         e = self.engine
