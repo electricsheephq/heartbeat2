@@ -21,7 +21,10 @@ GOAL_PREFIXES = ('[Continuing toward your standing goal]',
                  # kanban goal-loop templates in goals/kanban_loop.py (goals.py in v1.0.2).
                  '[Checking the blocker on your paused goal]',
                  '[Continuing toward this kanban task — judge says it is not done yet]',
-                 '[The work looks complete, but the task is still open]')
+                 '[The work looks complete, but the task is still open]',
+                 # hermes_cli/loops.py WAKEUP_PROMPT_TEMPLATE(_WITH_UNTIL) (v0.23.5+): Desktop and TUI send a /loop tick
+                 # with no display kind, so only its text says Hermes started it (#392).
+                 '[/loop wakeup #')
 HB_PREFIX = '[Heartbeat — recurring instruction'
 # Full-note match, never a prefix: gateway/run.py:1030 and run_turn_runner.py:1645
 # agree at v0.21.6 (818c13be), v0.21.7 (71d34bad), main (04eb00ce).

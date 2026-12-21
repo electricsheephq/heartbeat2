@@ -12,6 +12,9 @@ NOTICE = 'Background task finished: the export is ready.'
 def agent_turn(e, kind):
     prompt = {'goal': GOAL_PREFIXES[0] + '\nGoal: send the invoice',
               'heartbeat': HB_PREFIX + ', fires every 30m]\nCheck the inbox.',
+              # Hermes hermes_cli/loops.py WAKEUP_PROMPT_TEMPLATE, sent by Desktop and the TUI with no display kind (#392).
+              'loop': '[/loop wakeup #3, every 10m]\nRecurring task: check the deploy\n\nThis is an automatic wakeup '
+                      'from the /loop the user set.',
               'display_kind': NOTICE}[kind]
     row = {'role': 'user', 'content': prompt, **({'display_kind': 'internal_notification'} if kind == 'display_kind' else {})}
     e.intake.pre_llm_call(session_id='sid', turn_id=kind, user_message=prompt,
@@ -31,7 +34,7 @@ def handle(e, args):
     return e.tool.handle(args, session_id='sid')
 
 
-AGENT = ['goal', 'heartbeat', 'display_kind']
+AGENT = ['goal', 'heartbeat', 'loop', 'display_kind']
 TURNS = AGENT + ['owner']
 
 
