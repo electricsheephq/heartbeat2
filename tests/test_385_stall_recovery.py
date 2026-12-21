@@ -233,3 +233,21 @@ def test_a_fold_keeps_the_newer_stall_stamps(engine):
     e.store.upsert_session(Session(child, 'desktop', 'dm', 'child', 'child-sid', now, now, 'episode'))
     e.store.fold_chat(root, [child])
     assert e.store.get_meta('stall_shown:' + root) == str(now)
+
+
+def test_a_fold_that_joins_a_pending_notice_with_a_shown_one_tells_the_owner_once(engine):
+    # Review (CodeRabbit, Codex): the child's pending flag survives the fold beside the root's recent display record.
+    e = engine
+    stall(e)
+    root, child = 'agent:desktop:dm:root', 'agent:desktop:dm:child'
+    for key, sid in ((root, 'root-sid'), (child, 'child-sid')):
+        e.store.upsert_session(Session(key, 'desktop', 'dm', key.rsplit(':', 1)[1], sid, e.clock.now(),
+                                       e.clock.now(), 'episode'))
+    last_tick = e.store.get_meta('last_tick_at')
+    e.store.set_meta('stall_notice:' + child, last_tick); e.store.set_meta('stall_pending:' + child, '1')
+    e.store.set_meta('stall_notice:' + root, last_tick); e.store.set_meta('stall_shown:' + root, str(e.clock.now()))
+    assert e.store.fold_chat(root, [child]) == {child}
+    assert e.store.get_meta('stall_pending:' + root) == '1'  # the fold keeps the flag
+    in_chat(e, root, 'sid')
+    assert STALLED not in owner_turn(e, mid='after-fold')  # but the owner was already told of this stall
+    assert not e.store.get_meta('stall_pending:' + root)

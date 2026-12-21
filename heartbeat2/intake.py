@@ -1005,7 +1005,12 @@ class Intake:
             # STALLED in the queue is from an older version; the poller's late notice says the same thing (#385).
             stall_notice = bool(s.get_meta('stall_pending:'+key)) or STALLED in notices
             # The restarted thread queues LATE for wakes the stall delayed; within the hour after STALLED, it is the same news.
-            quiet=stall_notice or e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)<3600
+            shown_recently=e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)<3600
+            quiet=stall_notice or shown_recently
+            # A fold can join a chat's pending notice with one that already showed it: the hour guard holds here too.
+            if stall_notice and shown_recently:
+                stall_notice=False
+                s.set_meta('stall_pending:'+key,'')
             if stall_notice:
                 lines.append(STALLED)
                 s.set_meta('stall_pending:'+key,'')
