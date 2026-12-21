@@ -10,7 +10,9 @@ ROLE = {'action': 'create', 'note': 'Keep the notes tidy.', 'role': True, 'title
 
 
 PROMPTS = {'goal': gates.GOAL_PREFIXES[0] + '\nGoal: send the invoice',
-           'heartbeat': gates.HB_PREFIX + ', fires every 30m]\nCheck the inbox.', 'display_kind': gates.NOTICE}
+           'heartbeat': gates.HB_PREFIX + ', fires every 30m]\nCheck the inbox.', 'display_kind': gates.NOTICE,
+           'loop': '[/loop wakeup #3, every 10m]\nRecurring task: check the deploy',
+           'process': '[IMPORTANT: Background process proc_1 exited (exit code 0).\nCommand: make build]'}
 
 
 def create(e, n):
