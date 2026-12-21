@@ -1,0 +1,128 @@
+"""A turn Hermes starts itself is not the owner's turn: the owner-only gates refuse it (#375)."""
+import pytest
+
+from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX
+from test_engine import engine, KEY, arm
+from test_v0113 import owner_turn
+
+EVERY = {'kind': 'every', 'every': '2h'}
+NOTICE = 'Background task finished: the export is ready.'
+
+
+def agent_turn(e, kind):
+    prompt = {'goal': GOAL_PREFIXES[0] + '\nGoal: send the invoice',
+              'heartbeat': HB_PREFIX + ', fires every 30m]\nCheck the inbox.',
+              'display_kind': NOTICE}[kind]
+    row = {'role': 'user', 'content': prompt, **({'display_kind': 'internal_notification'} if kind == 'display_kind' else {})}
+    e.intake.pre_llm_call(session_id='sid', turn_id=kind, user_message=prompt,
+                          conversation_history=[row], platform='telegram')
+    assert e.intake.span_agent_turns.get('sid') == e.intake.turns.get('sid') == kind
+
+
+def turn(e, kind):
+    if kind == 'owner':
+        owner_turn(e)
+        assert e.intake.span_agent_turns.get('sid') is None
+    else:
+        agent_turn(e, kind)
+
+
+def handle(e, args):
+    return e.tool.handle(args, session_id='sid')
+
+
+AGENT = ['goal', 'heartbeat', 'display_kind']
+TURNS = AGENT + ['owner']
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_update_of_an_owner_created_wake(engine, kind):
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    turn(engine, kind)
+    result = handle(engine, {'action': 'update', 'id': w.id, 'note': 'Check something else.'})
+    if kind == 'owner':
+        assert result.get('ok'), result
+        assert engine.store.get_wake(w.id).note == 'Check something else.'
+    else:
+        assert result.get('error') == 'owner_item', result
+        assert engine.store.get_wake(w.id).note == w.note
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_resume_of_a_governor_pause(engine, kind):
+    w = arm(engine, 'every', trigger_json=EVERY, status='paused', status_reason='governor:noop')
+    turn(engine, kind)
+    result = handle(engine, {'action': 'resume', 'id': w.id})
+    if kind == 'owner':
+        assert result.get('ok'), result
+        assert engine.store.get_wake(w.id).status == 'active'
+    else:
+        assert result.get('error') == 'needs_owner', result
+        assert engine.store.get_wake(w.id).status == 'paused'
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_resume_of_an_owner_pause(engine, kind):
+    w = arm(engine, 'every', trigger_json=EVERY, status='paused', status_reason='command')
+    turn(engine, kind)
+    result = handle(engine, {'action': 'resume', 'id': w.id})
+    if kind == 'owner':
+        assert result.get('ok'), result
+        assert engine.store.get_wake(w.id).status == 'active'
+    else:
+        assert result.get('error') == 'needs_owner', result
+        assert '/pulse resume' in result['detail'] and 'ask you' in result['detail']
+        assert engine.store.get_wake(w.id).status == 'paused'
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_setting_babysit_on_update(engine, kind):
+    w = arm(engine, 'every', trigger_json=EVERY)
+    turn(engine, kind)
+    result = handle(engine, {'action': 'update', 'id': w.id, 'babysit': True})
+    if kind == 'owner':
+        assert result.get('ok'), result
+        assert engine.store.get_wake(w.id).babysit is True
+    else:
+        assert result.get('error') == 'babysit_human_turn', result
+        assert engine.store.get_wake(w.id).babysit is False
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_creating_a_babysit_wake(engine, kind):
+    turn(engine, kind)
+    result = handle(engine, {'action': 'create', 'note': 'Watch the deploy.',
+                             'trigger': {'kind': 'every', 'every': '10m'}, 'babysit': True})
+    if kind == 'owner':
+        assert result.get('ok'), result
+        assert engine.store.get_wake(result['wake']['id']).babysit is True
+    else:
+        assert result.get('error') == 'babysit_human_turn', result
+        assert "owner's own turn" in result['detail']
+        assert engine.store.list_wakes(KEY) == []
+
+
+@pytest.mark.parametrize('kind', TURNS)
+def test_raising_a_role_budget(engine, kind):
+    w = arm(engine, 'self', role=True, title='Notes', budget_turns_per_day=2)
+    turn(engine, kind)
+    result = handle(engine, {'action': 'update', 'id': w.id, 'budget': {'turns_per_day': 5}})
+    assert result.get('ok'), result
+    if kind == 'owner':
+        assert 'budget.turns_per_day' not in result.get('clamped', {}), result
+        assert engine.store.get_wake(w.id).budget_turns_per_day == 5
+    else:
+        assert result['clamped']['budget.turns_per_day'] == '5 → 2 (agent turn cannot raise budget)', result
+        assert engine.store.get_wake(w.id).budget_turns_per_day == 2
+
+
+@pytest.mark.parametrize('kind', AGENT)
+def test_an_agent_turn_lowers_a_role_budget_and_stores_no_new_kind(engine, kind):
+    w = arm(engine, 'self', role=True, title='Notes', budget_turns_per_day=4)
+    turn(engine, kind)
+    result = handle(engine, {'action': 'update', 'id': w.id, 'budget': {'turns_per_day': 1}})
+    assert result.get('ok') and 'budget.turns_per_day' not in result.get('clamped', {}), result
+    assert engine.store.get_wake(w.id).budget_turns_per_day == 1
+    created = handle(engine, {'action': 'create', 'note': 'Check later.', 'trigger': {'kind': 'at', 'at': 'in 1h'}})
+    assert created.get('ok'), created
+    assert engine.store.get_wake(created['wake']['id']).created_in == 'human_turn'
