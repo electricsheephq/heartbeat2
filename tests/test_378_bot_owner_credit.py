@@ -91,3 +91,25 @@ def test_an_owner_row_the_dispatch_hook_never_saw_still_counts(engine):
     turn(engine, 'h9', 'owner-turn')  # no admit(): Hermes started the turn itself (#330)
     w, result = create(engine)
     assert flag(w) is True and 'owner_asked_ignored' not in result
+
+
+def test_an_owner_message_quoting_a_bots_origin_keeps_its_credit(engine):
+    # Review (Codex): the current message's own id decides, not what it quotes.
+    own(engine)
+    bot_message(engine, text=ASK)
+    admit(engine, mid='h1', text=ASK)
+    quoted = json.dumps({'platform': 'telegram', 'chat_id': 'unit', 'message_id': 'bot1'})
+    origin_turn(engine, 'h1', 'owner-turn', quoted)
+    w, result = create(engine)
+    assert flag(w) is True and 'owner_asked_ignored' not in result
+
+
+def test_a_bot_named_only_in_the_second_origin_field_is_still_a_bot(engine):
+    # Review (Codex): an ORIGIN header can carry both message_id and source_message_id.
+    own(engine)
+    bot_message(engine, text=ORIGIN + '\n' + ASK)
+    body = json.dumps({'platform': 'telegram', 'chat_id': 'unit', 'message_id': 'other', 'source_message_id': 'bot1'})
+    origin_turn(engine, None, 'bot-turn', body)
+    assert engine.tool.handle({'action': 'span'}, session_id='sid').get('error') == 'not_owner_turn'
+    w, result = create(engine)
+    assert flag(w) is False and result['owner_asked_ignored'] == 'not_owner_turn'

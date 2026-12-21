@@ -157,6 +157,18 @@ def origin_ids(text):
     for _,mid in origin_headers(text): yield mid
 
 
+def origin_sender_ids(text):
+    """Every message id an ORIGIN header names, in either field, for deciding who sent a row."""
+    for match in re.finditer(re.escape(ORIGIN)+r'\n(\{[^\n]*\})\n',text):
+        try:
+            data=json.loads(match[1])
+        except ValueError:
+            continue
+        if isinstance(data,dict):
+            for field in ('message_id','source_message_id'):
+                if data.get(field): yield str(data[field])
+
+
 def row_text(content, kinds=('text',)):
     if isinstance(content,str): return content
     if isinstance(content,list):
@@ -671,8 +683,8 @@ class Intake:
         mid=row.get('platform_message_id') if isinstance(row,dict) else None
         message_seen=bool(mid) and any(s.get_meta('human:'+d) for d in keys_for(key,mid))
         # A message the dispatch hook saw from a bot is never the owner's, whatever chat-wide evidence says (#378).
-        ids=[mid] if mid else []
-        if isinstance(row,dict): ids+=[i for i in origin_ids(owner_text(row.get('content',''))) if i]
+        # The row's own message id decides; quoted ORIGIN headers count only for a row without one.
+        ids=[mid] if mid else list(origin_sender_ids(owner_text(row.get('content','')))) if isinstance(row,dict) else []
         bot_turn=any(s.get_meta('nonhuman:'+d) for i in ids for d in keys_for(key,i))
         secret=s.get_meta('marker_secret')
         require_tag=identity.chat_type!='dm'
