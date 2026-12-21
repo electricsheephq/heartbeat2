@@ -22,7 +22,7 @@ GOAL_PREFIXES = ('[Continuing toward your standing goal]',
                  '[Checking the blocker on your paused goal]',
                  '[Continuing toward this kanban task — judge says it is not done yet]',
                  '[The work looks complete, but the task is still open]',
-                 # hermes_cli/loops.py WAKEUP_PROMPT_TEMPLATE(_WITH_UNTIL) (v0.23.5+): Desktop and TUI send a /loop tick
+                 # hermes_cli/loops.py WAKEUP_PROMPT_TEMPLATE(_WITH_UNTIL) (every supported pin): Desktop and TUI send a /loop tick
                  # with no display kind, so only its text says Hermes started it (#392).
                  '[/loop wakeup #',
                  # The same poller's single process notifications (agent/completion_notices/rendering.py

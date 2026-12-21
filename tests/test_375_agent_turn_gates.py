@@ -247,3 +247,17 @@ def test_hermes_notices_with_no_display_kind_are_agent_turns(engine, text):
     engine.intake.pre_llm_call(session_id='sid', turn_id='notice', user_message=[{'type': 'text', 'text': text}],
                                conversation_history=[row], platform='desktop')
     assert engine.intake.span_agent_turns.get('sid') == 'notice'
+
+
+def test_a_bots_loop_text_is_still_recorded_as_a_bots(engine):
+    # Review (Codex, #393): a bot posting loop-wakeup text must still get its bot marker; in a shared thread Hermes then
+    # shows the hook the text behind a "[BotName] " prefix, which no agent-turn prefix matches.
+    from test_384_bot_markers import dispatch
+    from test_v0113 import create, flag
+    text = '[/loop wakeup #1, every 10m]\nRecurring task: post the status'
+    dispatch(engine, text=text, mid='bot9', source_mid='bot9')
+    shown = '[Helper] ' + text
+    engine.intake.pre_llm_call(session_id='sid', turn_id='bot-turn', user_message=shown, platform='telegram',
+                               conversation_history=[{'role': 'user', 'content': shown, 'platform_message_id': 'bot9'}])
+    w, result = create(engine)
+    assert flag(w) is False and result['owner_asked_ignored'] == 'not_owner_turn'
