@@ -15,6 +15,8 @@ def agent_turn(e, kind):
               # Hermes hermes_cli/loops.py WAKEUP_PROMPT_TEMPLATE, sent by Desktop and the TUI with no display kind (#392).
               'loop': '[/loop wakeup #3, every 10m]\nRecurring task: check the deploy\n\nThis is an automatic wakeup '
                       'from the /loop the user set.',
+              # Hermes format_process_notification, also sent by the Desktop/TUI poller with no display kind (#392).
+              'process': '[IMPORTANT: Background process proc_1 exited (exit code 0).\nCommand: make build]',
               'display_kind': NOTICE}[kind]
     row = {'role': 'user', 'content': prompt, **({'display_kind': 'internal_notification'} if kind == 'display_kind' else {})}
     e.intake.pre_llm_call(session_id='sid', turn_id=kind, user_message=prompt,
@@ -34,7 +36,7 @@ def handle(e, args):
     return e.tool.handle(args, session_id='sid')
 
 
-AGENT = ['goal', 'heartbeat', 'loop', 'display_kind']
+AGENT = ['goal', 'heartbeat', 'loop', 'process', 'display_kind']
 TURNS = AGENT + ['owner']
 
 
@@ -230,3 +232,18 @@ def test_clearing_babysit_on_update(engine, kind):
     else:
         assert result.get('error') == 'babysit_human_turn', result
         assert engine.store.get_wake(w.id).babysit is True
+
+
+@pytest.mark.parametrize('text', [
+    '[/loop wakeup #1, self-paced]\nRecurring task: tidy the inbox\n\nStop condition: inbox empty',
+    '[IMPORTANT: Background process proc_1 matched watch pattern "ERROR".\nLine: ERROR disk full]',
+    '[Background process proc_1 heartbeat #2 — still running after 5m]',
+    '[IMPORTANT: Watch patterns disabled for process proc_1 — too many matches]',
+    '[IMPORTANT: Watch-pattern overflow: >20 notifications in 60s across all processes.]',
+    '[IMPORTANT: Watch-pattern notifications resumed. 3 match event(s) were suppressed during the flood.]'])
+def test_hermes_notices_with_no_display_kind_are_agent_turns(engine, text):
+    # Desktop and the TUI send these as list content too; only the history row may carry the text.
+    row = {'role': 'user', 'content': [{'type': 'text', 'text': text}]}
+    engine.intake.pre_llm_call(session_id='sid', turn_id='notice', user_message=[{'type': 'text', 'text': text}],
+                               conversation_history=[row], platform='desktop')
+    assert engine.intake.span_agent_turns.get('sid') == 'notice'
