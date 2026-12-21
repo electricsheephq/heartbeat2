@@ -704,7 +704,9 @@ class Intake:
                         owner_seen=True
                         self._count_origins(key,text,turn_id,hashlib.sha256(text.encode()).hexdigest()[:16],platform=platform)
                     elif row.get('platform_message_id'):
-                        owner_seen=True
+                        # A message the dispatch hook saw from a bot is never the owner's (#378).
+                        if not any(s.get_meta('nonhuman:'+d) for d in keys_for(key,row['platform_message_id'])):
+                            owner_seen=True
                         self.count(key,row['platform_message_id'],platform)
         last=conversation_history[-1] if conversation_history else None
         prefixed_message=isinstance(user_message,str) and user_message.startswith(GOAL_PREFIXES+(HB_PREFIX,))
