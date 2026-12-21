@@ -61,15 +61,16 @@ def test_settings_schema_bounds_and_fingerprint():
 
 
 @pytest.mark.parametrize('case', ['unproved', 'expired', 'other_wake', 'other_session', 'missing_sid',
-                                  'goal', 'goal_quality', 'heartbeat', 'prefixed_history',
+                                  'goal', 'goal_quality', 'goal_blocker', 'kanban_goal', 'heartbeat', 'prefixed_history',
                                   'invalid_flight', 'other_chat_owner', 'backend', 'backend_unavailable'])
 def test_open_requires_current_chat_owner_or_valid_own_time_flight(engine, monkeypatch, case):
     e = engine
     w = own(e)
     sid = 'sid'
     expected = 'not_owner_turn'
-    if case in {'goal', 'goal_quality', 'heartbeat'}:
-        owner(e, {'goal': GOAL_PREFIXES[0], 'goal_quality': GOAL_PREFIXES[1], 'heartbeat': HB_PREFIX}[case])
+    if case in {'goal', 'goal_quality', 'goal_blocker', 'kanban_goal', 'heartbeat'}:
+        owner(e, {'goal': GOAL_PREFIXES[0], 'goal_quality': GOAL_PREFIXES[1], 'goal_blocker': GOAL_PREFIXES[2],
+                  'kanban_goal': GOAL_PREFIXES[3], 'heartbeat': HB_PREFIX}[case])
     elif case == 'prefixed_history':
         owner(e, history=[{'role': 'user', 'content': HB_PREFIX}])
     elif case == 'expired':
@@ -134,7 +135,7 @@ def test_open_inside_own_time_does_not_count_parent_or_create_a_wake(engine, dis
     assert e.store.span_turns_used(rows(e, span)) == 1
 
 
-@pytest.mark.parametrize('prefix', [GOAL_PREFIXES[0], HB_PREFIX])
+@pytest.mark.parametrize('prefix', [*GOAL_PREFIXES, HB_PREFIX])
 def test_span_prefix_refusal_follows_own_time_flight_across_compaction(engine, prefix):
     e = engine
     w = own(e)
