@@ -347,15 +347,17 @@ class Poller:
                 return (True,record.parent_session_id) if record is not None else (False,None)
             yield parent_of
 
-    def _compressed_from(self,sid,known):
+    def _compressed_from(self,sid,known,stop=frozenset()):
         """The first of known that sid descends from through its stored parents, or ''. Hermes's tip lookup never follows
-        a delegate's own compression continuations (#395), so a delegate's new segment is matched from below."""
+        a delegate's own compression continuations (#395), so a delegate's new segment is matched from below. The walk
+        ends at a session in stop."""
         if not sid or not known: return ''
         try:
             with self._session_parents() as parent_of:
                 seen={sid}
                 found,parent=parent_of(sid)
                 while found and parent and parent not in seen and len(seen)<64:
+                    if parent in stop: return ''
                     if parent in known: return parent
                     seen.add(parent)
                     found,parent=parent_of(parent)

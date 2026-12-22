@@ -7,6 +7,7 @@ from contextlib import contextmanager
 import test_375_agent_turn_gates as gates
 from test_382_agent_turn_create_limits import create_in
 from test_engine import engine, KEY, arm
+from test_v0113 import admit
 
 EVERY = {'kind': 'every', 'every': '2h'}
 
@@ -32,7 +33,7 @@ def test_a_compressed_delegate_of_an_agent_turn_is_still_one(engine):
     engine.intake.subagent_start(parent_session_id='sid', child_session_id='child')
     stored_parents(engine, {'child2': 'child', 'child': 'sid'})
     assert update(engine, w, 'child2').get('error') == 'owner_item'
-    assert engine.intake.agent_children == {'child2': 'sid'}
+    assert engine.intake.agent_children["child2"] == "sid"
 
 
 def test_a_delegate_compressed_more_than_once_is_still_one(engine):
@@ -86,3 +87,27 @@ def test_an_unreadable_state_db_leaves_the_session_as_before(engine):
     stored_parents(engine, {}, fail=True)
     assert not engine.intake.agent_turn('child2')
     assert engine.intake.agent_children == {'child': 'sid'}
+
+
+def test_a_running_delegate_keeps_its_status_when_a_session_below_it_is_matched(engine):
+    # Review: the walk also reaches a branch or a nested delegate whose start was missed; moving the record left the
+    # running delegate itself free to act as the owner.
+    w = arm(engine, 'every', creator='user', trigger_json=EVERY)
+    gates.agent_turn(engine, 'goal')
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='child')
+    stored_parents(engine, {'branch': 'child', 'child': 'sid'})
+    assert update(engine, w, 'branch').get('error') == 'owner_item'
+    assert update(engine, w, 'child').get('error') == 'owner_item'
+
+
+def test_an_owners_delegate_from_an_adopted_delegate_chat_is_the_owners(engine):
+    # Review: an interrupted agent delegate keeps its record; an owner who resumes a chat on its row and delegates from
+    # it is not an agent turn.
+    gates.agent_turn(engine, 'goal')
+    engine.intake.subagent_start(parent_session_id='sid', child_session_id='child')
+    admit(engine, mid='adopt', text='Carry on with this.')
+    engine.intake.pre_llm_call(session_id='child', turn_id='adopt', user_message='Carry on with this.', platform='telegram')
+    assert not engine.intake.agent_turn('child')
+    engine.intake.subagent_start(parent_session_id='child', child_session_id='od')
+    stored_parents(engine, {'od': 'child', 'child': 'sid'})
+    assert not engine.intake.agent_turn('od')
