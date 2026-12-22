@@ -450,13 +450,12 @@ class Intake:
                 if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns.pop(old)
                 return True
             # Hermes's tip lookup skips a delegate's own continuations when compression starts a new session (#395): look
-            # from the new segment back through its stored parents. That also matches a branch or a missed nested delegate,
-            # so the record is copied, never moved: the delegate it came from keeps its own. The walk ends at a session that
-            # ran a turn here, such as an owner's chat on a delegate's old row.
-            old=self.engine.compressed_from(sid,frozenset(self.agent_children),frozenset(self.turns)|frozenset(self.bindings))
+            # from the new segment back along its verified compression lineage. Like the tip, that is a true continuation,
+            # so the record moves to it.
+            old=self.engine.compressed_from(sid,frozenset(self.agent_children))
             if old in self.agent_children:
-                self.agent_children[sid]=self.agent_children[old]
-                if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns[old]
+                self.agent_children[sid]=self.agent_children.pop(old)
+                if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns.pop(old)
                 return True
         return False
 

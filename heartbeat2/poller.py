@@ -347,23 +347,29 @@ class Poller:
                 return (True,record.parent_session_id) if record is not None else (False,None)
             yield parent_of
 
-    def _compressed_from(self,sid,known,stop=frozenset()):
-        """The first of known that sid descends from through its stored parents, or ''. Hermes's tip lookup never follows
-        a delegate's own compression continuations (#395), so a delegate's new segment is matched from below. The walk
-        ends at a session in stop."""
+    def _compression_lineage(self,sid):
+        """Hermes's verified compression lineage of sid, oldest first: each hop a continuation of a parent that ended by
+        compression. It stops at a branch, delegation, reset or tool child, and is sid alone for those."""
+        try:
+            from persistence_assembly import open_persistence_reader
+        except ImportError:
+            from hermes_state import SessionDB
+            with SessionDB(db_path=self.ctx._manager.home_path/'state.db',read_only=True) as db:
+                return list(db.get_compression_lineage(sid))
+        with open_persistence_reader(self.ctx._manager.home_path) as store:
+            return list(store.lineage.resume_lineage_ids(sid))
+
+    def _compressed_from(self,sid,known):
+        """The latest of known that sid continues by compression, or ''. Hermes's tip lookup never follows a delegate's
+        own continuations (#395); its verified lineage does, so only a true continuation matches, never a delegate,
+        branch or other child that merely has a known session as its stored parent."""
         if not sid or not known: return ''
         try:
-            with self._session_parents() as parent_of:
-                seen={sid}
-                found,parent=parent_of(sid)
-                while found and parent and parent not in seen and len(seen)<64:
-                    if parent in stop: return ''
-                    if parent in known: return parent
-                    seen.add(parent)
-                    found,parent=parent_of(parent)
+            lineage=self._compression_lineage(sid)
         except Exception:
-            pass
-        return ''
+            return ''
+        if sid not in lineage: return ''
+        return next((old for old in reversed(lineage[:lineage.index(sid)]) if old in known),'')
 
     @hermes_call('lineage')
     def _local_ancestors(self,live):
