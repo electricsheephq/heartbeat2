@@ -2,6 +2,8 @@
 import fcntl
 import threading
 
+import pytest
+
 from heartbeat2.intake import STALLED
 from heartbeat2.poller import Poller
 from heartbeat2.store import Store
@@ -11,7 +13,14 @@ from test_served_home import SETTINGS, boot, holds, until, unload
 
 
 def idle(rt):
-    return until(lambda: rt._idle)
+    """The bootstrap marks itself idle at the clock's current time."""
+    return until(lambda: rt._idle_monotonic == rt.clock.monotonic())
+
+
+def stuck_ticks(monkeypatch):
+    entered, leave = threading.Event(), threading.Event()
+    monkeypatch.setattr(Poller, 'tick', lambda self: (entered.set(), leave.wait(20)))
+    return entered, leave
 
 
 def test_a_gateway_that_stopped_serving_the_profile_never_looks_stalled(tmp_path, clock, monkeypatch):
@@ -22,9 +31,8 @@ def test_a_gateway_that_stopped_serving_the_profile_never_looks_stalled(tmp_path
         ctx.runner.served = False
         assert idle(rt)
         clock.advance(200)
-        assert not rt.needs_restart()
-        entered, leave = threading.Event(), threading.Event()
-        monkeypatch.setattr(Poller, 'tick', lambda self: (entered.set(), leave.wait(20)))
+        assert idle(rt) and not rt.needs_restart()
+        entered, leave = stuck_ticks(monkeypatch)
         ctx.runner.served = True     # serving again: the idle time is not a stall, even before the first tick ends
         assert entered.wait(10)
         assert not rt.needs_restart()
@@ -44,47 +52,81 @@ def test_a_gateway_waiting_for_another_process_lock_never_looks_stalled(tmp_path
         try:
             assert idle(rt)
             clock.advance(200)
-            assert not rt.needs_restart()
+            assert idle(rt) and not rt.needs_restart()
         finally:
             unload(ctx)
 
 
-def test_a_replacement_waiting_for_its_own_stuck_predecessor_is_still_a_stall(tmp_path, clock, monkeypatch):
+def test_a_bootstrap_stuck_after_an_idle_pass_is_a_stall(tmp_path, clock, monkeypatch):
+    # Review: the idle mark must not outlive the idling, whatever call hangs next.
+    from heartbeat2 import serving
     ctx = GatewayCtx(tmp_path, settings=SETTINGS)
-    entered, leave = threading.Event(), threading.Event()
-    monkeypatch.setattr(Poller, 'tick', lambda self: (entered.set(), leave.wait(20)))
+    ctx.runner.served = False
     rt = boot(ctx, clock)
+    entered, leave, real = threading.Event(), threading.Event(), serving.state
+
+    def state(manager):
+        if threading.current_thread() is rt._thread:
+            entered.set()
+            leave.wait(20)
+        return real(manager)
     try:
+        assert idle(rt)
+        monkeypatch.setattr(serving, 'state', state)
         assert entered.wait(10)
+        ctx.runner.served = True
         clock.advance(200)
-        assert rt.needs_restart()
-        waiting = rt._runner
-        rt.restart()
-        assert until(lambda: rt._runner is not waiting)
-        assert until(lambda: rt._runner is not None and rt._runner._lock_file is None)
-        clock.advance(200)
-        assert not until(lambda: rt._idle, timeout=.3) and rt.needs_restart()
+        assert rt._thread.is_alive() and rt.needs_restart()
     finally:
         leave.set()
         unload(ctx)
 
 
-def test_a_tick_stuck_across_a_plugin_reload_is_still_a_stall(tmp_path, clock, monkeypatch):
-    # The new runtime doesn't know the old one's thread, which still holds the lock.
+def test_a_replacement_waiting_for_its_own_stuck_predecessor_is_still_a_stall(tmp_path, clock, monkeypatch):
+    ctx = GatewayCtx(tmp_path, settings=SETTINGS)
+    entered, leave = stuck_ticks(monkeypatch)
+    rt = boot(ctx, clock)
+    try:
+        assert entered.wait(10)
+        waiting = rt._runner
+        rt.restart()
+        assert until(lambda: rt._runner is not waiting and rt._runner.lock_held_here())
+        clock.advance(200)
+        assert not until(lambda: not rt.needs_restart(), timeout=.5)  # longer than one lock wait
+    finally:
+        leave.set()
+        unload(ctx)
+
+
+@pytest.mark.parametrize('stuck_in', ['tick', 'reconcile'])
+def test_a_thread_stuck_across_a_plugin_reload_is_still_a_stall(tmp_path, clock, monkeypatch, stuck_in):
+    # The new runtime doesn't know the old one's thread, which still holds the lock. In reconcile it hasn't written its
+    # epoch yet.
     entered, leave = threading.Event(), threading.Event()
-    monkeypatch.setattr(Poller, 'tick', lambda self: (entered.set(), leave.wait(20)))
+    monkeypatch.setattr(Poller, stuck_in, lambda self: (entered.set(), leave.wait(20)))
     old, new = (GatewayCtx(tmp_path, settings=SETTINGS) for _ in range(2))
     boot(old, clock)
     try:
         assert entered.wait(10)
         unload(old)
         rt = boot(new, clock)
-        assert until(lambda: rt._runner is not None and rt._runner._lock_file is None)
+        assert until(lambda: rt._runner is not None and rt._runner.lock_held_here())
         clock.advance(200)
-        assert not until(lambda: rt._idle, timeout=.3) and rt.needs_restart()
+        assert not until(lambda: not rt.needs_restart(), timeout=.5)
     finally:
         leave.set()
         unload(new)
+
+
+def test_a_released_lock_is_no_longer_held_here(engine):
+    assert engine.acquire() and not engine.lock_held_here()
+    other = Poller(engine.ctx, engine.store, engine.policy, engine.clock)
+    try:
+        assert other.lock_held_here() and not other.acquire()
+        engine.release()
+        assert not other.lock_held_here()
+    finally:
+        other.close()
 
 
 def test_a_failed_restart_does_not_use_up_the_ten_minutes(engine):

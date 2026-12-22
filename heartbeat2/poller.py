@@ -186,13 +186,14 @@ class Poller:
     def acquire(self):
         if self.closed or not self.eligible(): return False
         if self._lock_file is not None: return True
-        f=open(self.store.path.parent/('poller-backend.lock' if self.store.backend else 'poller.lock'),'a+')
+        f=open(self._lock_path(),'a+')
         try:
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             f.close()
             return False
         self._lock_file=f
+        serving.held_locks().add(self._lock_path())
         try:
             # Another process held the lock since this one last did: recover as a takeover.
             # (An in-process replacement keeps its live turns.)
@@ -203,8 +204,16 @@ class Poller:
             raise
         return True
 
+    def _lock_path(self):
+        return os.path.realpath(self.store.path.parent/('poller-backend.lock' if self.store.backend else 'poller.lock'))
+
+    def lock_held_here(self):
+        """Another poller of this process holds the lock: a replaced or reloaded one that hasn't let go."""
+        return self._lock_file is None and self._lock_path() in serving.held_locks()
+
     def release(self):
         if self._lock_file:
+            serving.held_locks().discard(self._lock_path())
             fcntl.flock(self._lock_file,fcntl.LOCK_UN)
             self._lock_file.close()
             self._lock_file=None
