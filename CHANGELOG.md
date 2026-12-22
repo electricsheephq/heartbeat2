@@ -13,6 +13,7 @@
   - Hidden Desktop sends stay agent turns (#383). Attachment-wrapped `/loop` ticks, slash-command loops and Kanban batches need a Hermes signal (#392).
   - On Hermes 0.23.x with `compression.in_place` off, a finished sub-delegate that is continued after its parent delegate compressed can take over the parent's agent record, so the parent then passes as the owner. Hermes 1.0.2 fixed the cause (#395).
   - A process that no longer serves the profile can still report a stall (#388).
+  - On Hermes 0.21, a silent wake that a planned stop interrupts can show its reply when Hermes resumes the chat (#345, #399, #400, #401). Hermes 0.23.1 and later don't replay the turn.
 - Rolling back to 0.6.7 needs no database step.
 
 ## 0.6.7 — 2026-12-22
