@@ -82,6 +82,24 @@ def provider_early_attempt_available(w,health):
     return provider_exempt(w) and w.id not in health.get('exempt_attempted',())
 
 
+class StallRestarts:
+    """This process's stall restarts: at most one every 10 minutes, whichever hook or engine view sees the stall.
+
+    The limit is time alone: a replacement writes last_tick_at when its first tick starts, before that tick completes,
+    and one that still hasn't ticked 10 minutes later is replaced again. One lock covers the check, the restart and the
+    record. Call it outside a store transaction: a restart takes the runtime's lock, which another thread can hold while
+    it opens the store (#388)."""
+    def __init__(self):
+        self._lock,self._at=Lock(),None
+
+    def recover(self,engine):
+        with self._lock:
+            now=engine.clock.monotonic()
+            if self._at is not None and now-self._at<600 or not engine.needs_restart(): return
+            engine.restart()
+            self._at=engine.clock.monotonic()  # the restart can wait for the runtime's lock first
+
+
 class Poller:
     def __init__(self,ctx,store,policy,clock,*,paused=check_paused,jitter=None,
                  compression_tip=None,session_key_fn=None,probe_runner=None,boot_at=None):
@@ -117,6 +135,7 @@ class Poller:
         self.signal=lambda: None
         self.hook_flights=lambda: self.intake.flights  # A runtime points its runner at the hook engine's flights.
         self.needs_restart=self._needs_restart
+        self.stall_restarts=StallRestarts()
         from .notifier import NotificationWorker
         self.notifications=NotificationWorker(store)
         self._owns_notifications=True
@@ -167,13 +186,14 @@ class Poller:
     def acquire(self):
         if self.closed or not self.eligible(): return False
         if self._lock_file is not None: return True
-        f=open(self.store.path.parent/('poller-backend.lock' if self.store.backend else 'poller.lock'),'a+')
+        f=open(self._lock_path(),'a+')
         try:
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             f.close()
             return False
         self._lock_file=f
+        serving.held_locks().add(self._lock_path())
         try:
             # Another process held the lock since this one last did: recover as a takeover.
             # (An in-process replacement keeps its live turns.)
@@ -184,8 +204,17 @@ class Poller:
             raise
         return True
 
+    def _lock_path(self):
+        return os.path.realpath(self.store.path.parent/('poller-backend.lock' if self.store.backend else 'poller.lock'))
+
+    def lock_held_here(self):
+        """After a failed acquire(): another poller of this process holds the lock, a replaced or reloaded one that hasn't
+        let go. A version before 0.6.9 didn't record its locks; the epoch its holder wrote carries this process's nonce."""
+        return self._lock_path() in serving.held_locks() or f':{serving.process_nonce()}.' in (self.store.get_meta('epoch') or '')
+
     def release(self):
         if self._lock_file:
+            serving.held_locks().discard(self._lock_path())
             fcntl.flock(self._lock_file,fcntl.LOCK_UN)
             self._lock_file.close()
             self._lock_file=None

@@ -5,6 +5,7 @@ from functools import wraps
 import hashlib
 import hmac
 import json
+import logging
 import re
 import uuid
 
@@ -45,6 +46,7 @@ RESUME_NOTE = re.compile(
     r'Review the conversation history and CONTINUE the interrupted task to completion\. '
     r'Do NOT re-run tool calls whose results already appear in the history — resume from the '
     r'first step that has no recorded result\.)\]')
+LOG = logging.getLogger('heartbeat2')
 STALLED = 'The scheduler was stalled; it is restarting. Some wakes may be late.'
 LATE = 'Some wakes were late / scheduler was stalled.'
 VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it will run again later. '
@@ -747,6 +749,15 @@ class Intake:
 
     @fail_open
     def pre_llm_call(self,session_id='',turn_id='',user_message='',platform='',conversation_history=None,**kwargs):
+        stalls=[]
+        try:
+            return self._pre_llm_call(stalls,session_id,turn_id,user_message,platform,conversation_history)
+        finally:
+            if stalls:
+                try: self.engine.stall_restarts.recover(self.engine)
+                except Exception: LOG.warning('heartbeat2 could not restart its scheduler',exc_info=True)
+
+    def _pre_llm_call(self,stalls,session_id,turn_id,user_message,platform,conversation_history):
         if delegated_child(platform): return None
         e,s=self.engine,self.engine.store
         e.refresh()
@@ -1005,15 +1016,7 @@ class Intake:
                 # The scheduler is the profile's, so any turn restarts it, once per stall (#385). Each chat that sees
                 # the stall keeps a flag for its owner's turn, which a full notice queue can't evict.
                 last_tick=s.get_meta('last_tick_at') or 'before_first_tick'
-                # Stalls and restarts belong to this process, so the restart limit is kept here, not in the shared
-                # database. It is time alone: a replacement writes last_tick_at when its first tick starts, before that tick
-                # completes. A restart whose thread still has not ticked 10 minutes later is tried again.
-                # One record per process: the runtime shares it with each of its engine views.
-                state=vars(e).setdefault('stall_state',{})
-                at=state.get('restart')
-                if at is None or e.clock.monotonic()-at>=600:
-                    e.restart()
-                    state['restart']=e.clock.monotonic()
+                stalls.append(True)  # the restart waits until this transaction ends (#388)
                 # The replacement's own last_tick_at is not a new stall for an owner who was just told. A stall seen
                 # inside that hour is not stamped, so it is announced once the hour is over if it still lasts.
                 if (s.get_meta('stall_notice:'+key)!=last_tick
