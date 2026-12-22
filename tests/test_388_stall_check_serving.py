@@ -130,9 +130,9 @@ def boot_backend(tmp_path, clock):
     return ctx, boot(ctx, clock)
 
 
-def ticked(rt):
-    """The bootstrap finished a tick at the clock's current time."""
-    return until(lambda: rt._last_tick_monotonic == rt.clock.monotonic(), timeout=2)
+def advancing(clock, condition):
+    """Wait while the clock runs: a tick that ends as the clock jumps schedules its next one after the jump."""
+    return until(lambda: (clock.advance(1), condition())[1])
 
 
 def test_an_app_backend_replacement_does_not_hide_its_stuck_predecessor(tmp_path, clock, monkeypatch):
@@ -153,11 +153,12 @@ def test_an_app_backend_replacement_does_not_hide_its_stuck_predecessor(tmp_path
         rt.restart()
         assert until(lambda: passes)
         clock.advance(200)
-        assert until(lambda: len(passes) > 1)  # it still ticks, without the lock
+        seen = len(passes)
+        assert advancing(clock, lambda: len(passes) > seen + 1)  # it still ticks, without the lock
         assert not any(passes)
         assert not until(lambda: not rt.needs_restart(), timeout=.5)
         leave.set()                            # the predecessor lets go: the replacement takes over
-        assert until(lambda: (clock.advance(1), passes[-1])[1])
+        assert advancing(clock, lambda: passes[-1])
         assert until(lambda: not rt.needs_restart())
     finally:
         leave.set()
@@ -170,9 +171,10 @@ def test_an_app_backend_beside_another_process_never_looks_stalled(tmp_path, clo
         fcntl.flock(other, fcntl.LOCK_EX)
         ctx, rt = boot_backend(tmp_path, clock)
         try:
-            assert ticked(rt)
+            assert until(lambda: rt._last_tick_monotonic is not None)
             clock.advance(200)
-            assert ticked(rt) and not rt.needs_restart()
+            jumped = clock.monotonic()
+            assert advancing(clock, lambda: rt._last_tick_monotonic >= jumped) and not rt.needs_restart()
             assert rt._runner._lock_file is None
         finally:
             unload(ctx)

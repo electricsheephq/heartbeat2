@@ -406,8 +406,9 @@ class Runtime:
                     runner.tick()
                     if runner.store.backend and runner._lock_file is not None: self._reconciled.add(True)
                     # An app backend also ticks without the lock. If a replaced poller of this process holds it, that one
-                    # is stuck: the scheduler isn't running, so this pass must not hide the stall (#388).
-                    if runner._lock_file is not None or not runner.lock_held_here():
+                    # is stuck: the scheduler isn't running, so this pass must not hide the stall (#388). A backend's
+                    # epoch doesn't name its process, so the lock record alone decides, without a database read.
+                    if runner._lock_file is not None or runner._lock_path() not in serving.held_locks():
                         self._last_tick_monotonic=self.clock.monotonic()
                     self._last_bootstrap_error=''
                     next_tick=self.clock.monotonic()+self.tick_interval
