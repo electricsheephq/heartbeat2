@@ -65,3 +65,35 @@ def test_pinned_hermes_public_lineage(hosts, tmp_path, monkeypatch):
     assert e.chat_key(stale, 'desktop') == stale
     assert e.deliver_key(root_wake, e.store.get_session(K0)) == K2
     assert e.deliver_key(branch_wake, e.store.get_session(branch)) == branch_tip
+
+
+def test_pinned_hermes_delegate_compression_lineage(hosts, tmp_path, monkeypatch):
+    """A delegate's compression continuation is matched to the delegate; its own delegate and a branch never are (#395)."""
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    try:
+        from hermes_state import SessionDB
+    except ModuleNotFoundError as exc:
+        if exc.name != 'hermes_state':
+            raise
+        if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
+            pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but hermes_state is not importable')
+        pytest.skip('Hermes state module unavailable')
+    _, e = hosts
+    path = tmp_path / 'state.db'
+    with SessionDB(db_path=path) as db:
+        db.create_session('root', 'telegram')
+        db.create_session('d1', 'subagent', parent_session_id='root', model_config={'_delegate_from': 'root'})
+        db.end_session('d1', 'compression')
+        # Compression copies model_config, so the continuation names the root delegator, not its own parent.
+        db.create_session('d2', 'subagent', parent_session_id='d1', model_config={'_delegate_from': 'root'})
+        db.end_session('d2', 'compression')
+        db.create_session('d3', 'subagent', parent_session_id='d2', model_config={'_delegate_from': 'root'})
+        db.create_session('nested', 'subagent', parent_session_id='d3', model_config={'_delegate_from': 'd3'})
+        db.create_session('branch', 'subagent', parent_session_id='d3', model_config={'_branched_from': 'd3'})
+    assert e._compressed_from('d2', {'d1'}) == 'd1'
+    assert e._compressed_from('d3', {'d1'}) == 'd1'
+    assert e._compressed_from('d3', {'d1', 'd2'}) == 'd2'
+    assert e._compressed_from('nested', {'d1', 'd2', 'd3'}) == ''
+    assert e._compressed_from('branch', {'d1', 'd2', 'd3'}) == ''
+    assert e._compressed_from('d1', {'root'}) == ''
+    assert e._compressed_from('unknown', {'d1'}) == ''
