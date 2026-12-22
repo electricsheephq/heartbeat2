@@ -14,6 +14,8 @@ Use a separate read-only checkout for each exact Hermes commit:
 | v0.23.1 | `3b421578588243f920886e6fe79a6faa87ea026e` |
 | v0.23.5 | `a428f5344f777ccafe389c79d5b09384abef1437` |
 | v1.0.2 | `750c82d8c6ea29fe0d431cd71d4baef86692eb64` |
+| v1.0.7 | `364f6582025d4c9c85690e1030924699f175b02d` |
+| v1.0.8 | `a6a705983d77be85fa50121eb5f7768f4f6c321d` |
 | main | `04eb00cef7d9ac2730ed5fd9039a6f3287eb49ca` |
 
 From the plugin worktree, with `HERMES_PIN` pointing to that checkout:
@@ -93,7 +95,8 @@ E11 records the provider's visible failure copy without failing on it. Its stric
 xfail covers the separate observed settlement gap: after an HTTP 500, backoff is
 recorded and the gateway is idle, but the occurrence stays started and heartbeat2
 keeps the session busy pending the `HERMES_AGENT_TIMEOUT` fallback (30 minutes by
-default; this suite does not wait for it). E14 proves that one wake API error
+default; this suite does not wait for it). From Hermes v1.0.7 the turn observer ends that turn, the
+occurrence settles and the xfail no longer applies. E14 proves that one wake API error
 yields exactly one coalesced API-error watcher occurrence, held by the real
 provider backoff. A self-loop across backoff periods is not covered here.
 E10's separate strict xfail records native startup auto-resume replaying the old

@@ -2036,6 +2036,8 @@ def test_gateway_matches_v0434(tmp_path, clock, monkeypatch):
             rows = [tuple(re.sub(r'^\d+:[0-9.]*:[0-9a-f]+\.(?=fixture-epoch$)', '', v) if isinstance(v, str) else v
                           for v in row)
                     for row in rows]
+            if table == 'meta':  # New since #345: the injected prompt's fingerprint. Older versions ignore it.
+                rows = [row for row in rows if not row[0].startswith('prompt_digest:')]
             assert rows == old_tables[table], table
 
 

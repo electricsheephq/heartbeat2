@@ -84,6 +84,9 @@ class Runtime:
         self.bootstrap_interval,self.tick_interval=bootstrap_interval,tick_interval
         self._engine=None
         self._other_engine=None
+        from .poller import StallRestarts
+        self.stall_restarts=StallRestarts()  # one per process, shared by its engine views (#385)
+        self._idle_monotonic=float('-inf')  # when the bootstrap last had nothing to tick: not serving, or another process holds the lock (#388)
         self._engine_lock=threading.RLock()
         self._wake=threading.Event()
         self._stop=threading.Event()
@@ -221,6 +224,7 @@ class Runtime:
                         raise
                 engine.refresh_policy=self.policy
                 engine.restart=self.restart
+                engine.stall_restarts=self.stall_restarts
                 engine.signal=self._wake.set
                 engine.needs_restart=self.needs_restart
                 engine.runtime_status=self.status
@@ -326,7 +330,8 @@ class Runtime:
         if self.closed: return False
         if self._thread is None or not self._thread.is_alive(): return True
         last=self._last_tick_monotonic if self._last_tick_monotonic is not None else self._started_monotonic
-        return self.clock.monotonic()-last>180
+        # Time spent idle is not a stall. The bootstrap renews the mark every pass, so one stuck while idle still shows.
+        return self.clock.monotonic()-max(last,self._idle_monotonic)>180
 
     def status(self):
         if self._last_bootstrap_error: return {'state':'not running','reason':self._last_bootstrap_error}
@@ -359,6 +364,7 @@ class Runtime:
                     # Hermes stamps its injector on managers it does not serve; ask every step.
                     here=serving.state(self.ctx._manager)
                     if here not in (serving.SERVED,serving.BACKEND):
+                        self._idle_monotonic=self.clock.monotonic()
                         if runner: runner.release()
                         if here==serving.NO_GATEWAY and self.clock.monotonic()>=next_tick:
                             retained=self._backend_engine()
@@ -387,7 +393,9 @@ class Runtime:
                         runner.process_start=runner.store.backend not in self._reconciled
                         self._runner=runner
                     if not runner.store.backend and not runner.acquire():
-                        stop.wait(30)
+                        # A lock held in this process is our own stuck tick's: that wait is a real stall.
+                        if not runner.lock_held_here(): self._idle_monotonic=self.clock.monotonic()
+                        stop.wait(self.bootstrap_interval*15)
                         continue
                     if not runner.store.backend: self._reconciled.add(False)
                     remaining=next_tick-self.clock.monotonic()

@@ -68,13 +68,13 @@ def engine(tmp_path, clock):
     store.close()
 
 
-def arm(e, kind='at', **changes):
+def arm(e, kind='at', note='Check the task.', **changes):
     defaults = dict(platform='telegram', chat_type='dm', chat_id='unit', armed_session_id='sid',
                     next_due_at=e.clock.now(), expires_at=e.clock.now() + 14*86400)
     if kind in {'every', 'self', 'cron'}:
         defaults.update(base_interval_s=3600, eff_interval_s=3600)
     defaults.update(changes)
-    return e.store.create_wake(Wake(KEY, 'Check the task.', kind, **defaults))
+    return e.store.create_wake(Wake(KEY, note, kind, **defaults))
 
 
 def pending(e, w, key='t:test'):

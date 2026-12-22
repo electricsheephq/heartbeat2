@@ -84,6 +84,12 @@ def process_nonce():
     return nonce
 
 
+def held_locks():
+    """Poller lock files this process holds, from acquire to release. Kept on sys for the same reason as the nonce: a
+    tick stuck across a plugin reload still holds its lock, and the reloaded module must know it is ours (#388)."""
+    return vars(sys).setdefault('_heartbeat2_held_locks',set())
+
+
 class TurnState:
     """Intake's per-turn data, with no references to the runtime that created it."""
 

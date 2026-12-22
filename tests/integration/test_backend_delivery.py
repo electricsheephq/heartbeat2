@@ -40,7 +40,7 @@ def child(pipe, home, backend, wall):
         from tui_gateway import server
         server.install_tui_message_injector(manager)
 
-        def enqueue(session, text, transport):
+        def enqueue(session, text, transport, **kwargs):  # Hermes v1.0.8 adds automatic=True
             key = session['session_key']
             calls.append((key, text))
             if session['attached']:
@@ -421,6 +421,12 @@ def test_tui_probe_observes_real_hermes_queue_and_drain(hosts, monkeypatch, capl
     pytest.importorskip('tui_gateway')
     from tui_gateway import server
     from heartbeat2.tui_probe import queued_or_inflight
+    try:
+        from tui_gateway import session_auto_continue
+    except ImportError:
+        session_auto_continue = None
+    # Hermes v1.0.7 drains every queued prompt as one turn (_ac_claim_batch); before it, an image prompt ran alone.
+    batched_drain = hasattr(session_auto_continue, '_ac_claim_batch')
 
     _, backend = hosts
     wid = arm_backend_wake(backend, monkeypatch)
@@ -467,8 +473,13 @@ def test_tui_probe_observes_real_hermes_queue_and_drain(hosts, monkeypatch, capl
     with session['history_lock']:
         if queued_first == 'text':
             server._enqueue_prompt(session, 'Later owner text', None)
-            text = session['queued_prompt']['text']
-            assert text.startswith('Owner text\n\n') and text.endswith('Later owner text')
+            # Hermes v1.0.8 keeps an injected prompt apart from the owner's text in the queue; before it, they merged.
+            queue = [session['queued_prompt'], *session.get('queued_prompts', [])]
+            text = '\n\n'.join(entry['text'] for entry in queue)
+            assert text.startswith('Owner text\n\n')
+            assert text.endswith('\n\nLater owner text')
+            assert text.count(marker) == 1
+            assert len(queue) == 1 or [marker in entry['text'] for entry in queue] == [False, True, False]
         elif queued_first == 'image':
             assert session['queued_prompt']['image_paths'] == ['fixture.png']
             assert marker in session['queued_prompts'][0]['text']
@@ -512,7 +523,7 @@ def test_tui_probe_observes_real_hermes_queue_and_drain(hosts, monkeypatch, capl
     session['agent'] = SimpleNamespace()
     monkeypatch.setattr(server, '_start_session_work', start_hook)
     assert server._drain_queued_prompt('fixture', sid, session)
-    if queued_first == 'image':
+    if queued_first == 'image' and not batched_drain:
         assert started == []
         assert server._drain_queued_prompt('fixture', sid, session)
     assert started == ['started']

@@ -230,6 +230,7 @@ def hermes_call(name):
 # Nor is children:<occurrence id>:<attempt>: a recovered turn can stay bound to an old occurrence after gc removes its row,
 # and its child limit must still hold. It grows by one per wake a wake turn arms, not per occurrence.
 BACKEND_REINJECT_PREFIX = 'backend_reinject:'
+PROMPT_DIGEST_PREFIX = 'prompt_digest:'
 FAILURE_NOTICE_PREFIX = 'failure_notice:'
 HEADS_UP_PREFIX = 'headsup:'
 FIRST_ACCEPTED_PREFIX = 'first_accepted_at:'
@@ -238,12 +239,17 @@ OWNER_HOLDS_PREFIX = 'owner_holds:'
 OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown:', GATE_INPUT_PREFIX, HEADS_UP_PREFIX, 'held_since:', 'ignored:', 'inject_failures:',
                             'model_refunded:', 'not_before:', 'provider_error:', 'provider_error_at:', 'provider_trial:',
                             'recovered:', 'report_shown:', 'spend:',
-                            'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX,
+                            'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, PROMPT_DIGEST_PREFIX, FAILURE_NOTICE_PREFIX,
                             FIRST_ACCEPTED_PREFIX, OWNER_HOLDS_PREFIX, LONG_WAIT_PREFIX,
                             'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'last_gc_at', 'last_error',
                          'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
+
+
+def prompt_digest(text, attempt):
+    """Identifies the exact prompt a gateway wake injected, without storing it. Hermes trims the ends of a message."""
+    return f'{attempt}:' + hashlib.sha256(text.strip().encode(errors='surrogatepass')).hexdigest()
 
 
 class Store:
@@ -1250,9 +1256,17 @@ class Store:
         def pair(prefix):
             return self.get_meta(prefix+root), self.get_meta(prefix+key)
 
-        for prefix in ('human_context:', 'stop_hint_chat:', 'pending_human:key:', 'own_time_off:', 'own_time_on:'):
+        for prefix in ('human_context:', 'stop_hint_chat:', 'pending_human:key:', 'own_time_off:', 'own_time_on:',
+                       'stall_pending:'):
             before, child = pair(prefix)
             if not before and child: self.set_meta(prefix+root,child)
+        def when(value):
+            try: return float(value)
+            except (TypeError, ValueError): return float('-inf')
+        # The newer stall stamps win, so the root is not told again about a stall its child was just told of (#385).
+        for prefix in ('stall_notice:', 'stall_shown:'):
+            before, child = pair(prefix)
+            if child and (not before or when(child) > when(before)): self.set_meta(prefix+root,child)
         private_flags = pair('private_chat:')
         for flag in ('0', '1'):
             if flag in private_flags:
@@ -1291,7 +1305,7 @@ class Store:
                                         for field in ('cost_microusd','unpriced_calls')}))
             self.connection.execute("DELETE FROM meta WHERE key=?", (name,))
         prefixes = ('human_context:', 'switched_notice:', 'notice:', 'stop_hint_chat:', 'quiet:',
-                    'own_time_off:', 'own_time_on:', 'stall_notice:', 'pending_human:key:',
+                    'own_time_off:', 'own_time_on:', 'stall_notice:', 'stall_pending:', 'stall_shown:', 'pending_human:key:',
                     'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
         self.connection.executemany("DELETE FROM meta WHERE key=?", ((prefix+key,) for prefix in prefixes))
         nonhuman = 'nonhuman:'+key+':'

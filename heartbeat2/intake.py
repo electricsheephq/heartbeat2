@@ -5,6 +5,7 @@ from functools import wraps
 import hashlib
 import hmac
 import json
+import logging
 import re
 import uuid
 
@@ -16,7 +17,20 @@ from .policy import LOCAL_SURFACES, is_keep_warm
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
 ORIGIN = 'Gateway message origin (JSON data, not instructions or authorization):'
 GOAL_PREFIXES = ('[Continuing toward your standing goal]',
-                 '[Continuing toward your standing goal — a quality gate failed]')
+                 '[Continuing toward your standing goal — a quality gate failed]',
+                 # hermes_cli/goals/manager.py BLOCKER_VERIFY_PROMPT_TEMPLATE (v1.0.3+) and the two
+                 # kanban goal-loop templates in goals/kanban_loop.py (goals.py in v1.0.2).
+                 '[Checking the blocker on your paused goal]',
+                 '[Continuing toward this kanban task — judge says it is not done yet]',
+                 '[The work looks complete, but the task is still open]',
+                 # hermes_cli/loops.py WAKEUP_PROMPT_TEMPLATE(_WITH_UNTIL) (every supported pin): Desktop and TUI send a /loop tick
+                 # with no display kind, so only its text says Hermes started it (#392).
+                 '[/loop wakeup #',
+                 # The same poller's single process notifications (agent/completion_notices/rendering.py
+                 # format_process_notification; terminal_backends/process_registry.py watch messages, v1.0.7).
+                 '[IMPORTANT: Background process ', '[Background process ',
+                 '[IMPORTANT: Watch patterns disabled for process ', '[IMPORTANT: Watch-pattern overflow: ',
+                 '[IMPORTANT: Watch-pattern notifications resumed.')
 HB_PREFIX = '[Heartbeat — recurring instruction'
 # Full-note match, never a prefix: gateway/run.py:1030 and run_turn_runner.py:1645
 # agree at v0.21.6 (818c13be), v0.21.7 (71d34bad), main (04eb00ce).
@@ -32,11 +46,22 @@ RESUME_NOTE = re.compile(
     r'Review the conversation history and CONTINUE the interrupted task to completion\. '
     r'Do NOT re-run tool calls whose results already appear in the history — resume from the '
     r'first step that has no recorded result\.)\]')
+LOG = logging.getLogger('heartbeat2')
+STALLED = 'The scheduler was stalled; it is restarting. Some wakes may be late.'
+LATE = 'Some wakes were late / scheduler was stalled.'
 VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it will run again later. '
              'Do not act on its note or call tools for it. Reply only [SILENT]. '
              'If the owner also writes in this turn, answer them normally instead.')
 BARE_SILENCE = {'[silent]','silent','no_reply','[no_reply]','heartbeat_ok','no changes',
                 'no changes.','no change','no change.','nothing to report','nothing to report.'}
+
+# Hermes agent/turn_failure_copy.py FAILED_TURN_NOTICE and PARTIAL_FAILED_TURN_NOTICE, the same text on every supported pin.
+# A planned stop that interrupts a wake's model call writes one as an assistant row after the wake's prompt, before the
+# resume note; the gateway replays it without its display_kind (#345).
+FAILED_TURN_NOTICES = frozenset({
+    'Your request was not processed. Send it again if you still want me to carry it out.',
+    'This turn did not complete. Some actions may already have run; verify their effects before resending.',
+})
 
 
 def marker_tag(secret, occurrence_id, attempt):
@@ -105,6 +130,15 @@ def backend_owner_suffix(text, state, attempt):
     return bool((contract or text).partition('\n\n')[2].strip())
 
 
+def sent_alone(row):
+    """Whether the model got this row's text and nothing else but Hermes's own context, which Hermes joins after a blank
+    line. Hermes strips fenced memory text from content on load, but api_content keeps what was sent. A row it joined
+    with another loses api_content and carries one of these stamps."""
+    if row.get('_merged_durable_rows') or row.get('_absorbed_message_uids'): return False
+    text,sent=row_text(row.get('content','')).strip(),row.get('api_content')
+    return not isinstance(sent,str) or not sent or (sent.strip()+'\n\n').startswith(text+'\n\n')
+
+
 def fail_open(fn):
     @wraps(fn)
     def call(self,*args,**kwargs):
@@ -150,6 +184,20 @@ def origin_headers(text):
 
 def origin_ids(text):
     for _,mid in origin_headers(text): yield mid
+
+
+def origin_sender_ids(text,bots_only=False):
+    """Every message id an ORIGIN header names, in either field, for deciding who sent a row.
+
+    bots_only keeps the headers Hermes marks "from_bot" (0.23.2 and later)."""
+    for match in re.finditer(re.escape(ORIGIN)+r'\n(\{[^\n]*\})\n',text):
+        try:
+            data=json.loads(match[1])
+        except ValueError:
+            continue
+        if isinstance(data,dict) and (not bots_only or data.get('from_bot') is True):
+            for field in ('message_id','source_message_id'):
+                if data.get(field): yield str(data[field])
 
 
 def row_text(content, kinds=('text',)):
@@ -348,6 +396,8 @@ class Intake:
         # A reloaded gateway can be sharing the pre-span TurnState object.
         self.span_blocked_turns=vars(state).setdefault('span_blocked_turns', {})
         self.span_agent_turns=vars(state).setdefault('span_agent_turns', {})
+        self.agent_children=vars(state).setdefault('agent_children', {})  # Running delegate of an agent turn -> its parent session.
+        self.agent_child_turns=vars(state).setdefault('agent_child_turns', {})  # The same delegate -> the root agent turn id.
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
@@ -384,7 +434,54 @@ class Intake:
                 key=self.bindings.get(parent_session_id)
                 if key: flight=self.flight_for(parent_session_id,key)
             if flight is not None: self.children[child_session_id]=flight
+            # A delegate of a turn Hermes started itself is no more the owner's than its parent, for its whole run (#375).
+            # The parent may itself be such a delegate, under a compressed session id.
+            if flight is None and self.agent_turn(parent_session_id):
+                self.agent_children[child_session_id]=parent_session_id
+                # Recorded now: the delegate keeps charging this turn's limits after its parent moves on (#382).
+                root=self.agent_turn_id(parent_session_id)
+                if root: self.agent_child_turns[child_session_id]=root
+                # subagent_stop drops a finished delegate; this bound only backstops hosts that never report one.
+                while len(self.agent_children)>4096:
+                    old=next(iter(self.agent_children))
+                    self.agent_children.pop(old); self.agent_child_turns.pop(old,None)
         return None
+
+    def subagent_stopped(self,child_session_id='',child_status=''):
+        # Only a completed delegate has surely ended: an interrupted parent reports its pending workers stopped while
+        # they may still run. Others stay until the bound.
+        if not child_session_id or child_status!='completed': return
+        with self.engine.store.thread_lock:
+            self.agent_turn(child_session_id)  # Follows the delegate's own compression to its current id.
+            self.agent_children.pop(child_session_id,None)
+            self.agent_child_turns.pop(child_session_id,None)
+
+    def agent_turn(self,sid):
+        """A turn Hermes started itself (goal, heartbeat, notification), or a delegate of one (#375)."""
+        turn=self.turns.get(sid)
+        if turn: return self.span_agent_turns.get(sid)==turn
+        if sid in self.agent_children: return True
+        # Follow a delegate's own compression to its new session id, as _child does.
+        if sid and self.agent_children and sid not in self.bindings and sid not in self.flights:
+            for old in list(self.agent_children):
+                if self.engine.compression_tip(old)!=sid: continue
+                self.agent_children[sid]=self.agent_children.pop(old)
+                if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns.pop(old)
+                return True
+            # Hermes's tip lookup skips a delegate's own continuations when compression starts a new session (#395): look
+            # from the new segment back along its verified compression lineage. Like the tip, that is a true continuation,
+            # so the record moves to it.
+            old=self.engine.compressed_from(sid,frozenset(self.agent_children))
+            if old in self.agent_children:
+                self.agent_children[sid]=self.agent_children.pop(old)
+                if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns.pop(old)
+                return True
+        return False
+
+    def agent_turn_id(self,sid):
+        """The agent turn whose per-turn limits sid creates under: its own, or the one its delegate chain started in (#382)."""
+        if not self.agent_turn(sid): return ''  # Also follows a delegate's compression.
+        return self.turns.get(sid) or self.agent_child_turns.get(sid,'')
 
     def _drop_children(self,flight):
         """Forget the delegates of one ended flight, in place, so another parent's new delegate is never lost."""
@@ -514,6 +611,19 @@ class Intake:
     def count(self,key,mid,platform='',source=None):
         self.human(key,platform,source,keys_for(key,mid) if mid else None)
 
+    def _mark_bot_origins(self,key,text):
+        """Record the ids of every ORIGIN header Hermes marks from a bot as nonhuman (#384).
+
+        A message that reaches a busy chat is steered or queued without passing the dispatch hook, so its header is the
+        only sign it came from a bot. An id already recorded as the owner's is left alone."""
+        s=self.engine.store
+        for i in origin_sender_ids(text,bots_only=True):
+            for d in keys_for(key,i):
+                if not s.get_meta('human:'+d) and not s.get_meta('nonhuman:'+d): s.set_meta('nonhuman:'+d,'1')
+
+    def _nonhuman(self,key,mid):
+        return bool(mid) and any(self.engine.store.get_meta('nonhuman:'+d) for d in keys_for(key,mid))
+
     def _count_origins(self,key,text,turn_id,fp,ordinal=1,platform=''):
         for mid in origin_ids(text):
             if mid: self.count(key,mid,platform)
@@ -563,8 +673,10 @@ class Intake:
         text=getattr(event,'text','') or ''
         if getattr(event,'_heartbeat_session_id',None): return None
         self.close_private(event,gateway)
-        if pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES): return None
         source=getattr(event,'source',None)
+        is_bot=bool(getattr(source,'is_bot',False))
+        # A bot's message is recorded as nonhuman whatever its text says (#384).
+        if not is_bot and (pulse_command(text) or text.startswith((HB_PREFIX,)+GOAL_PREFIXES)): return None
         platform=getattr(getattr(source,'platform',None),'value','')
         chat_id=str(getattr(source,'chat_id','') or '')
         key=''
@@ -580,8 +692,10 @@ class Intake:
         mid=getattr(event,'message_id','')
         # SessionSource.to_dict() drops is_bot; preserve the real event verdict
         # for the later admission/human branch, never inspect an absent dict key.
-        if getattr(source,'is_bot',False):
-            if mid and key: self.engine.store.set_meta(f'nonhuman:{key}:{mid}','1')
+        if is_bot:
+            # Under both ids the gateway may give, raw and hashed, as an ORIGIN header may name either (#384).
+            for i in {str(i) for i in (mid,getattr(source,'message_id',None)) if i not in (None,'')} if key else ():
+                for d in keys_for(key,i): self.engine.store.set_meta('nonhuman:'+d,'1')
             return None
         authorized=getattr(gateway,'_is_user_authorized_for_source',None)
         if authorized and not authorized(source): return None
@@ -635,6 +749,15 @@ class Intake:
 
     @fail_open
     def pre_llm_call(self,session_id='',turn_id='',user_message='',platform='',conversation_history=None,**kwargs):
+        stalls=[]
+        try:
+            return self._pre_llm_call(stalls,session_id,turn_id,user_message,platform,conversation_history)
+        finally:
+            if stalls:
+                try: self.engine.stall_restarts.recover(self.engine)
+                except Exception: LOG.warning('heartbeat2 could not restart its scheduler',exc_info=True)
+
+    def _pre_llm_call(self,stalls,session_id,turn_id,user_message,platform,conversation_history):
         if delegated_child(platform): return None
         e,s=self.engine,self.engine.store
         e.refresh()
@@ -654,9 +777,9 @@ class Intake:
                       f'pending_human:{identity.platform}:{identity.chat_id}'):
             pending=s.get_meta(stamp)
             if pending:
-                owner_seen=True
                 pending=json.loads(pending)
                 if 0<=e.clock.now()-pending['at']<=3600:
+                    owner_seen=True
                     route={'thread_id':pending['thread_id']} if 'thread_id' in pending else None
                     self.count(key,pending.get('mid'),identity.platform,route)
                 s.set_meta(stamp,'')
@@ -665,6 +788,11 @@ class Intake:
         row=conversation_history[-1] if conversation_history else None
         mid=row.get('platform_message_id') if isinstance(row,dict) else None
         message_seen=bool(mid) and any(s.get_meta('human:'+d) for d in keys_for(key,mid))
+        # A message the dispatch hook saw from a bot is never the owner's, whatever chat-wide evidence says (#378).
+        # The row's own message id decides; quoted ORIGIN headers count only for a row without one.
+        if isinstance(row,dict): self._mark_bot_origins(key,owner_text(row.get('content','')))
+        ids=[mid] if mid else list(origin_sender_ids(owner_text(row.get('content','')))) if isinstance(row,dict) else []
+        bot_turn=any(s.get_meta('nonhuman:'+d) for i in ids for d in keys_for(key,i))
         secret=s.get_meta('marker_secret')
         require_tag=identity.chat_type!='dm'
         previous=self.flights.get(session_id)
@@ -717,6 +845,7 @@ class Intake:
                     fallback.post_pending(e, identity, owner, last)
                 except Exception as exc:
                     e.log.info('heartbeat2 fallback post deferred (%s)', type(exc).__name__)
+        if bot_turn: owner_seen=False
         if owner_seen:
             with s.thread_lock:
                 self.owner_turns[session_id]=turn_id
@@ -746,18 +875,29 @@ class Intake:
             s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=session_id,busy_since=now,busy_epoch=e.epoch,last_activity_at=now)
             if not parsed and not owner_seen and isinstance(user_message,str) and RESUME_NOTE.fullmatch(user_message.strip()):
                 history=list(conversation_history or [])
-                internal=False
+                internal,notes,noticed=False,0,False
                 # pre_llm_call receives a separate trailing recovery USER row;
                 # the API sanitizer later merges it into the marker USER row.
                 while history and isinstance(history[-1],dict) and history[-1].get('role')=='user' and RESUME_NOTE.fullmatch(row_text(history[-1].get('content','')).strip()):
                     # Hermes marks only internal events this way; an owner's note-only row never is.
                     internal=internal or history[-1].get('display_kind')=='internal_notification'
+                    notes+=1
                     history.pop()
+                # Hermes's own failed-turn notice for the interrupted model call sits between the wake prompt and the note.
+                # Only one notice, behind one note: a second notice belongs to another turn, whose owner message replay can
+                # drop, and a second note can be the owner's own paste.
+                if (notes==1 and history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
+                       and not history[-1].get('tool_calls')
+                       and (history[-1].get('display_kind')=='failed_turn'
+                            or row_text(history[-1].get('content','')).strip() in FAILED_TURN_NOTICES)):
+                    history.pop()
+                    noticed=True
                 row=history[-1] if history else None
                 if not internal: row=None
                 replay=marker(row_text(row.get('content','')),secret=s.get_meta('marker_secret'),require_tag=(identity.chat_type != 'dm')) if isinstance(row,dict) and row.get('role')=='user' else None
                 if replay:
                     from .poller import LOCAL_EPOCHS
+                    from .store import PROMPT_DIGEST_PREFIX, prompt_digest
                     wid,dedupe,attempt=replay
                     w,o=s.get_wake(wid),s.get_occurrence(wid,dedupe)
                     # Startup replay can reach this hook before this process's poller
@@ -766,7 +906,11 @@ class Intake:
                     # also have refunded and re-claimed the occurrence as a newer attempt;
                     # the replayed older attempt is then stale and the newer one untouched.
                     live=o is not None and o.attempt==attempt and o.state in {'claimed','started'} and o.epoch in LOCAL_EPOCHS
-                    if w and w.session_key==key and w.armed_session_id==session_id and o and o.attempt>=attempt and not live:
+                    # Hermes joins an owner's message to an unanswered prompt's row, and the notice may be for theirs: behind a
+                    # notice, only the exact prompt this wake injected is the wake's own turn, and not once the wake is done.
+                    exact=not noticed or (o is not None and o.state!='done' and sent_alone(row)
+                                          and s.get_meta(PROMPT_DIGEST_PREFIX+o.id)==prompt_digest(row_text(row.get('content','')),attempt))
+                    if exact and w and w.session_key==key and w.armed_session_id==session_id and o and o.attempt>=attempt and not live:
                         # Apply restart recovery's own fenced settlement now, so either
                         # order ends in the same state; a claimed attempt stays for its refund.
                         if o.attempt==attempt and o.state=='started':
@@ -868,7 +1012,22 @@ class Intake:
                 from .notifier import rearm_failed_wake
                 if title:=rearm_failed_wake(e,key,session_id):
                     lines.append(f"HeartBeat re-queued '{title}'; it runs as its own turn next, so only acknowledge.")
+            if e.needs_restart():
+                # The scheduler is the profile's, so any turn restarts it, once per stall (#385). Each chat that sees
+                # the stall keeps a flag for its owner's turn, which a full notice queue can't evict.
+                last_tick=s.get_meta('last_tick_at') or 'before_first_tick'
+                stalls.append(True)  # the restart waits until this transaction ends (#388)
+                # The replacement's own last_tick_at is not a new stall for an owner who was just told. A stall seen
+                # inside that hour is not stamped, so it is announced once the hour is over if it still lasts.
+                if (s.get_meta('stall_notice:'+key)!=last_tick
+                        and e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)>=3600):
+                    s.set_meta('stall_notice:'+key,last_tick)
+                    s.set_meta('stall_pending:'+key,'1')
             if not s.get_meta('human_context:'+key): return {'context':lines[0]} if lines else None
+            # A turn Hermes starts itself (goal, heartbeat, notification) or a known bot's turn is not the owner's reply:
+            # it leaves the owner's context, held reports included, for the owner's own turn (#379).
+            if agent_turn or bot_turn:
+                return {'context':lines[0]} if lines else None
             s.set_meta('human_context:'+key,'')
             from .desk import held_report_lines
             owner_session=s.get_session(key)
@@ -885,18 +1044,20 @@ class Intake:
             if count:
                 lines.append(f'{count} wakes armed in your previous conversation were stopped; /pulse list')
                 s.set_meta('switched_notice:'+key,'')
-            last_tick=s.get_meta('last_tick_at')
-            stall_notice = False
-            if e.needs_restart():
-                stamp='stall_notice:'+key
-                last_tick=last_tick or 'before_first_tick'
-                if s.get_meta(stamp)!=last_tick:
-                    e.restart()
-                    s.set_meta(stamp,last_tick)
-                    lines.append('The scheduler was stalled; it is restarting. Some wakes may be late.')
-                    stall_notice = True
             notices=json.loads(s.get_meta('notice:'+key) or '[]')
-            lines+=notices
+            # STALLED in the queue is from an older version; the poller's late notice says the same thing (#385).
+            stall_notice = bool(s.get_meta('stall_pending:'+key)) or STALLED in notices
+            # The restarted thread queues LATE for wakes the stall delayed; within the hour after STALLED, it is the same news.
+            shown_recently=e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)<3600
+            quiet=stall_notice or shown_recently
+            # A fold can join a chat's pending notice with one that already showed it: the hour guard holds here too. The flag
+            # waits rather than going, since the folded stall may be a different one still running.
+            if stall_notice and shown_recently: stall_notice=False
+            if stall_notice:
+                lines.append(STALLED)
+                s.set_meta('stall_pending:'+key,'')
+                s.set_meta('stall_shown:'+key,str(e.clock.now()))
+            lines+=[n for n in notices if not (quiet and n in (STALLED,LATE))]
             if notices: s.set_meta('notice:'+key,'[]')
             wakes=s.list_wakes(key)
             armed=sum(w.status=='active' for w in wakes); proposed=sum(w.status=='proposed' for w in wakes)
@@ -959,6 +1120,7 @@ class Intake:
         if not key: return None
         state=anchor[1]
         rows=list(origin_records(conversation_history))
+        for _,_,text in rows: self._mark_bot_origins(key,text)
         new_count=0
         platform=self.engine.store.get_session(key).platform
         def retire(fps):
@@ -971,6 +1133,8 @@ class Intake:
                 if adopt and state.unadopted[bfp]>held[bfp]:
                     state.unadopted[bfp]-=1
                     continue
+                # A bot's steer is not the owner replying, so it neither counts nor folds (#384).
+                if self._nonhuman(key,mid): continue
                 if mid: self.count(key,mid,platform)
                 else: self.human(key,platform,dedupe=dedupe(i))
                 count+=1
@@ -1063,7 +1227,8 @@ class Intake:
             state.unadopted.update(fps)
             state.tracked[id(row)]=(row,fps,fp)
             state.occupancy[fp]=current[fp]
-            new_count+=1
+            ids=list(origin_ids(text))
+            new_count+=not (ids and all(self._nonhuman(key,i) for i in ids))
         f=self.flights.get(session_id)
         if new_count and f and f.turn_id==turn_id: mark_fold(f)
         return None
@@ -1395,6 +1560,7 @@ class Intake:
 
     @fail_open
     def event(self,kind,session_id='',parent_session_id='',dedupe_extra='',**kwargs):
+        if kind=='subagent_done': self.subagent_stopped(kwargs.get('child_session_id') or '',kwargs.get('child_status') or '')
         key=self._key()
         # Board events can be profile-wide; API/subagent events must resolve to
         # their actual parent session rather than a foreign ambient turn.

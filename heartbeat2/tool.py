@@ -242,8 +242,10 @@ class Tool:
     def owner_turn_evidence(self, session_id, created_in):
         # Keyed on the turn's provenance, not the live flight: a wake turn stays one after its occurrence is stopped (#144).
         e = self.engine
+        # A turn Hermes started itself (a goal, heartbeat or internal turn) never counts, even when an owner message
+        # queued before it marked the chat as seen (#373); open_span already applies the same exclusion.
         return (created_in == 'human_turn' and bool(session_id) and bool(turn := e.intake.turns.get(session_id))
-                and e.intake.owner_turns.get(session_id) == turn)
+                and e.intake.owner_turns.get(session_id) == turn and e.intake.span_agent_turns.get(session_id) != turn)
 
     def open_span(self, args, session, session_id, flight, owner_evidence):
         e = self.engine
@@ -320,6 +322,8 @@ class Tool:
                 flight = e.intake.flight_for(session_id, s.session_key)
                 created_in = 'wake_turn' if flight or e.intake.in_wake_turn(session_id, s.session_key) else 'human_turn'
                 evidence = self.owner_turn_evidence(session_id, created_in)
+                # A turn Hermes starts itself (goal, heartbeat), or its delegate, has no flight but is not the owner's turn (#375).
+                agent_turn = created_in == 'human_turn' and e.intake.agent_turn(session_id)
                 if action == 'span':
                     return self.open_span(args, s, session_id, flight, evidence)
                 if action == 'bridge':
@@ -385,9 +389,17 @@ class Tool:
                             return {'error':'dm_only','detail':TOOL_HINT}
                     if args.get('role') and args.get('babysit'):
                         return {'error':'role_not_babysit'}
+                    if args.get('babysit') and agent_turn:
+                        return {'error':'babysit_human_turn','detail':"Babysit needs the owner's own turn; they can ask you for it."}
                     # Every wake-turn rule holds for the whole turn, also after the owner stops its occurrence (#144).
                     parent = e.store.get_wake(retained.wake_id) if retained else None
                     child_key = e.child_key(retained) if retained else ''
+                    # A turn Hermes starts itself creates under a wake turn's per-turn child limit and role-budget cap; with no
+                    # parent wake there is no rearm chain (#382). The limit is the root turn's, shared by its delegates and kept
+                    # across compression, which moves the turn id unchanged.
+                    if agent_turn and not child_key:
+                        root = e.intake.agent_turn_id(session_id)
+                        child_key = f"children:agent:{root}" if root else f"children:agent:{session_id}:{e.intake.turns.get(session_id) or ''}"
                     if args.get('role') and (args.get('trigger') or {}).get('kind') not in RECURRING_KINDS:
                         return {'error':'role_needs_recurring'}
                     parent_role = bool(parent and (parent.role or parent.trigger_json.get('own_time')))
@@ -396,7 +408,7 @@ class Tool:
                     active_count, global_active_count = cap_counts(e.store, s.session_key)
                     gate = e.policy.creation_gate(session_key=s.session_key, platform=s.platform,
                         chat_type=s.chat_type, allow_gateway_injection=e.injection_allowed(),
-                        kind=(args.get('trigger') or {}).get('kind',''), created_in=created_in,
+                        kind=(args.get('trigger') or {}).get('kind',''), created_in='wake_turn' if agent_turn else created_in,
                         depth=depth, parent_role=parent_role, children_created=children,
                         untrusted_payload=bool(retained and retained.untrusted),
                         active_count=active_count, global_active_count=global_active_count, backend=e.store.backend,
@@ -417,12 +429,13 @@ class Tool:
                              depth=depth, parent_wake_id=parent.id if parent else None,
                              status=gate.status, owner_requested=requested, role=args.get('role',False))
                     request, budget_clamps = args, {}
-                    if w.role and retained:
+                    if w.role and (retained or agent_turn):
                         cap = e.policy.role_budget(parent) if parent and parent.role else e.policy.role_turns_per_day_default
                         budget = args.get('budget',{}).get('turns_per_day',e.policy.role_turns_per_day_default)
                         if isinstance(budget,int) and not isinstance(budget,bool) and budget > cap:
                             request = {**args, 'budget':{'turns_per_day':cap}}
-                            budget_clamps['budget.turns_per_day'] = f'{budget} → {cap} (wake_turn cannot raise budget)'
+                            budget_clamps['budget.turns_per_day'] = (f'{budget} → {cap} (wake_turn cannot raise budget)' if retained
+                                                                     else f'{budget} → {cap} (agent turn cannot raise budget)')
                     result = self.prepare(w,request)
                     result.clamped.update(budget_clamps)
                     w = e.store.create_wake(result.wake)
@@ -469,7 +482,7 @@ class Tool:
                         results.append({'id':w.id, **refusal})
                         continue
                     gate = e.policy.mutation_gate(w, action=action, session_key=s.session_key,
-                        created_in=created_in, new_kind=(args.get('trigger') or {}).get('kind'),
+                        created_in='agent_turn' if agent_turn else created_in, new_kind=(args.get('trigger') or {}).get('kind'),
                         babysit=args.get('babysit'), untrusted_payload=bool(retained and retained.untrusted),
                         orphan_resume=orphan)
                     if not gate.allowed:
@@ -520,11 +533,12 @@ class Tool:
                         budget = args.get('budget',{}).get('turns_per_day')
                         if w.role and isinstance(budget,int) and not isinstance(budget,bool):
                             ceiling = e.store.owner_budget(w.id)
-                            if created_in == 'wake_turn':
+                            if created_in == 'wake_turn' or agent_turn:
                                 limit = e.policy.role_budget(w)
                                 if budget > limit:
                                     request = {**args, 'budget':{'turns_per_day':limit}}
-                                    budget_clamps['budget.turns_per_day'] = f'{budget} → {limit} (wake_turn cannot raise budget)'
+                                    budget_clamps['budget.turns_per_day'] = (f'{budget} → {limit} (wake_turn cannot raise budget)'
+                                        if created_in == 'wake_turn' else f'{budget} → {limit} (agent turn cannot raise budget)')
                             elif ceiling is not None and budget > ceiling and ceiling < e.policy.role_turns_per_day_max:
                                 # A ceiling at or above the profile maximum is enforced by that maximum's own clamp and note.
                                 # A budget the owner set is their limit: only their own /pulse budget command raises it.

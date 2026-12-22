@@ -9,6 +9,11 @@ import yaml
 
 from heartbeat2 import commands, governor
 from heartbeat2.intake import GOAL_PREFIXES, HB_PREFIX, Intake, limits_fingerprint
+
+# Hermes goal prompts as they arrive (hermes_cli/goals/manager.py, goals/kanban_loop.py at v1.0.3 and v1.0.7).
+BLOCKER_PROMPT = '[Checking the blocker on your paused goal]\nGoal: ship the report'
+KANBAN_PROMPT = '[Continuing toward this kanban task — judge says it is not done yet]\nReason: no summary yet'
+FINALIZE_PROMPT = '[The work looks complete, but the task is still open]\nReason: no terminal board call'
 from heartbeat2.model import RUN_KEY_PREFIX, span_next_due
 from heartbeat2.policy import Policy
 from heartbeat2.poller import Poller
@@ -61,15 +66,16 @@ def test_settings_schema_bounds_and_fingerprint():
 
 
 @pytest.mark.parametrize('case', ['unproved', 'expired', 'other_wake', 'other_session', 'missing_sid',
-                                  'goal', 'goal_quality', 'heartbeat', 'prefixed_history',
+                                  'goal', 'goal_quality', 'goal_blocker', 'kanban_goal', 'kanban_finalize', 'heartbeat', 'prefixed_history',
                                   'invalid_flight', 'other_chat_owner', 'backend', 'backend_unavailable'])
 def test_open_requires_current_chat_owner_or_valid_own_time_flight(engine, monkeypatch, case):
     e = engine
     w = own(e)
     sid = 'sid'
     expected = 'not_owner_turn'
-    if case in {'goal', 'goal_quality', 'heartbeat'}:
-        owner(e, {'goal': GOAL_PREFIXES[0], 'goal_quality': GOAL_PREFIXES[1], 'heartbeat': HB_PREFIX}[case])
+    if case in {'goal', 'goal_quality', 'goal_blocker', 'kanban_goal', 'kanban_finalize', 'heartbeat'}:
+        owner(e, {'goal': GOAL_PREFIXES[0], 'goal_quality': GOAL_PREFIXES[1], 'goal_blocker': BLOCKER_PROMPT,
+                  'kanban_goal': KANBAN_PROMPT, 'kanban_finalize': FINALIZE_PROMPT, 'heartbeat': HB_PREFIX}[case])
     elif case == 'prefixed_history':
         owner(e, history=[{'role': 'user', 'content': HB_PREFIX}])
     elif case == 'expired':
@@ -134,7 +140,7 @@ def test_open_inside_own_time_does_not_count_parent_or_create_a_wake(engine, dis
     assert e.store.span_turns_used(rows(e, span)) == 1
 
 
-@pytest.mark.parametrize('prefix', [GOAL_PREFIXES[0], HB_PREFIX])
+@pytest.mark.parametrize('prefix', [GOAL_PREFIXES[0], BLOCKER_PROMPT, KANBAN_PROMPT, FINALIZE_PROMPT, HB_PREFIX])
 def test_span_prefix_refusal_follows_own_time_flight_across_compaction(engine, prefix):
     e = engine
     w = own(e)

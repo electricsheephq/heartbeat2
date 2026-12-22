@@ -1,5 +1,42 @@
 # Changelog
 
+## 0.6.8 — 2026-12-23
+
+- **Bot messages are recognised in more places.** A bot's message is recorded as a bot's whatever its text says, under both message ids Hermes gives (plain, and hashed as redacted ORIGIN headers use). A bot's message that reaches a busy chat skips the dispatch hook; on Hermes 0.23.2 and later its `from_bot` ORIGIN header now marks it. A bot's steer folded into a running wake no longer counts as the owner replying or as owner activity. (PR #389)
+- **More turns Hermes starts itself are agent turns on Desktop and the TUI.** A `/loop` wakeup and the poller's single process notices (a process exit, a watch match, a process heartbeat, and the watch-disabled and overflow messages) arrive there with no display kind. They are now recognised by their fixed Hermes text, as goal continuations are. (PR #393)
+- **Agent turns create under wake-turn limits.** A turn Hermes starts itself, with its delegates and across compression, creates at most 2 non-role wakes, and a role it creates is capped at the default daily budget. (PR #394)
+- **Stall recovery restarts once per stall and tells the owner once.** Each process restarts a stalled scheduler at most once every 10 minutes, in any non-wake turn, and retries a restart that never ticks. The owner hears of a stall once: a full notice queue can't push it out, a compacted chat keeps it, and the scheduler's own "Some wakes were late" note is folded into it for the hour after. (PR #387)
+- **A compressed delegate of an agent turn stays an agent turn.** With `compression.in_place` off, a delegate of a goal, heartbeat or notification turn passed the owner-only gates and the creation limit once it compressed, because Hermes's tip lookup skips a delegate's own compression continuations. HeartBeat now follows Hermes's verified compression lineage back to the delegate. (PR #396)
+- Known limits:
+  - A bot message queued while the chat is busy still gets owner credit (#391). A forged `from_bot` header can deny an owner steer its credit (#390).
+  - An owner message that starts with a Hermes `/loop` or process-notice header is treated as an agent turn for that one message.
+  - Hidden Desktop sends stay agent turns (#383). Attachment-wrapped `/loop` ticks, slash-command loops and Kanban batches need a Hermes signal (#392).
+  - On Hermes 0.23.x with `compression.in_place` off, a finished sub-delegate that is continued after its parent delegate compressed can take over the parent's agent record, so the parent then passes as the owner. Hermes 1.0.2 fixed the cause (#395).
+  - A process that no longer serves the profile can still report a stall (#388).
+  - On Hermes 0.21, a silent wake that a planned stop interrupts can show its reply when Hermes resumes the chat (#345, #399, #400, #401). Hermes 0.23.1 and later don't replay the turn.
+- Rolling back to 0.6.7 needs no database step.
+
+## 0.6.7 — 2026-12-22
+
+- **Turns Hermes starts itself no longer count as the owner's.** HeartBeat now treats these as agent turns wherever it decides what the owner asked for: a standing-goal continuation, a goal blocker check, a kanban goal-loop prompt, a Hermes heartbeat, an internal notification, and any delegate one of them starts.
+  - Three more Hermes goal prompts are recognised: the paused-goal blocker check and both kanban goal-loop templates. (PR #372)
+  - Such a turn never counts as the owner asking for a wake, even when an owner message waiting in the queue marked the chat. `owner_asked` arming in it is refused with `owner_asked_ignored: not_owner_turn`. The owner's own turn still counts. (PR #374)
+  - Owner-only actions refuse it, as they already refused a wake turn. That covers:
+    - editing, pausing or cancelling a wake the owner created;
+    - resuming a wake the governor or `/pulse pause` paused;
+    - setting babysit, or clearing or resuming a babysit wake;
+    - raising a role's budget (it is clamped).
+    A delegate keeps this for its whole run, including after its own compression or after the parent is interrupted. Wake turns also can no longer clear babysit with `babysit: false`. (PR #377)
+  - It leaves the owner's held reports and notices for the owner's own turn instead of taking them and marking them reported. While an owner message is pending for the chat, a stalled scheduler is still restarted in it and the owner hears of the stall in their own turn; otherwise an alive but stalled scheduler waits for the owner's next message, as before (a stopped scheduler thread is always restarted). (PR #381)
+- **A known bot's message never counts as the owner's.** Once the gateway has marked a message as from a bot, its turn gets no owner evidence. That holds whether the bot is identified by the message's own id or, for a row without one, by the ids in its ORIGIN header, and even when an owner message waiting in the queue marked the chat. A bot's turn also leaves held reports for the owner. A pending owner stamp counts only within its one-hour window. (PR #380)
+- Known limits:
+  - An owner who types a message starting with one of Hermes's reserved goal or heartbeat headers loses owner status for that one message; typing the request normally works.
+  - Hidden Desktop and TUI sends the owner starts are also treated as agent turns for now (#383).
+  - Some bot messages are never marked (#384).
+  - Stall recovery is still keyed per chat (#385).
+- CI now also loads the plugin and runs the gateway E2E suite against Hermes v1.0.7. (PR #369)
+- Rolling back to 0.6.6 needs no database step.
+
 ## 0.6.6 — 2026-12-18
 
 - **A wake that lands mid-conversation triages instead of taking the thread over.** When the owner wrote in the last 30 minutes, after the wake was armed and after the chat's last wake turn, the wake's contract changes:

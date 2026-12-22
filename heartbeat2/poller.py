@@ -25,7 +25,7 @@ from .grants import armed_thread, destination_changed, dm_only_refuses, grant_sc
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
-                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
+                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call)
 from . import delivery, fallback, governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
@@ -82,6 +82,24 @@ def provider_early_attempt_available(w,health):
     return provider_exempt(w) and w.id not in health.get('exempt_attempted',())
 
 
+class StallRestarts:
+    """This process's stall restarts: at most one every 10 minutes, whichever hook or engine view sees the stall.
+
+    The limit is time alone: a replacement writes last_tick_at when its first tick starts, before that tick completes,
+    and one that still hasn't ticked 10 minutes later is replaced again. One lock covers the check, the restart and the
+    record. Call it outside a store transaction: a restart takes the runtime's lock, which another thread can hold while
+    it opens the store (#388)."""
+    def __init__(self):
+        self._lock,self._at=Lock(),None
+
+    def recover(self,engine):
+        with self._lock:
+            now=engine.clock.monotonic()
+            if self._at is not None and now-self._at<600 or not engine.needs_restart(): return
+            engine.restart()
+            self._at=engine.clock.monotonic()  # the restart can wait for the runtime's lock first
+
+
 class Poller:
     def __init__(self,ctx,store,policy,clock,*,paused=check_paused,jitter=None,
                  compression_tip=None,session_key_fn=None,probe_runner=None,boot_at=None):
@@ -90,6 +108,7 @@ class Poller:
         # Hermes reads are timed where they are bound, so every caller, in any module, is covered.
         self.paused,self.jitter=hermes_call('estop')(paused),jitter or (lambda: random.uniform(-1,1))
         self.compression_tip=hermes_call('compression_tip')(compression_tip or self._compression_tip)
+        self.compressed_from=hermes_call('lineage')(self._compressed_from)
         self._chat_keys={}
         self._missing_chat_keys={}
         from .intake import Intake
@@ -116,6 +135,7 @@ class Poller:
         self.signal=lambda: None
         self.hook_flights=lambda: self.intake.flights  # A runtime points its runner at the hook engine's flights.
         self.needs_restart=self._needs_restart
+        self.stall_restarts=StallRestarts()
         from .notifier import NotificationWorker
         self.notifications=NotificationWorker(store)
         self._owns_notifications=True
@@ -166,13 +186,14 @@ class Poller:
     def acquire(self):
         if self.closed or not self.eligible(): return False
         if self._lock_file is not None: return True
-        f=open(self.store.path.parent/('poller-backend.lock' if self.store.backend else 'poller.lock'),'a+')
+        f=open(self._lock_path(),'a+')
         try:
             fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
         except BlockingIOError:
             f.close()
             return False
         self._lock_file=f
+        serving.held_locks().add(self._lock_path())
         try:
             # Another process held the lock since this one last did: recover as a takeover.
             # (An in-process replacement keeps its live turns.)
@@ -183,8 +204,17 @@ class Poller:
             raise
         return True
 
+    def _lock_path(self):
+        return os.path.realpath(self.store.path.parent/('poller-backend.lock' if self.store.backend else 'poller.lock'))
+
+    def lock_held_here(self):
+        """After a failed acquire(): another poller of this process holds the lock, a replaced or reloaded one that hasn't
+        let go. A version before 0.6.9 didn't record its locks; the epoch its holder wrote carries this process's nonce."""
+        return self._lock_path() in serving.held_locks() or f':{serving.process_nonce()}.' in (self.store.get_meta('epoch') or '')
+
     def release(self):
         if self._lock_file:
+            serving.held_locks().discard(self._lock_path())
             fcntl.flock(self._lock_file,fcntl.LOCK_UN)
             self._lock_file.close()
             self._lock_file=None
@@ -345,6 +375,30 @@ class Poller:
                 record=store.sessions.get(sid)
                 return (True,record.parent_session_id) if record is not None else (False,None)
             yield parent_of
+
+    def _compression_lineage(self,sid):
+        """Hermes's verified compression lineage of sid, oldest first: each hop a continuation of a parent that ended by
+        compression. It stops at a branch, delegation, reset or tool child, and is sid alone for those."""
+        try:
+            from persistence_assembly import open_persistence_reader
+        except ImportError:
+            from hermes_state import SessionDB
+            with SessionDB(db_path=self.ctx._manager.home_path/'state.db',read_only=True) as db:
+                return list(db.get_compression_lineage(sid))
+        with open_persistence_reader(self.ctx._manager.home_path) as store:
+            return list(store.lineage.resume_lineage_ids(sid))
+
+    def _compressed_from(self,sid,known):
+        """The latest of known that sid continues by compression, or ''. Hermes's tip lookup never follows a delegate's
+        own continuations (#395); its verified lineage does, so only a true continuation matches, never a delegate,
+        branch or other child that merely has a known session as its stored parent."""
+        if not sid or not known: return ''
+        try:
+            lineage=self._compression_lineage(sid)
+        except Exception:
+            return ''
+        if sid not in lineage: return ''
+        return next((old for old in reversed(lineage[:lineage.index(sid)]) if old in known),'')
 
     @hermes_call('lineage')
     def _local_ancestors(self,live):
@@ -1252,7 +1306,8 @@ class Poller:
                         s.set_meta('restart_due:'+w.id,'')
                     s.cas_wake(w.id,'active',expected_version=w.version,next_due_at=due.next_due_at)
                     if due.state=='pending' and getattr(self,'_tick_started_wall',now)-float(due.dedupe_key[2:])>15:
-                        self.notice(w.session_key,'Some wakes were late / scheduler was stalled.')
+                        from .intake import LATE
+                        self.notice(w.session_key,LATE)
                     if due.state=='missed':
                         self.terminal_one_shot(s.get_wake(w.id))
                         when=datetime.fromtimestamp(float(due.dedupe_key[2:]),zone(tz))
@@ -1866,6 +1921,8 @@ class Poller:
             digest=hashlib.sha256(text.encode(errors='surrogatepass')).hexdigest()
             resend.update(prompt_attempt=o.attempt,prompt_size=len(text),prompt_digest=digest)
             s.set_meta(BACKEND_REINJECT_PREFIX+o.id,json.dumps(resend))
+        else:
+            s.set_meta(PROMPT_DIGEST_PREFIX+o.id,prompt_digest(text,o.attempt))
         inject_raised=False
         try: accepted=hermes_call('inject')(self.ctx.inject_message)(text,session_key=self.deliver_key(w,session))
         except Exception as exc:

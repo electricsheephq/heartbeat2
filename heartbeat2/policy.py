@@ -533,7 +533,8 @@ class Policy:
                 return Gate(False, "needs_owner_ok")
         if created_in == "wake_turn" and untrusted_payload and kind != "at":
             return Gate(False, "untrusted_rearm")
-        if (wake.babysit if babysit is None else babysit) and created_in != "human_turn":
+        # Babysit is the owner's: outside their turn, a babysit wake is not changed or resumed, and none is made (#375).
+        if (wake.babysit or (babysit and action == "update")) and created_in != "human_turn":
             return Gate(False, "babysit_human_turn")
         return Gate(True, status=wake.status)
 
