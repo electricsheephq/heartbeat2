@@ -476,8 +476,10 @@ def test_tui_probe_observes_real_hermes_queue_and_drain(hosts, monkeypatch, capl
             # Hermes v1.0.8 keeps an injected prompt apart from the owner's text in the queue; before it, they merged.
             queue = [session['queued_prompt'], *session.get('queued_prompts', [])]
             text = '\n\n'.join(entry['text'] for entry in queue)
-            assert text.startswith('Owner text\n\n') and text.endswith('Later owner text')
-            assert len(queue) in (1, 3)
+            assert text.startswith('Owner text\n\n')
+            assert text.endswith('\n\nLater owner text')
+            assert text.count(marker) == 1
+            assert len(queue) == 1 or [marker in entry['text'] for entry in queue] == [False, True, False]
         elif queued_first == 'image':
             assert session['queued_prompt']['image_paths'] == ['fixture.png']
             assert marker in session['queued_prompts'][0]['text']
