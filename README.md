@@ -496,7 +496,7 @@ HERMES_HOME=$(mktemp -d) HERMES_DISABLE_LAZY_INSTALLS=1 HEARTBEAT2_REQUIRE_HERME
 python -m bench.run --baseline --gate --out bench-out  # simulation benchmark + gate
 ```
 
-CI runs the unit tests on Ubuntu and macOS with Python 3.11, 3.13 and 3.14. It also runs the real-loader integration test against Hermes v0.21.6, v0.23.5, v1.0.2, v1.0.7 and a pinned main commit. A mutant test applies known-bad changes to a temporary copy of the engine (replayed slots, claim CAS off, flock off, estop off, raw transform, cancel-on-reply off and more), and checks that the benchmark gate fails for each one. That keeps the gate from becoming a tautology.
+CI runs the unit tests on Ubuntu and macOS with Python 3.11, 3.13 and 3.14. It also runs the real-loader integration test against Hermes v0.21.6, v0.23.5, v1.0.2, v1.0.7, v1.0.8 and a pinned main commit. A mutant test applies known-bad changes to a temporary copy of the engine (replayed slots, claim CAS off, flock off, estop off, raw transform, cancel-on-reply off and more), and checks that the benchmark gate fails for each one. That keeps the gate from becoming a tautology.
 
 ## Links
 [Releases](https://github.com/electricsheephq/heartbeat2/releases) · [Changelog](https://github.com/electricsheephq/heartbeat2/blob/main/CHANGELOG.md) · [Contributing](https://github.com/electricsheephq/heartbeat2/blob/main/CONTRIBUTING.md) · [Security policy](https://github.com/electricsheephq/heartbeat2/blob/main/SECURITY.md) · [License (Apache-2.0)](https://github.com/electricsheephq/heartbeat2/blob/main/LICENSE) · [Report a bug](https://github.com/electricsheephq/heartbeat2/issues/new?template=bug_report.yml)
