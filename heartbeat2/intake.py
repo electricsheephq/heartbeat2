@@ -855,16 +855,18 @@ class Intake:
             s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=session_id,busy_since=now,busy_epoch=e.epoch,last_activity_at=now)
             if not parsed and not owner_seen and isinstance(user_message,str) and RESUME_NOTE.fullmatch(user_message.strip()):
                 history=list(conversation_history or [])
-                internal=False
+                internal,notes=False,0
                 # pre_llm_call receives a separate trailing recovery USER row;
                 # the API sanitizer later merges it into the marker USER row.
                 while history and isinstance(history[-1],dict) and history[-1].get('role')=='user' and RESUME_NOTE.fullmatch(row_text(history[-1].get('content','')).strip()):
                     # Hermes marks only internal events this way; an owner's note-only row never is.
                     internal=internal or history[-1].get('display_kind')=='internal_notification'
+                    notes+=1
                     history.pop()
                 # Hermes's own failed-turn notice for the interrupted model call sits between the wake prompt and the note.
-                # Only one: a second notice belongs to another turn, whose owner message replay can drop.
-                if (history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
+                # Only one notice, behind one note: a second notice belongs to another turn, whose owner message replay can
+                # drop, and a second note can be the owner's own paste.
+                if (notes==1 and history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
                        and not history[-1].get('tool_calls')
                        and (history[-1].get('display_kind')=='failed_turn'
                             or row_text(history[-1].get('content','')).strip() in FAILED_TURN_NOTICES)):

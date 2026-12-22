@@ -59,12 +59,14 @@ RESULT = {'role': 'tool', 'tool_call_id': 't1', 'content': '{"results": []}'}
     # The owner pasted the resume note after the wake failed, and a stop interrupted that turn. Two stops within one wake
     # replay as the same rows, so neither is silenced (#400).
     [FAILED, {'role': 'user', 'content': NOTE}, FAILED],
+    [FAILED, {'role': 'user', 'content': NOTE}],         # The same paste, then a crash that wrote no notice.
     # Hermes's replay drops an owner message that reads as a system note, so an owner's stopped turn can look like the
     # wake's own tool calls (#399).
     [FAILED, CALL, RESULT],
     [FAILED, FAILED],
     [CALL, RESULT],
-], ids=['owner-pasted-note-or-two-stops', 'owner-row-dropped', 'owner-row-dropped-model-call', 'after-tool-call'])
+], ids=['owner-pasted-note-or-two-stops', 'owner-pasted-note-then-crash',
+        'owner-row-dropped', 'owner-row-dropped-model-call', 'after-tool-call'])
 def test_rows_that_could_be_an_owners_turn_are_never_silenced(engine, after):
     w, o = interrupted(engine)
     history = resumed_history(w, o, None)
