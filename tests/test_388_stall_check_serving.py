@@ -4,6 +4,7 @@ import threading
 
 import pytest
 
+from heartbeat2 import serving
 from heartbeat2.intake import STALLED
 from heartbeat2.poller import Poller
 from heartbeat2.store import Store
@@ -59,7 +60,6 @@ def test_a_gateway_waiting_for_another_process_lock_never_looks_stalled(tmp_path
 
 def test_a_bootstrap_stuck_after_an_idle_pass_is_a_stall(tmp_path, clock, monkeypatch):
     # Review: the idle mark must not outlive the idling, whatever call hangs next.
-    from heartbeat2 import serving
     ctx = GatewayCtx(tmp_path, settings=SETTINGS)
     ctx.runner.served = False
     rt = boot(ctx, clock)
@@ -98,16 +98,18 @@ def test_a_replacement_waiting_for_its_own_stuck_predecessor_is_still_a_stall(tm
         unload(ctx)
 
 
-@pytest.mark.parametrize('stuck_in', ['tick', 'reconcile'])
-def test_a_thread_stuck_across_a_plugin_reload_is_still_a_stall(tmp_path, clock, monkeypatch, stuck_in):
+@pytest.mark.parametrize('stuck_in, recorded', [('tick', True), ('reconcile', True), ('tick', False)],
+                         ids=['tick', 'before-the-epoch', 'tick-of-an-older-version'])
+def test_a_thread_stuck_across_a_plugin_reload_is_still_a_stall(tmp_path, clock, monkeypatch, stuck_in, recorded):
     # The new runtime doesn't know the old one's thread, which still holds the lock. In reconcile it hasn't written its
-    # epoch yet.
+    # epoch yet. Versions before 0.6.9 didn't record the locks they hold.
     entered, leave = threading.Event(), threading.Event()
     monkeypatch.setattr(Poller, stuck_in, lambda self: (entered.set(), leave.wait(20)))
     old, new = (GatewayCtx(tmp_path, settings=SETTINGS) for _ in range(2))
     boot(old, clock)
     try:
         assert entered.wait(10)
+        if not recorded: serving.held_locks().clear()
         unload(old)
         rt = boot(new, clock)
         assert until(lambda: rt._runner is not None and rt._runner.lock_held_here())
@@ -118,15 +120,34 @@ def test_a_thread_stuck_across_a_plugin_reload_is_still_a_stall(tmp_path, clock,
         unload(new)
 
 
-def test_a_released_lock_is_no_longer_held_here(engine):
-    assert engine.acquire() and not engine.lock_held_here()
+def test_a_released_lock_is_no_longer_recorded(engine):
+    assert engine.acquire()
     other = Poller(engine.ctx, engine.store, engine.policy, engine.clock)
     try:
-        assert other.lock_held_here() and not other.acquire()
+        assert not other.acquire() and other.lock_held_here()
         engine.release()
-        assert not other.lock_held_here()
+        assert engine._lock_path() not in serving.held_locks()
     finally:
         other.close()
+
+
+def test_a_process_that_lost_the_lock_to_another_one_is_idle(tmp_path, clock):
+    # It wrote the last epoch before it stopped serving; the new holder's epoch replaces it.
+    ctx = GatewayCtx(tmp_path, settings=SETTINGS)
+    rt = boot(ctx, clock)
+    try:
+        assert until(lambda: holds(rt))
+        ctx.runner.served = False
+        assert until(lambda: not holds(rt))
+        with open(tmp_path / 'plugin-data/heartbeat2/poller.lock', 'a+') as other:
+            fcntl.flock(other, fcntl.LOCK_EX)
+            rt._engine.store.set_meta('epoch', '1:1.0:' + 'f' * 32 + '.other')
+            ctx.runner.served = True
+            assert idle(rt)
+            clock.advance(200)
+            assert idle(rt) and not rt.needs_restart()
+    finally:
+        unload(ctx)
 
 
 def test_a_failed_restart_does_not_use_up_the_ten_minutes(engine):

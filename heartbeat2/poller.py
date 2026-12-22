@@ -208,8 +208,9 @@ class Poller:
         return os.path.realpath(self.store.path.parent/('poller-backend.lock' if self.store.backend else 'poller.lock'))
 
     def lock_held_here(self):
-        """Another poller of this process holds the lock: a replaced or reloaded one that hasn't let go."""
-        return self._lock_file is None and self._lock_path() in serving.held_locks()
+        """After a failed acquire(): another poller of this process holds the lock, a replaced or reloaded one that hasn't
+        let go. A version before 0.6.9 didn't record its locks; the epoch its holder wrote carries this process's nonce."""
+        return self._lock_path() in serving.held_locks() or f':{serving.process_nonce()}.' in (self.store.get_meta('epoch') or '')
 
     def release(self):
         if self._lock_file:
