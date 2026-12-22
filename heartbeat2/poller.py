@@ -90,6 +90,7 @@ class Poller:
         # Hermes reads are timed where they are bound, so every caller, in any module, is covered.
         self.paused,self.jitter=hermes_call('estop')(paused),jitter or (lambda: random.uniform(-1,1))
         self.compression_tip=hermes_call('compression_tip')(compression_tip or self._compression_tip)
+        self.compressed_from=hermes_call('lineage')(self._compressed_from)
         self._chat_keys={}
         self._missing_chat_keys={}
         from .intake import Intake
@@ -345,6 +346,30 @@ class Poller:
                 record=store.sessions.get(sid)
                 return (True,record.parent_session_id) if record is not None else (False,None)
             yield parent_of
+
+    def _compression_lineage(self,sid):
+        """Hermes's verified compression lineage of sid, oldest first: each hop a continuation of a parent that ended by
+        compression. It stops at a branch, delegation, reset or tool child, and is sid alone for those."""
+        try:
+            from persistence_assembly import open_persistence_reader
+        except ImportError:
+            from hermes_state import SessionDB
+            with SessionDB(db_path=self.ctx._manager.home_path/'state.db',read_only=True) as db:
+                return list(db.get_compression_lineage(sid))
+        with open_persistence_reader(self.ctx._manager.home_path) as store:
+            return list(store.lineage.resume_lineage_ids(sid))
+
+    def _compressed_from(self,sid,known):
+        """The latest of known that sid continues by compression, or ''. Hermes's tip lookup never follows a delegate's
+        own continuations (#395); its verified lineage does, so only a true continuation matches, never a delegate,
+        branch or other child that merely has a known session as its stored parent."""
+        if not sid or not known: return ''
+        try:
+            lineage=self._compression_lineage(sid)
+        except Exception:
+            return ''
+        if sid not in lineage: return ''
+        return next((old for old in reversed(lineage[:lineage.index(sid)]) if old in known),'')
 
     @hermes_call('lineage')
     def _local_ancestors(self,live):
