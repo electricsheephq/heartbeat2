@@ -35,6 +35,7 @@ def test_a_wake_a_planned_stop_interrupted_resumes_silently(engine, typed):
     finish(engine)
     assert engine.store.get_wake(w.id).model_turns == w.model_turns + 1
     assert engine.daily(KEY)['model_turns'] == before + 1
+    assert engine.store.get_wake(w.id).status_reason == 'resumed_after_restart'
 
 
 def test_a_finished_answer_after_the_wake_prompt_still_ends_the_match(engine):
@@ -72,6 +73,7 @@ def test_a_wake_stopped_mid_turn_resumes_silently(engine, after):
     finish(engine)
     assert engine.store.get_wake(w.id).model_turns == w.model_turns + 1
     assert engine.daily(KEY)['model_turns'] == before + 1
+    assert engine.store.get_wake(w.id).status_reason == 'resumed_after_restart'
 
 
 def test_an_owner_turn_stopped_after_a_tool_call_is_never_silenced(engine):

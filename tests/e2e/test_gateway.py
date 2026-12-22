@@ -315,9 +315,13 @@ def test_planned_restart_during_a_silent_wake(make_rig):
              if t != HERMES_INTERRUPTED_NOTICE and not (t.startswith("⚠️") and "shutting down" in t)]
     assert not shown, "restart-resumed wake turn emitted visible text"
     assert rig.occurrence(wid)["delivered"] == 0
+    reason = next(w for w in rig.rows("wakes") if w["id"] == wid)["status_reason"]
     if rig.session_authority():
         # Hermes settles the lost wake itself. If it ever runs it again, its resume note must match RESUME_NOTE.
         assert len(rig.llm.main_requests()) == requests_before, "Hermes replayed the interrupted wake"
+    else:
+        # Hermes 0.21 replays the interrupted turn: the plugin recognised it as the wake's, not just got lucky (#345).
+        assert reason == "resumed_after_restart", reason
 
 
 def hermes_settles_skipped_turns():
