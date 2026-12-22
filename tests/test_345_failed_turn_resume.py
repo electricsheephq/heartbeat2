@@ -62,8 +62,9 @@ RESULT = {'role': 'tool', 'tool_call_id': 't1', 'content': '{"results": []}'}
     # Hermes's replay drops an owner message that reads as a system note, so an owner's stopped turn can look like the
     # wake's own tool calls (#399).
     [FAILED, CALL, RESULT],
+    [FAILED, FAILED],
     [CALL, RESULT],
-], ids=['owner-pasted-note-or-two-stops', 'owner-row-dropped', 'after-tool-call'])
+], ids=['owner-pasted-note-or-two-stops', 'owner-row-dropped', 'owner-row-dropped-model-call', 'after-tool-call'])
 def test_rows_that_could_be_an_owners_turn_are_never_silenced(engine, after):
     w, o = interrupted(engine)
     history = resumed_history(w, o, None)

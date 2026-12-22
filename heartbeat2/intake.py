@@ -855,7 +855,8 @@ class Intake:
                     internal=internal or history[-1].get('display_kind')=='internal_notification'
                     history.pop()
                 # Hermes's own failed-turn notice for the interrupted model call sits between the wake prompt and the note.
-                while (history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
+                # Only one: a second notice belongs to another turn, whose owner message replay can drop.
+                if (history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
                        and not history[-1].get('tool_calls')
                        and (history[-1].get('display_kind')=='failed_turn'
                             or row_text(history[-1].get('content','')).strip() in FAILED_TURN_NOTICES)):
