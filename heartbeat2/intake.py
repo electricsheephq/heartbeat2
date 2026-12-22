@@ -850,19 +850,15 @@ class Intake:
                 internal=False
                 # pre_llm_call receives a separate trailing recovery USER row;
                 # the API sanitizer later merges it into the marker USER row.
-                # Between the wake prompt and the note sit what the interrupted turn left: Hermes's failed-turn notice for an
-                # interrupted model call (#345), the wake's own tool calls and results when it was stopped after one (#399),
-                # and an earlier note and notice when a second stop interrupted the resumed turn (#400). An answer the turn
-                # finished, or any owner row, ends the walk.
-                while history and isinstance(history[-1],dict):
-                    last=history[-1]
-                    role,text=last.get('role'),row_text(last.get('content','')).strip()
-                    if role=='user' and RESUME_NOTE.fullmatch(text):
-                        # Hermes marks only internal events this way; an owner's note-only row never is.
-                        internal=internal or last.get('display_kind')=='internal_notification'
-                    elif not (role=='tool' or role=='assistant' and (last.get('tool_calls')
-                              or last.get('display_kind')=='failed_turn' or text in FAILED_TURN_NOTICES)):
-                        break
+                while history and isinstance(history[-1],dict) and history[-1].get('role')=='user' and RESUME_NOTE.fullmatch(row_text(history[-1].get('content','')).strip()):
+                    # Hermes marks only internal events this way; an owner's note-only row never is.
+                    internal=internal or history[-1].get('display_kind')=='internal_notification'
+                    history.pop()
+                # Hermes's own failed-turn notice for the interrupted model call sits between the wake prompt and the note.
+                while (history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
+                       and not history[-1].get('tool_calls')
+                       and (history[-1].get('display_kind')=='failed_turn'
+                            or row_text(history[-1].get('content','')).strip() in FAILED_TURN_NOTICES)):
                     history.pop()
                 row=history[-1] if history else None
                 if not internal: row=None

@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -320,7 +321,11 @@ def test_planned_restart_during_a_silent_wake(make_rig):
         # Hermes settles the lost wake itself. If it ever runs it again, its resume note must match RESUME_NOTE.
         assert len(rig.llm.main_requests()) == requests_before, "Hermes replayed the interrupted wake"
     else:
-        # Hermes 0.21 replays the interrupted turn: the plugin recognised it as the wake's, not just got lucky (#345).
+        # Hermes 0.21 replays the interrupted turn. Its failed-turn notice proves the stop took the path of #345.
+        with sqlite3.connect(f"file:{rig.gateway.hermes_home / 'state.db'}?mode=ro", uri=True, timeout=5) as con:
+            notices = con.execute("SELECT count(*) FROM messages WHERE role='assistant' AND content LIKE ?",
+                                  ("Your request was not processed.%",)).fetchone()[0]
+        assert notices, "the stop landed before the agent held the turn"
         assert reason == "resumed_after_restart", reason
 
 
