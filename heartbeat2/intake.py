@@ -444,8 +444,11 @@ class Intake:
         if sid in self.agent_children: return True
         # Follow a delegate's own compression to its new session id, as _child does.
         if sid and self.agent_children and sid not in self.bindings and sid not in self.flights:
-            for old in list(self.agent_children):
-                if self.engine.compression_tip(old)!=sid: continue
+            old=next((old for old in list(self.agent_children) if self.engine.compression_tip(old)==sid),'')
+            # Hermes's tip lookup skips a delegate's own continuations when compression starts a new session (#395):
+            # look from the new segment back through its stored parents.
+            old=old or self.engine.compressed_from(sid,frozenset(self.agent_children))
+            if old in self.agent_children:
                 self.agent_children[sid]=self.agent_children.pop(old)
                 if old in self.agent_child_turns: self.agent_child_turns[sid]=self.agent_child_turns.pop(old)
                 return True

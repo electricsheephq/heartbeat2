@@ -90,6 +90,7 @@ class Poller:
         # Hermes reads are timed where they are bound, so every caller, in any module, is covered.
         self.paused,self.jitter=hermes_call('estop')(paused),jitter or (lambda: random.uniform(-1,1))
         self.compression_tip=hermes_call('compression_tip')(compression_tip or self._compression_tip)
+        self.compressed_from=hermes_call('lineage')(self._compressed_from)
         self._chat_keys={}
         self._missing_chat_keys={}
         from .intake import Intake
@@ -345,6 +346,22 @@ class Poller:
                 record=store.sessions.get(sid)
                 return (True,record.parent_session_id) if record is not None else (False,None)
             yield parent_of
+
+    def _compressed_from(self,sid,known):
+        """The first of known that sid descends from through its stored parents, or ''. Hermes's tip lookup never follows
+        a delegate's own compression continuations (#395), so a delegate's new segment is matched from below."""
+        if not sid or not known: return ''
+        try:
+            with self._session_parents() as parent_of:
+                seen={sid}
+                found,parent=parent_of(sid)
+                while found and parent and parent not in seen and len(seen)<64:
+                    if parent in known: return parent
+                    seen.add(parent)
+                    found,parent=parent_of(parent)
+        except Exception:
+            pass
+        return ''
 
     @hermes_call('lineage')
     def _local_ancestors(self,live):
