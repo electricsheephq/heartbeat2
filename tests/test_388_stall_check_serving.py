@@ -69,6 +69,36 @@ def test_a_replacement_waiting_for_its_own_stuck_predecessor_is_still_a_stall(tm
         unload(ctx)
 
 
+def test_a_tick_stuck_across_a_plugin_reload_is_still_a_stall(tmp_path, clock, monkeypatch):
+    # The new runtime doesn't know the old one's thread, which still holds the lock.
+    entered, leave = threading.Event(), threading.Event()
+    monkeypatch.setattr(Poller, 'tick', lambda self: (entered.set(), leave.wait(20)))
+    old, new = (GatewayCtx(tmp_path, settings=SETTINGS) for _ in range(2))
+    boot(old, clock)
+    try:
+        assert entered.wait(10)
+        unload(old)
+        rt = boot(new, clock)
+        assert until(lambda: rt._runner is not None and rt._runner._lock_file is None)
+        clock.advance(200)
+        assert not until(lambda: rt._idle, timeout=.3) and rt.needs_restart()
+    finally:
+        leave.set()
+        unload(new)
+
+
+def test_a_failed_restart_does_not_use_up_the_ten_minutes(engine):
+    e = engine
+    restarts = stall(e)
+    works = e.restart
+    def fail(): raise RuntimeError('no thread')
+    e.restart = fail
+    goal_turn(e, turn_id='g1')
+    e.restart = works
+    goal_turn(e, turn_id='g2')
+    assert restarts == [True]
+
+
 def test_the_restart_runs_after_the_hooks_transaction(engine):
     # A restart takes the runtime's lock, which another thread can hold while it opens the store.
     e = engine

@@ -333,9 +333,11 @@ class Runtime:
         last=self._last_tick_monotonic if self._last_tick_monotonic is not None else self._started_monotonic
         return self.clock.monotonic()-max(last,self._active_monotonic)>180
 
-    def _replacing(self):
-        """An earlier bootstrap of this process still runs, so the lock this one waits for may be ours: a real stall."""
-        return any(t.is_alive() for t in tuple(self._threads) if t is not threading.current_thread())
+    def _own_lock(self,store):
+        """This process may hold the lock its bootstrap waits for: an earlier thread still runs, or one that a plugin
+        reload left behind took it last (the nonce outlives a reload). Then the wait is a real stall."""
+        if any(t.is_alive() for t in tuple(self._threads) if t is not threading.current_thread()): return True
+        return f':{serving.process_nonce()}.' in (store.get_meta('epoch') or '')
 
     def status(self):
         if self._last_bootstrap_error: return {'state':'not running','reason':self._last_bootstrap_error}
@@ -378,6 +380,9 @@ class Runtime:
                                 next_tick=self.clock.monotonic()+self.tick_interval
                         stop.wait(self.bootstrap_interval)
                         continue
+                    if self._idle:  # Time spent idle is not a stall.
+                        self._active_monotonic=self.clock.monotonic()
+                        self._idle=False
                     self._served_once=True
                     e=self.get_engine()
                     if runner is None or runner.store is not e.store:
@@ -397,12 +402,9 @@ class Runtime:
                         runner.process_start=runner.store.backend not in self._reconciled
                         self._runner=runner
                     if not runner.store.backend and not runner.acquire():
-                        self._idle=not self._replacing()
+                        self._idle=not self._own_lock(runner.store)
                         stop.wait(30)
                         continue
-                    if self._idle:  # Time spent idle is not a stall.
-                        self._active_monotonic=self.clock.monotonic()
-                        self._idle=False
                     if not runner.store.backend: self._reconciled.add(False)
                     remaining=next_tick-self.clock.monotonic()
                     if remaining>0:
