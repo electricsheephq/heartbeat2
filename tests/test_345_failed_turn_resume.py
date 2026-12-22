@@ -130,6 +130,17 @@ def test_text_that_hermes_strips_on_load_is_judged_by_what_was_sent(engine, sent
     assert out == ('[SILENT]' if silent else None)
 
 
+@pytest.mark.parametrize('stamp', [{'_merged_durable_rows': 2}, {'_absorbed_message_uids': ['u2']}],
+                         ids=['merged-rows', 'absorbed-uids'])
+def test_a_row_hermes_joined_with_another_is_never_silenced(engine, stamp):
+    # An owner's fenced message in its own row: Hermes empties it on load, then folds it into the unanswered prompt.
+    w, o = interrupted(engine)
+    history = resumed_history(engine, FAILED)
+    history[2].update(stamp)
+    replay(engine, w, o, history=history)
+    assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
+
+
 def test_an_owner_who_pastes_a_finished_wakes_prompt_is_never_silenced(engine):
     w = arm(engine)
     engine.tick()

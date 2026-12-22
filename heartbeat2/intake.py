@@ -130,7 +130,9 @@ def backend_owner_suffix(text, state, attempt):
 
 def sent_alone(row):
     """Whether the model got this row's text and nothing else but Hermes's own context, which Hermes joins after a blank
-    line. Hermes strips fenced memory text from content on load, but api_content keeps what was sent."""
+    line. Hermes strips fenced memory text from content on load, but api_content keeps what was sent. A row it joined
+    with another loses api_content and carries one of these stamps."""
+    if row.get('_merged_durable_rows') or row.get('_absorbed_message_uids'): return False
     text,sent=row_text(row.get('content','')).strip(),row.get('api_content')
     return not isinstance(sent,str) or not sent or (sent.strip()+'\n\n').startswith(text+'\n\n')
 
