@@ -84,6 +84,7 @@ class Runtime:
         self.bootstrap_interval,self.tick_interval=bootstrap_interval,tick_interval
         self._engine=None
         self._other_engine=None
+        self.stall_state={}  # the process's stall-restart record, shared by its engine views (#385)
         self._engine_lock=threading.RLock()
         self._wake=threading.Event()
         self._stop=threading.Event()
@@ -221,6 +222,7 @@ class Runtime:
                         raise
                 engine.refresh_policy=self.policy
                 engine.restart=self.restart
+                engine.stall_state=self.stall_state
                 engine.signal=self._wake.set
                 engine.needs_restart=self.needs_restart
                 engine.runtime_status=self.status

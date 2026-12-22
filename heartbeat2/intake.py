@@ -46,6 +46,7 @@ RESUME_NOTE = re.compile(
     r'Do NOT re-run tool calls whose results already appear in the history — resume from the '
     r'first step that has no recorded result\.)\]')
 STALLED = 'The scheduler was stalled; it is restarting. Some wakes may be late.'
+LATE = 'Some wakes were late / scheduler was stalled.'
 VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it will run again later. '
              'Do not act on its note or call tools for it. Reply only [SILENT]. '
              'If the owner also writes in this turn, answer them normally instead.')
@@ -960,16 +961,29 @@ class Intake:
                 from .notifier import rearm_failed_wake
                 if title:=rearm_failed_wake(e,key,session_id):
                     lines.append(f"HeartBeat re-queued '{title}'; it runs as its own turn next, so only acknowledge.")
+            if e.needs_restart():
+                # The scheduler is the profile's, so any turn restarts it, once per stall (#385). Each chat that sees
+                # the stall keeps a flag for its owner's turn, which a full notice queue can't evict.
+                last_tick=s.get_meta('last_tick_at') or 'before_first_tick'
+                # Stalls and restarts belong to this process, so the restart limit is kept here, not in the shared
+                # database. It is time alone: a replacement writes last_tick_at when its first tick starts, before that tick
+                # completes. A restart whose thread still has not ticked 10 minutes later is tried again.
+                # One record per process: the runtime shares it with each of its engine views.
+                state=vars(e).setdefault('stall_state',{})
+                at=state.get('restart')
+                if at is None or e.clock.monotonic()-at>=600:
+                    e.restart()
+                    state['restart']=e.clock.monotonic()
+                # The replacement's own last_tick_at is not a new stall for an owner who was just told. A stall seen
+                # inside that hour is not stamped, so it is announced once the hour is over if it still lasts.
+                if (s.get_meta('stall_notice:'+key)!=last_tick
+                        and e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)>=3600):
+                    s.set_meta('stall_notice:'+key,last_tick)
+                    s.set_meta('stall_pending:'+key,'1')
             if not s.get_meta('human_context:'+key): return {'context':lines[0]} if lines else None
             # A turn Hermes starts itself (goal, heartbeat, notification) or a known bot's turn is not the owner's reply:
             # it leaves the owner's context, held reports included, for the owner's own turn (#379).
             if agent_turn or bot_turn:
-                # Stall recovery still runs here; its notice waits for the owner's turn.
-                last_tick=s.get_meta('last_tick_at') or 'before_first_tick'
-                if e.needs_restart() and s.get_meta('stall_notice:'+key)!=last_tick:
-                    e.restart()
-                    s.set_meta('stall_notice:'+key,last_tick)
-                    e.notice(key,STALLED)
                 return {'context':lines[0]} if lines else None
             s.set_meta('human_context:'+key,'')
             from .desk import held_report_lines
@@ -987,19 +1001,20 @@ class Intake:
             if count:
                 lines.append(f'{count} wakes armed in your previous conversation were stopped; /pulse list')
                 s.set_meta('switched_notice:'+key,'')
-            last_tick=s.get_meta('last_tick_at')
-            stall_notice = False
-            if e.needs_restart():
-                stamp='stall_notice:'+key
-                last_tick=last_tick or 'before_first_tick'
-                if s.get_meta(stamp)!=last_tick:
-                    e.restart()
-                    s.set_meta(stamp,last_tick)
-                    lines.append(STALLED)
-                    stall_notice = True
             notices=json.loads(s.get_meta('notice:'+key) or '[]')
-            stall_notice = stall_notice or STALLED in notices
-            lines+=[n for n in notices if not (n==STALLED and n in lines)]
+            # STALLED in the queue is from an older version; the poller's late notice says the same thing (#385).
+            stall_notice = bool(s.get_meta('stall_pending:'+key)) or STALLED in notices
+            # The restarted thread queues LATE for wakes the stall delayed; within the hour after STALLED, it is the same news.
+            shown_recently=e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)<3600
+            quiet=stall_notice or shown_recently
+            # A fold can join a chat's pending notice with one that already showed it: the hour guard holds here too. The flag
+            # waits rather than going, since the folded stall may be a different one still running.
+            if stall_notice and shown_recently: stall_notice=False
+            if stall_notice:
+                lines.append(STALLED)
+                s.set_meta('stall_pending:'+key,'')
+                s.set_meta('stall_shown:'+key,str(e.clock.now()))
+            lines+=[n for n in notices if not (quiet and n in (STALLED,LATE))]
             if notices: s.set_meta('notice:'+key,'[]')
             wakes=s.list_wakes(key)
             armed=sum(w.status=='active' for w in wakes); proposed=sum(w.status=='proposed' for w in wakes)

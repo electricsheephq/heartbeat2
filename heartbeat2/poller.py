@@ -1252,7 +1252,8 @@ class Poller:
                         s.set_meta('restart_due:'+w.id,'')
                     s.cas_wake(w.id,'active',expected_version=w.version,next_due_at=due.next_due_at)
                     if due.state=='pending' and getattr(self,'_tick_started_wall',now)-float(due.dedupe_key[2:])>15:
-                        self.notice(w.session_key,'Some wakes were late / scheduler was stalled.')
+                        from .intake import LATE
+                        self.notice(w.session_key,LATE)
                     if due.state=='missed':
                         self.terminal_one_shot(s.get_wake(w.id))
                         when=datetime.fromtimestamp(float(due.dedupe_key[2:]),zone(tz))
