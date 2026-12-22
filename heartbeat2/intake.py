@@ -871,6 +871,9 @@ class Intake:
                        and (history[-1].get('display_kind')=='failed_turn'
                             or row_text(history[-1].get('content','')).strip() in FAILED_TURN_NOTICES)):
                     history.pop()
+                    # Hermes joins an owner's next message to an unanswered prompt's row, so the notice may be for theirs.
+                    if history and isinstance(history[-1],dict) and backend_owner_suffix(row_text(history[-1].get('content','')),{},0):
+                        history=[]
                 row=history[-1] if history else None
                 if not internal: row=None
                 replay=marker(row_text(row.get('content','')),secret=s.get_meta('marker_secret'),require_tag=(identity.chat_type != 'dm')) if isinstance(row,dict) and row.get('role')=='user' else None

@@ -73,3 +73,16 @@ def test_rows_that_could_be_an_owners_turn_are_never_silenced(engine, after):
     replay(engine, w, o, history=[*history[:3], *after, history[-1]])
     assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
     assert engine.store.get_wake(w.id).model_turns == w.model_turns
+
+
+@pytest.mark.parametrize('extra', ['', '\n\nFind me a flight.'], ids=['the-wake-alone', 'owner-message-joined'])
+def test_an_owner_message_joined_to_the_wake_prompt_is_never_silenced(engine, extra):
+    # Hermes joins adjacent user rows on load: a wake that ended without a reply, then the owner's message in one row.
+    w, o = interrupted(engine)
+    prompt = engine.render_occurrence(w, o, engine.store.get_session(KEY))
+    assert '\nContract: ' in prompt
+    history = resumed_history(w, o, FAILED)
+    history[2] = {'role': 'user', 'content': prompt + extra}
+    replay(engine, w, o, history=history)
+    out = engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal')
+    assert out == (None if extra else '[SILENT]')
