@@ -25,7 +25,7 @@ from .grants import armed_thread, destination_changed, dm_only_refuses, grant_sc
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
-                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, SPAN_IN_FLIGHT, hermes_call)
+                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call)
 from . import delivery, fallback, governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
@@ -1892,6 +1892,8 @@ class Poller:
             digest=hashlib.sha256(text.encode(errors='surrogatepass')).hexdigest()
             resend.update(prompt_attempt=o.attempt,prompt_size=len(text),prompt_digest=digest)
             s.set_meta(BACKEND_REINJECT_PREFIX+o.id,json.dumps(resend))
+        else:
+            s.set_meta(PROMPT_DIGEST_PREFIX+o.id,prompt_digest(text,o.attempt))
         inject_raised=False
         try: accepted=hermes_call('inject')(self.ctx.inject_message)(text,session_key=self.deliver_key(w,session))
         except Exception as exc:

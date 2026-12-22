@@ -230,6 +230,7 @@ def hermes_call(name):
 # Nor is children:<occurrence id>:<attempt>: a recovered turn can stay bound to an old occurrence after gc removes its row,
 # and its child limit must still hold. It grows by one per wake a wake turn arms, not per occurrence.
 BACKEND_REINJECT_PREFIX = 'backend_reinject:'
+PROMPT_DIGEST_PREFIX = 'prompt_digest:'
 FAILURE_NOTICE_PREFIX = 'failure_notice:'
 HEADS_UP_PREFIX = 'headsup:'
 FIRST_ACCEPTED_PREFIX = 'first_accepted_at:'
@@ -238,12 +239,17 @@ OWNER_HOLDS_PREFIX = 'owner_holds:'
 OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown:', GATE_INPUT_PREFIX, HEADS_UP_PREFIX, 'held_since:', 'ignored:', 'inject_failures:',
                             'model_refunded:', 'not_before:', 'provider_error:', 'provider_error_at:', 'provider_trial:',
                             'recovered:', 'report_shown:', 'spend:',
-                            'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX,
+                            'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, PROMPT_DIGEST_PREFIX, FAILURE_NOTICE_PREFIX,
                             FIRST_ACCEPTED_PREFIX, OWNER_HOLDS_PREFIX, LONG_WAIT_PREFIX,
                             'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'last_gc_at', 'last_error',
                          'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
+
+
+def prompt_digest(text, attempt):
+    """Identifies the exact prompt a gateway wake injected, without storing it. Hermes trims the ends of a message."""
+    return f'{attempt}:' + hashlib.sha256(text.strip().encode(errors='surrogatepass')).hexdigest()
 
 
 class Store:
