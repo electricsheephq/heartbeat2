@@ -7,7 +7,9 @@ import pytest
 
 from heartbeat2.store import PROMPT_DIGEST_PREFIX, prompt_digest
 from heartbeat2.wake_text import render_keep_warm
-from test_engine import engine, KEY
+from conftest import clear_gateway_turn_registry
+from heartbeat2.intake import Intake
+from test_engine import engine, KEY, arm, start
 from test_v013b import NOTE, interrupted, replay
 
 NOTICE = 'Your request was not processed. Send it again if you still want me to carry it out.'
@@ -30,7 +32,7 @@ def finish(engine):
 def test_a_wake_a_planned_stop_interrupted_resumes_silently(engine, typed):
     w, o = interrupted(engine)
     before = engine.daily(KEY)['model_turns']
-    boundary = {'role': 'assistant', 'content': NOTICE, **({'display_kind': 'failed_turn'} if typed else {})}
+    boundary = {'role': 'assistant', 'content': 'Other failure copy.', 'display_kind': 'failed_turn'} if typed else FAILED
     replay(engine, w, o, history=resumed_history(engine, boundary))
     out = engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Session restored.')
     assert out == '[SILENT]'
@@ -110,6 +112,33 @@ def test_an_owner_message_joined_to_a_keep_warm_prompt_is_never_silenced(engine)
 
 def test_a_wake_injected_before_the_upgrade_stays_visible(engine):
     w, o = interrupted(engine)
-    engine.store.set_meta(PROMPT_DIGEST_PREFIX + o.id, '')
+    engine.store.connection.execute('DELETE FROM meta WHERE key=?', (PROMPT_DIGEST_PREFIX + o.id,))
     replay(engine, w, o, history=resumed_history(engine, FAILED))
     assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
+
+
+@pytest.mark.parametrize('sent, silent', [
+    ('\n\n<memory-context>\nLikes tea.\n</memory-context>', True),      # Hermes's own context for the wake's turn.
+    ('\n<memory-context>Check pricing</memory-context>', False),        # An owner's message from the queue.
+], ids=['hermes-context', 'owner-text-hermes-strips'])
+def test_text_that_hermes_strips_on_load_is_judged_by_what_was_sent(engine, sent, silent):
+    w, o = interrupted(engine)
+    history = resumed_history(engine, FAILED)
+    history[2]['api_content'] = history[2]['content'] + sent
+    replay(engine, w, o, history=history)
+    out = engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal')
+    assert out == ('[SILENT]' if silent else None)
+
+
+def test_an_owner_who_pastes_a_finished_wakes_prompt_is_never_silenced(engine):
+    w = arm(engine)
+    engine.tick()
+    start(engine)
+    o, = engine.store.list_occurrences(w.id)
+    assert engine.store.finish(w.id, o.dedupe_key, attempt=o.attempt, outcome='done')
+    clear_gateway_turn_registry()
+    engine.intake = Intake(engine)
+    before = engine.store.get_wake(w.id).model_turns
+    replay(engine, w, o, history=resumed_history(engine, FAILED))
+    assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
+    assert engine.store.get_wake(w.id).model_turns == before

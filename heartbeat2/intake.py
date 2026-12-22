@@ -128,6 +128,13 @@ def backend_owner_suffix(text, state, attempt):
     return bool((contract or text).partition('\n\n')[2].strip())
 
 
+def sent_alone(row):
+    """Whether the model got this row's text and nothing else but Hermes's own context, which Hermes joins after a blank
+    line. Hermes strips fenced memory text from content on load, but api_content keeps what was sent."""
+    text,sent=row_text(row.get('content','')).strip(),row.get('api_content')
+    return not isinstance(sent,str) or not sent or (sent.strip()+'\n\n').startswith(text+'\n\n')
+
+
 def fail_open(fn):
     @wraps(fn)
     def call(self,*args,**kwargs):
@@ -887,9 +894,9 @@ class Intake:
                     # the replayed older attempt is then stale and the newer one untouched.
                     live=o is not None and o.attempt==attempt and o.state in {'claimed','started'} and o.epoch in LOCAL_EPOCHS
                     # Hermes joins an owner's message to an unanswered prompt's row, and the notice may be for theirs: behind a
-                    # notice, only the exact prompt this wake injected is the wake's own turn.
-                    exact=not noticed or (o is not None and s.get_meta(PROMPT_DIGEST_PREFIX+o.id)
-                                          ==prompt_digest(row_text(row.get('content','')),attempt))
+                    # notice, only the exact prompt this wake injected is the wake's own turn, and not once the wake is done.
+                    exact=not noticed or (o is not None and o.state!='done' and sent_alone(row)
+                                          and s.get_meta(PROMPT_DIGEST_PREFIX+o.id)==prompt_digest(row_text(row.get('content','')),attempt))
                     if exact and w and w.session_key==key and w.armed_session_id==session_id and o and o.attempt>=attempt and not live:
                         # Apply restart recovery's own fenced settlement now, so either
                         # order ends in the same state; a claimed attempt stays for its refund.
