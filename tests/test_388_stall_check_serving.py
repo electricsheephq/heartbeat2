@@ -1,6 +1,7 @@
 """Only the process that runs the profile's scheduler reports or restarts a stall (#388)."""
 import fcntl
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -148,6 +149,25 @@ def test_a_process_that_lost_the_lock_to_another_one_is_idle(tmp_path, clock):
             assert idle(rt) and not rt.needs_restart()
     finally:
         unload(ctx)
+
+
+def test_the_restart_limit_counts_from_the_end_of_the_restart(clock):
+    from heartbeat2.poller import StallRestarts
+    restarts = []
+
+    def restart():
+        clock.advance(300)  # another thread held the runtime's lock
+        restarts.append(clock.monotonic())
+
+    view = SimpleNamespace(clock=clock, needs_restart=lambda: True, restart=restart)
+    stalls = StallRestarts()
+    stalls.recover(view)
+    clock.advance(599)
+    stalls.recover(view)
+    assert len(restarts) == 1
+    clock.advance(1)
+    stalls.recover(view)
+    assert len(restarts) == 2
 
 
 def test_a_failed_restart_does_not_use_up_the_ten_minutes(engine):

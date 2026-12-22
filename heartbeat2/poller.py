@@ -97,7 +97,7 @@ class StallRestarts:
             now=engine.clock.monotonic()
             if self._at is not None and now-self._at<600 or not engine.needs_restart(): return
             engine.restart()
-            self._at=now
+            self._at=engine.clock.monotonic()  # the restart can wait for the runtime's lock first
 
 
 class Poller:
