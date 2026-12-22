@@ -2,6 +2,7 @@
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -301,6 +302,9 @@ def test_planned_restart_during_a_silent_wake(make_rig):
     rig.director.notify = False
     wid = rig.arm("planned-restart", delay="5s")
     assert arrived.wait(60), "wake never reached provider"
+    # Stop once the agent holds the turn, not in the first ~50 ms while Hermes still shows a placeholder: Hermes 0.21
+    # then writes its failed-turn notice before the resume note, which is the path real restarts take (#345).
+    time.sleep(0.5)
     assert rig.occurrence(wid)["state"] == "started"
     visible_before, requests_before = rig.visible_ids(), len(rig.llm.main_requests())
     rig.gateway.stop(timeout=30)
@@ -312,9 +316,17 @@ def test_planned_restart_during_a_silent_wake(make_rig):
              if t != HERMES_INTERRUPTED_NOTICE and not (t.startswith("⚠️") and "shutting down" in t)]
     assert not shown, "restart-resumed wake turn emitted visible text"
     assert rig.occurrence(wid)["delivered"] == 0
+    reason = next(w for w in rig.rows("wakes") if w["id"] == wid)["status_reason"]
     if rig.session_authority():
         # Hermes settles the lost wake itself. If it ever runs it again, its resume note must match RESUME_NOTE.
         assert len(rig.llm.main_requests()) == requests_before, "Hermes replayed the interrupted wake"
+    else:
+        # Hermes 0.21 replays the interrupted turn. Its failed-turn notice proves the stop took the path of #345.
+        with sqlite3.connect(f"file:{rig.gateway.hermes_home / 'state.db'}?mode=ro", uri=True, timeout=5) as con:
+            notices = con.execute("SELECT count(*) FROM messages WHERE role='assistant' AND content LIKE ?",
+                                  ("Your request was not processed.%",)).fetchone()[0]
+        assert notices, "the stop landed before the agent held the turn"
+        assert reason == "resumed_after_restart", reason
 
 
 def hermes_settles_skipped_turns():

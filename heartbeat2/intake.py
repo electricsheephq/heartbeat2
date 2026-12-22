@@ -55,6 +55,14 @@ VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it
 BARE_SILENCE = {'[silent]','silent','no_reply','[no_reply]','heartbeat_ok','no changes',
                 'no changes.','no change','no change.','nothing to report','nothing to report.'}
 
+# Hermes agent/turn_failure_copy.py FAILED_TURN_NOTICE and PARTIAL_FAILED_TURN_NOTICE, the same text on every supported pin.
+# A planned stop that interrupts a wake's model call writes one as an assistant row after the wake's prompt, before the
+# resume note; the gateway replays it without its display_kind (#345).
+FAILED_TURN_NOTICES = frozenset({
+    'Your request was not processed. Send it again if you still want me to carry it out.',
+    'This turn did not complete. Some actions may already have run; verify their effects before resending.',
+})
+
 
 def marker_tag(secret, occurrence_id, attempt):
     return hmac.new(secret.encode(), f'{occurrence_id} a:{attempt}'.encode(), hashlib.sha256).hexdigest()[:16]
@@ -120,6 +128,15 @@ def backend_owner_suffix(text, state, attempt):
     # prompts, look after the generated contract, beyond the multiline note.
     contract=text.partition('\nContract: ')[2]
     return bool((contract or text).partition('\n\n')[2].strip())
+
+
+def sent_alone(row):
+    """Whether the model got this row's text and nothing else but Hermes's own context, which Hermes joins after a blank
+    line. Hermes strips fenced memory text from content on load, but api_content keeps what was sent. A row it joined
+    with another loses api_content and carries one of these stamps."""
+    if row.get('_merged_durable_rows') or row.get('_absorbed_message_uids'): return False
+    text,sent=row_text(row.get('content','')).strip(),row.get('api_content')
+    return not isinstance(sent,str) or not sent or (sent.strip()+'\n\n').startswith(text+'\n\n')
 
 
 def fail_open(fn):
@@ -858,18 +875,29 @@ class Intake:
             s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=session_id,busy_since=now,busy_epoch=e.epoch,last_activity_at=now)
             if not parsed and not owner_seen and isinstance(user_message,str) and RESUME_NOTE.fullmatch(user_message.strip()):
                 history=list(conversation_history or [])
-                internal=False
+                internal,notes,noticed=False,0,False
                 # pre_llm_call receives a separate trailing recovery USER row;
                 # the API sanitizer later merges it into the marker USER row.
                 while history and isinstance(history[-1],dict) and history[-1].get('role')=='user' and RESUME_NOTE.fullmatch(row_text(history[-1].get('content','')).strip()):
                     # Hermes marks only internal events this way; an owner's note-only row never is.
                     internal=internal or history[-1].get('display_kind')=='internal_notification'
+                    notes+=1
                     history.pop()
+                # Hermes's own failed-turn notice for the interrupted model call sits between the wake prompt and the note.
+                # Only one notice, behind one note: a second notice belongs to another turn, whose owner message replay can
+                # drop, and a second note can be the owner's own paste.
+                if (notes==1 and history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
+                       and not history[-1].get('tool_calls')
+                       and (history[-1].get('display_kind')=='failed_turn'
+                            or row_text(history[-1].get('content','')).strip() in FAILED_TURN_NOTICES)):
+                    history.pop()
+                    noticed=True
                 row=history[-1] if history else None
                 if not internal: row=None
                 replay=marker(row_text(row.get('content','')),secret=s.get_meta('marker_secret'),require_tag=(identity.chat_type != 'dm')) if isinstance(row,dict) and row.get('role')=='user' else None
                 if replay:
                     from .poller import LOCAL_EPOCHS
+                    from .store import PROMPT_DIGEST_PREFIX, prompt_digest
                     wid,dedupe,attempt=replay
                     w,o=s.get_wake(wid),s.get_occurrence(wid,dedupe)
                     # Startup replay can reach this hook before this process's poller
@@ -878,7 +906,11 @@ class Intake:
                     # also have refunded and re-claimed the occurrence as a newer attempt;
                     # the replayed older attempt is then stale and the newer one untouched.
                     live=o is not None and o.attempt==attempt and o.state in {'claimed','started'} and o.epoch in LOCAL_EPOCHS
-                    if w and w.session_key==key and w.armed_session_id==session_id and o and o.attempt>=attempt and not live:
+                    # Hermes joins an owner's message to an unanswered prompt's row, and the notice may be for theirs: behind a
+                    # notice, only the exact prompt this wake injected is the wake's own turn, and not once the wake is done.
+                    exact=not noticed or (o is not None and o.state!='done' and sent_alone(row)
+                                          and s.get_meta(PROMPT_DIGEST_PREFIX+o.id)==prompt_digest(row_text(row.get('content','')),attempt))
+                    if exact and w and w.session_key==key and w.armed_session_id==session_id and o and o.attempt>=attempt and not live:
                         # Apply restart recovery's own fenced settlement now, so either
                         # order ends in the same state; a claimed attempt stays for its refund.
                         if o.attempt==attempt and o.state=='started':
