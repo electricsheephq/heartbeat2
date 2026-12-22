@@ -2,9 +2,8 @@
 import fcntl
 import threading
 
-import pytest
-
 from heartbeat2.intake import STALLED
+from heartbeat2.poller import Poller
 from heartbeat2.store import Store
 from test_385_stall_recovery import goal_turn, owner_turn, stall
 from test_engine import GatewayCtx, engine  # noqa: F401 (fixture)
@@ -15,7 +14,7 @@ def idle(rt):
     return until(lambda: rt._idle)
 
 
-def test_a_gateway_that_stopped_serving_the_profile_never_looks_stalled(tmp_path, clock):
+def test_a_gateway_that_stopped_serving_the_profile_never_looks_stalled(tmp_path, clock, monkeypatch):
     ctx = GatewayCtx(tmp_path, settings=SETTINGS)
     rt = boot(ctx, clock)
     try:
@@ -24,9 +23,14 @@ def test_a_gateway_that_stopped_serving_the_profile_never_looks_stalled(tmp_path
         assert idle(rt)
         clock.advance(200)
         assert not rt.needs_restart()
-        ctx.runner.served = True     # serving again: the idle time is not a stall
-        assert until(lambda: not rt._idle)
+        entered, leave = threading.Event(), threading.Event()
+        monkeypatch.setattr(Poller, 'tick', lambda self: (entered.set(), leave.wait(20)))
+        ctx.runner.served = True     # serving again: the idle time is not a stall, even before the first tick ends
+        assert entered.wait(10)
         assert not rt.needs_restart()
+        clock.advance(200)           # but that tick never ending is one
+        assert rt.needs_restart()
+        leave.set()
     finally:
         unload(ctx)
 
@@ -46,7 +50,6 @@ def test_a_gateway_waiting_for_another_process_lock_never_looks_stalled(tmp_path
 
 
 def test_a_replacement_waiting_for_its_own_stuck_predecessor_is_still_a_stall(tmp_path, clock, monkeypatch):
-    from heartbeat2.poller import Poller
     ctx = GatewayCtx(tmp_path, settings=SETTINGS)
     entered, leave = threading.Event(), threading.Event()
     monkeypatch.setattr(Poller, 'tick', lambda self: (entered.set(), leave.wait(20)))
