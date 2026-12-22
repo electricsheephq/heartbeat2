@@ -5,14 +5,16 @@ the resume note. The gateway replays that row without its display_kind, so the a
 chat."""
 import pytest
 
+from heartbeat2.store import PROMPT_DIGEST_PREFIX, prompt_digest
+from heartbeat2.wake_text import render_keep_warm
 from test_engine import engine, KEY
 from test_v013b import NOTE, interrupted, replay
 
 NOTICE = 'Your request was not processed. Send it again if you still want me to carry it out.'
 
 
-def resumed_history(w, o, boundary):
-    text = f'⟦pulse o:{w.id}/{o.dedupe_key} a:{o.attempt}⟧\nWake instructions'
+def resumed_history(engine, boundary):
+    text = engine.ctx.calls[-1][0]  # the prompt HeartBeat injected
     return [{'role': 'user', 'content': 'owner'}, {'role': 'assistant', 'content': 'reply'},
             {'role': 'user', 'content': text}, boundary,
             {'role': 'user', 'content': NOTE, 'display_kind': 'internal_notification'}]
@@ -29,7 +31,7 @@ def test_a_wake_a_planned_stop_interrupted_resumes_silently(engine, typed):
     w, o = interrupted(engine)
     before = engine.daily(KEY)['model_turns']
     boundary = {'role': 'assistant', 'content': NOTICE, **({'display_kind': 'failed_turn'} if typed else {})}
-    replay(engine, w, o, history=resumed_history(w, o, boundary))
+    replay(engine, w, o, history=resumed_history(engine, boundary))
     out = engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Session restored.')
     assert out == '[SILENT]'
     finish(engine)
@@ -44,7 +46,7 @@ def test_a_wake_a_planned_stop_interrupted_resumes_silently(engine, typed):
 ], ids=['real-reply', 'notice-with-tool-call'])
 def test_any_other_row_after_the_wake_prompt_still_ends_the_match(engine, boundary):
     w, o = interrupted(engine)
-    replay(engine, w, o, history=resumed_history(w, o, boundary))
+    replay(engine, w, o, history=resumed_history(engine, boundary))
     assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
     assert engine.store.get_wake(w.id).model_turns == w.model_turns
 
@@ -69,20 +71,45 @@ RESULT = {'role': 'tool', 'tool_call_id': 't1', 'content': '{"results": []}'}
         'owner-row-dropped', 'owner-row-dropped-model-call', 'after-tool-call'])
 def test_rows_that_could_be_an_owners_turn_are_never_silenced(engine, after):
     w, o = interrupted(engine)
-    history = resumed_history(w, o, None)
+    history = resumed_history(engine, None)
     replay(engine, w, o, history=[*history[:3], *after, history[-1]])
     assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
     assert engine.store.get_wake(w.id).model_turns == w.model_turns
 
 
-@pytest.mark.parametrize('extra', ['', '\n\nFind me a flight.'], ids=['the-wake-alone', 'owner-message-joined'])
-def test_an_owner_message_joined_to_the_wake_prompt_is_never_silenced(engine, extra):
-    # Hermes joins adjacent user rows on load: a wake that ended without a reply, then the owner's message in one row.
-    w, o = interrupted(engine)
-    prompt = engine.render_occurrence(w, o, engine.store.get_session(KEY))
-    assert '\nContract: ' in prompt
-    history = resumed_history(w, o, FAILED)
-    history[2] = {'role': 'user', 'content': prompt + extra}
+JOINED = '\n\nFind me a flight.'
+
+
+@pytest.mark.parametrize('extra, silent', [
+    ('', True),
+    (JOINED, False),                                      # Hermes joins adjacent user rows on load,
+    ('\nFind me a flight.', False),                       # or a queued message with one newline.
+    ('\nContract: check pricing', False),
+], ids=['the-wake-alone', 'joined-on-load', 'joined-in-the-queue', 'joined-contract-line'])
+@pytest.mark.parametrize('note', ['Water the plants', 'Review renewal\nContract: annual\n\nCheck pricing'],
+                         ids=['plain-note', 'note-with-a-contract-line'])
+def test_only_the_exact_injected_prompt_is_silenced(engine, note, extra, silent):
+    w, o = interrupted(engine, note=note)
+    history = resumed_history(engine, FAILED)
+    assert note.splitlines()[-1] in history[2]['content']
+    history[2]['content'] += extra
     replay(engine, w, o, history=history)
     out = engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal')
-    assert out == (None if extra else '[SILENT]')
+    assert out == ('[SILENT]' if silent else None)
+
+
+def test_an_owner_message_joined_to_a_keep_warm_prompt_is_never_silenced(engine):
+    w, o = interrupted(engine)
+    prompt = render_keep_warm(w, o)
+    engine.store.set_meta(PROMPT_DIGEST_PREFIX + o.id, prompt_digest(prompt, o.attempt))
+    history = resumed_history(engine, FAILED)
+    history[2]['content'] = prompt + '\n\nContract: check pricing'
+    replay(engine, w, o, history=history)
+    assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
+
+
+def test_a_wake_injected_before_the_upgrade_stays_visible(engine):
+    w, o = interrupted(engine)
+    engine.store.set_meta(PROMPT_DIGEST_PREFIX + o.id, '')
+    replay(engine, w, o, history=resumed_history(engine, FAILED))
+    assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
