@@ -34,8 +34,8 @@ A pull request merges only when these 18 required checks pass:
 
 - `Unit (ubuntu-latest, Python 3.11)`, `Unit (ubuntu-latest, Python 3.13)`, `Unit (ubuntu-latest, Python 3.14)`
 - `Unit (macos-latest, Python 3.11)`, `Unit (macos-latest, Python 3.13)`, `Unit (macos-latest, Python 3.14)`
-- `Real Hermes loader (v0.21.6)`, `Real Hermes loader (pinned-main)`, `Real Hermes loader (v0.23.5)`, `Real Hermes loader (v1.0.2)`, `Real Hermes loader (v1.0.7)`
-- `Real Telegram gateway (v0.21.6)`, `Real Telegram gateway (v0.21.7)`, `Real Telegram gateway (v0.23.1)`, `Real Telegram gateway (v0.23.5)`, `Real Telegram gateway (v1.0.2)`, `Real Telegram gateway (v1.0.7)`, `Real Telegram gateway (main)`
+- `Real Hermes loader (v0.21.6)`, `Real Hermes loader (pinned-main)`, `Real Hermes loader (v0.23.5)`, `Real Hermes loader (v1.0.2)`, `Real Hermes loader (v1.0.7)`, `Real Hermes loader (v1.0.8)`
+- `Real Telegram gateway (v0.21.6)`, `Real Telegram gateway (v0.21.7)`, `Real Telegram gateway (v0.23.1)`, `Real Telegram gateway (v0.23.5)`, `Real Telegram gateway (v1.0.2)`, `Real Telegram gateway (v1.0.7)`, `Real Telegram gateway (v1.0.8)`, `Real Telegram gateway (main)`
 
 Renaming one of the required jobs above, or changing the Hermes versions they pin, changes the check names. Maintainers update the required
 checks in the same change.
