@@ -53,6 +53,14 @@ VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it
 BARE_SILENCE = {'[silent]','silent','no_reply','[no_reply]','heartbeat_ok','no changes',
                 'no changes.','no change','no change.','nothing to report','nothing to report.'}
 
+# Hermes agent/turn_failure_copy.py FAILED_TURN_NOTICE and PARTIAL_FAILED_TURN_NOTICE, the same text on every supported pin.
+# A planned stop that interrupts a wake's model call writes one as an assistant row after the wake's prompt, before the
+# resume note; the gateway replays it without its display_kind (#345).
+FAILED_TURN_NOTICES = frozenset({
+    'Your request was not processed. Send it again if you still want me to carry it out.',
+    'This turn did not complete. Some actions may already have run; verify their effects before resending.',
+})
+
 
 def marker_tag(secret, occurrence_id, attempt):
     return hmac.new(secret.encode(), f'{occurrence_id} a:{attempt}'.encode(), hashlib.sha256).hexdigest()[:16]
@@ -845,6 +853,12 @@ class Intake:
                 while history and isinstance(history[-1],dict) and history[-1].get('role')=='user' and RESUME_NOTE.fullmatch(row_text(history[-1].get('content','')).strip()):
                     # Hermes marks only internal events this way; an owner's note-only row never is.
                     internal=internal or history[-1].get('display_kind')=='internal_notification'
+                    history.pop()
+                # Hermes's own failed-turn notice for the interrupted model call sits between the wake prompt and the note.
+                while (history and isinstance(history[-1],dict) and history[-1].get('role')=='assistant'
+                       and not history[-1].get('tool_calls')
+                       and (history[-1].get('display_kind')=='failed_turn'
+                            or row_text(history[-1].get('content','')).strip() in FAILED_TURN_NOTICES)):
                     history.pop()
                 row=history[-1] if history else None
                 if not internal: row=None
