@@ -121,6 +121,63 @@ def test_a_thread_stuck_across_a_plugin_reload_is_still_a_stall(tmp_path, clock,
         unload(new)
 
 
+def boot_backend(tmp_path, clock):
+    """An app backend (Desktop, TUI): it takes its lock inside the tick, and ticks without it to settle its own claims."""
+    ctx = GatewayCtx(tmp_path, settings=SETTINGS)
+    ctx._manager.has_gateway_message_injector = False
+    ctx._manager.has_tui_message_injector = True
+    ctx.session_surface = lambda: 'desktop'
+    return ctx, boot(ctx, clock)
+
+
+def ticked(rt):
+    """The bootstrap finished a tick at the clock's current time."""
+    return until(lambda: rt._last_tick_monotonic == rt.clock.monotonic(), timeout=2)
+
+
+def test_an_app_backend_replacement_does_not_hide_its_stuck_predecessor(tmp_path, clock, monkeypatch):
+    entered, leave, real, passes = threading.Event(), threading.Event(), Poller.tick, []
+
+    def tick(self):
+        if not entered.is_set():
+            assert self.acquire()
+            entered.set()
+            leave.wait(20)
+            return
+        real(self)
+        passes.append(self._lock_file is not None)
+    monkeypatch.setattr(Poller, 'tick', tick)
+    ctx, rt = boot_backend(tmp_path, clock)
+    try:
+        assert entered.wait(10)
+        rt.restart()
+        assert until(lambda: passes)
+        clock.advance(200)
+        assert until(lambda: len(passes) > 1)  # it still ticks, without the lock
+        assert not any(passes)
+        assert not until(lambda: not rt.needs_restart(), timeout=.5)
+        leave.set()                            # the predecessor lets go: the replacement takes over
+        assert until(lambda: (clock.advance(1), passes[-1])[1])
+        assert until(lambda: not rt.needs_restart())
+    finally:
+        leave.set()
+        unload(ctx)
+
+
+def test_an_app_backend_beside_another_process_never_looks_stalled(tmp_path, clock):
+    Store(tmp_path / 'plugin-data/heartbeat2/pulse.db', clock).close()
+    with open(tmp_path / 'plugin-data/heartbeat2/poller-backend.lock', 'a+') as other:
+        fcntl.flock(other, fcntl.LOCK_EX)
+        ctx, rt = boot_backend(tmp_path, clock)
+        try:
+            assert ticked(rt)
+            clock.advance(200)
+            assert ticked(rt) and not rt.needs_restart()
+            assert rt._runner._lock_file is None
+        finally:
+            unload(ctx)
+
+
 def test_a_released_lock_is_no_longer_recorded(engine):
     assert engine.acquire()
     other = Poller(engine.ctx, engine.store, engine.policy, engine.clock)
