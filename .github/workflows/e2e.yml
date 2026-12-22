@@ -27,6 +27,8 @@ jobs:
             sha: 750c82d8c6ea29fe0d431cd71d4baef86692eb64
           - pin: v1.0.7
             sha: 364f6582025d4c9c85690e1030924699f175b02d
+          - pin: v1.0.8
+            sha: a6a705983d77be85fa50121eb5f7768f4f6c321d
           - pin: main
             sha: 04eb00cef7d9ac2730ed5fd9039a6f3287eb49ca
     env:
