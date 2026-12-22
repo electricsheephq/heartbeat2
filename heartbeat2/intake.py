@@ -1007,10 +1007,9 @@ class Intake:
             # The restarted thread queues LATE for wakes the stall delayed; within the hour after STALLED, it is the same news.
             shown_recently=e.clock.now()-float(s.get_meta('stall_shown:'+key) or 0)<3600
             quiet=stall_notice or shown_recently
-            # A fold can join a chat's pending notice with one that already showed it: the hour guard holds here too.
-            if stall_notice and shown_recently:
-                stall_notice=False
-                s.set_meta('stall_pending:'+key,'')
+            # A fold can join a chat's pending notice with one that already showed it: the hour guard holds here too. The flag
+            # waits rather than going, since the folded stall may be a different one still running.
+            if stall_notice and shown_recently: stall_notice=False
             if stall_notice:
                 lines.append(STALLED)
                 s.set_meta('stall_pending:'+key,'')

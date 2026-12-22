@@ -249,5 +249,8 @@ def test_a_fold_that_joins_a_pending_notice_with_a_shown_one_tells_the_owner_onc
     assert e.store.fold_chat(root, [child]) == {child}
     assert e.store.get_meta('stall_pending:' + root) == '1'  # the fold keeps the flag
     in_chat(e, root, 'sid')
-    assert STALLED not in owner_turn(e, mid='after-fold')  # but the owner was already told of this stall
-    assert not e.store.get_meta('stall_pending:' + root)
+    assert STALLED not in owner_turn(e, mid='after-fold')  # inside the hour after the owner was told: not again
+    assert e.store.get_meta('stall_pending:' + root) == '1'  # it waits: the folded stall may be a different one
+    e.clock.advance(3601)
+    assert STALLED in owner_turn(e, mid='after-hour')       # after the hour it is shown, once
+    assert STALLED not in owner_turn(e, mid='later')
