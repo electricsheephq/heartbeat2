@@ -84,7 +84,9 @@ class Runtime:
         self.bootstrap_interval,self.tick_interval=bootstrap_interval,tick_interval
         self._engine=None
         self._other_engine=None
-        self.stall_state={}  # the process's stall-restart record, shared by its engine views (#385)
+        from .poller import StallRestarts
+        self.stall_restarts=StallRestarts()  # one per process, shared by its engine views (#385)
+        self._idle=False  # the bootstrap has nothing to tick: this process isn't serving, or another one holds the lock (#388)
         self._engine_lock=threading.RLock()
         self._wake=threading.Event()
         self._stop=threading.Event()
@@ -95,7 +97,7 @@ class Runtime:
         self._runner=None
         self._last_tick_monotonic=None
         self._last_bootstrap_error=''
-        self._started_monotonic=self.clock.monotonic()
+        self._started_monotonic=self._active_monotonic=self.clock.monotonic()
         self.closed=False
         from .voice_bridge import VoiceBridgeRegistry
         self._voice_bridge=VoiceBridgeRegistry()
@@ -222,7 +224,7 @@ class Runtime:
                         raise
                 engine.refresh_policy=self.policy
                 engine.restart=self.restart
-                engine.stall_state=self.stall_state
+                engine.stall_restarts=self.stall_restarts
                 engine.signal=self._wake.set
                 engine.needs_restart=self.needs_restart
                 engine.runtime_status=self.status
@@ -327,8 +329,13 @@ class Runtime:
     def needs_restart(self):
         if self.closed: return False
         if self._thread is None or not self._thread.is_alive(): return True
+        if self._idle: return False
         last=self._last_tick_monotonic if self._last_tick_monotonic is not None else self._started_monotonic
-        return self.clock.monotonic()-last>180
+        return self.clock.monotonic()-max(last,self._active_monotonic)>180
+
+    def _replacing(self):
+        """An earlier bootstrap of this process still runs, so the lock this one waits for may be ours: a real stall."""
+        return any(t.is_alive() for t in tuple(self._threads) if t is not threading.current_thread())
 
     def status(self):
         if self._last_bootstrap_error: return {'state':'not running','reason':self._last_bootstrap_error}
@@ -361,6 +368,7 @@ class Runtime:
                     # Hermes stamps its injector on managers it does not serve; ask every step.
                     here=serving.state(self.ctx._manager)
                     if here not in (serving.SERVED,serving.BACKEND):
+                        self._idle=True
                         if runner: runner.release()
                         if here==serving.NO_GATEWAY and self.clock.monotonic()>=next_tick:
                             retained=self._backend_engine()
@@ -389,8 +397,12 @@ class Runtime:
                         runner.process_start=runner.store.backend not in self._reconciled
                         self._runner=runner
                     if not runner.store.backend and not runner.acquire():
+                        self._idle=not self._replacing()
                         stop.wait(30)
                         continue
+                    if self._idle:  # Time spent idle is not a stall.
+                        self._active_monotonic=self.clock.monotonic()
+                        self._idle=False
                     if not runner.store.backend: self._reconciled.add(False)
                     remaining=next_tick-self.clock.monotonic()
                     if remaining>0:

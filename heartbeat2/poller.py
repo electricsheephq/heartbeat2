@@ -82,6 +82,24 @@ def provider_early_attempt_available(w,health):
     return provider_exempt(w) and w.id not in health.get('exempt_attempted',())
 
 
+class StallRestarts:
+    """This process's stall restarts: at most one every 10 minutes, whichever hook or engine view sees the stall.
+
+    The limit is time alone: a replacement writes last_tick_at when its first tick starts, before that tick completes,
+    and one that still hasn't ticked 10 minutes later is replaced again. One lock covers the check, the restart and the
+    record. Call it outside a store transaction: a restart takes the runtime's lock, which another thread can hold while
+    it opens the store (#388)."""
+    def __init__(self):
+        self._lock,self._at=Lock(),None
+
+    def recover(self,engine):
+        with self._lock:
+            now=engine.clock.monotonic()
+            if self._at is not None and now-self._at<600 or not engine.needs_restart(): return
+            engine.restart()
+            self._at=now
+
+
 class Poller:
     def __init__(self,ctx,store,policy,clock,*,paused=check_paused,jitter=None,
                  compression_tip=None,session_key_fn=None,probe_runner=None,boot_at=None):
@@ -117,6 +135,7 @@ class Poller:
         self.signal=lambda: None
         self.hook_flights=lambda: self.intake.flights  # A runtime points its runner at the hook engine's flights.
         self.needs_restart=self._needs_restart
+        self.stall_restarts=StallRestarts()
         from .notifier import NotificationWorker
         self.notifications=NotificationWorker(store)
         self._owns_notifications=True

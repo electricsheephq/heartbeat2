@@ -3,6 +3,7 @@ import pytest
 
 from heartbeat2.intake import GOAL_PREFIXES, STALLED
 from heartbeat2.model import Session
+from heartbeat2.poller import StallRestarts
 from test_engine import KEY, admit, engine
 
 GOAL = GOAL_PREFIXES[0] + '\nGoal: ship the release'
@@ -124,7 +125,7 @@ def test_the_restart_limit_belongs_to_the_process_not_the_shared_database(engine
     restarts = stall(e)
     goal_turn(e, turn_id='g1')
     assert restarts == [True] and not e.store.get_meta('stall_restart_tick')
-    e.stall_state = {}  # another process: its own limit, same database
+    e.stall_restarts = StallRestarts()  # another process: its own limit, same database
     goal_turn(e, turn_id='g2')
     assert restarts == [True, True]
 
@@ -211,7 +212,7 @@ def test_every_engine_view_of_a_runtime_shares_one_restart_record(tmp_path, cloc
         rt._engine = None  # the next call builds a fresh view, as a serving-state switch does
         second = rt.get_engine()
         assert first is not second
-        assert first.stall_state is rt.stall_state is second.stall_state
+        assert first.stall_restarts is rt.stall_restarts is second.stall_restarts
     finally:
         rt.close()
 
