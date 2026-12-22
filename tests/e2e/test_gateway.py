@@ -301,6 +301,9 @@ def test_planned_restart_during_a_silent_wake(make_rig):
     rig.director.notify = False
     wid = rig.arm("planned-restart", delay="5s")
     assert arrived.wait(60), "wake never reached provider"
+    # Stop once the agent holds the turn, not in the first ~50 ms while Hermes still shows a placeholder: Hermes 0.21
+    # then writes its failed-turn notice before the resume note, which is the path real restarts take (#345).
+    time.sleep(0.5)
     assert rig.occurrence(wid)["state"] == "started"
     visible_before, requests_before = rig.visible_ids(), len(rig.llm.main_requests())
     rig.gateway.stop(timeout=30)
