@@ -57,6 +57,28 @@ def test_a_reminder_cut_off_by_a_restart_comes_back_or_is_reported(tmp_path, mon
     assert broken(steps, tmp_path / 'bad') == [('lost', '')]
 
 
+def test_a_short_lock_costs_nothing_and_a_long_one_is_counted_by_name(tmp_path):
+    """HeartBeat waits five seconds for its database."""
+    steps = lambda s: [['write', {'asks': [ARM]}], ['wait', {'s': 599}], ['lock', {'s': s}], ['wait', {'s': 2000}]]
+    late = [['inject', {'mode': 'late', 's': 60}]]
+    lock_at_start = lambda s: late + [['write', {'asks': [ARM]}], ['wait', {'s': 659}], ['lock', {'s': s}], ['wait', {'s': 2000}]]
+    assert broken(steps(3), tmp_path / 'a') == broken(steps(60), tmp_path / 'b') == broken(lock_at_start(4), tmp_path / 'c') == []
+    (rule, known), = broken(lock_at_start(60), tmp_path / 'd')
+    assert rule == 'twice' and known.startswith('its turn began while the database was locked')
+
+
+@pytest.mark.parametrize('answered_first', [True, False])
+def test_a_reply_silences_a_reminder_that_has_not_answered_yet(tmp_path, monkeypatch, answered_first):
+    turn = {'dur': 60, 'early': True} if answered_first else {'dur': 60}
+    steps = [['write', {'asks': [{**ARM, 'on_reply': True, 'turns': [turn]}]}], ['wait', {'s': 630}], ['write', {}], ['wait', {'s': 900}]]
+    assert broken(steps, tmp_path / 'good') == []
+    cas = store.Store.cas_wake
+    monkeypatch.setattr(store.Store, 'cas_wake', lambda self, *a, **k: True if k.get('status_reason') == 'owner_replied' else cas(self, *a, **k))
+    monkeypatch.setattr(Poller, 'cancel_occurrences', lambda self, *a, **k: None)
+    monkeypatch.setattr('heartbeat2.intake.mark_fold', lambda flight: None)
+    assert broken(steps, tmp_path / 'bad') == ([] if answered_first else [('stopped', '')])
+
+
 def test_a_failing_sequence_shrinks_to_what_matters():
     steps = [['wait', {'s': 5000}], ['write', {'chat': 'c0', 'asks': [ARM, {'do': 'arm', 'ref': 'r2', 'in': 90}]}], ['wait', {'s': 9}], ['kill', {'down': 40}]]
     whole = {'start': 1, 'zone': 'Asia/Kolkata', 'quiet': '', 'chats': 1, 'steps': steps}
