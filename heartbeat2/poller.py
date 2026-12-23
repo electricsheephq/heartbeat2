@@ -1760,10 +1760,10 @@ class Poller:
         if reason:=self.spend_hold(w): return ('held_daily_cap',True,None) if is_promise(w) else (reason,False,None)
         # Message gates silence agent recurring work, watchers and the agent's own one-time wakes; spend and dispatch
         # gates still apply. Other wakes retain the existing hold/drop ordering.
-        message_held=self.message_hold_reason(w,s)
         from .commands import wake_quiet_until
         quiet=wake_quiet_until(self,w,self.due_at(w,o))
-        if quiet is not None and (not message_held or is_promise(w)):
+        message_held='' if quiet is not None and is_promise(w) else self.message_hold_reason(w,s)
+        if quiet is not None and not message_held:
             return 'quiet_hours',w.kind not in RECURRING_KINDS,quiet if math.isfinite(quiet) else None
         mute=self.policy.unanswered_gate(w,s.unanswered_count)
         if mute and w.trigger_json.get('report_back'):
