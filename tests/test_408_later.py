@@ -326,10 +326,10 @@ def request(e, **route):
 
 
 def cut(e, w, how='crash'):
-    """The next process finds the turn started, or a stopping gateway ends it itself."""
+    """The next process finds the turn started, a stopping gateway ends it itself, or the turn fails."""
     if how == 'crash': e.interrupt(e.store.list_occurrences(w.id)[-1], 'restart')
-    e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True,
-                            turn_exit_reason='interrupted_during_api_call(gateway_shutdown)')
+    e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=how == 'error', interrupted=how != 'error',
+                            turn_exit_reason='exception' if how == 'error' else 'interrupted_during_api_call(gateway_shutdown)')
     session(e, busy_since=None, busy_epoch=None)
 
 
@@ -338,7 +338,7 @@ def notices(e):
     return str(e.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message='hi', platform='telegram'))
 
 
-@pytest.mark.parametrize('how', ['crash', 'stop'])
+@pytest.mark.parametrize('how', ['crash', 'stop', 'error'])
 def test_an_owners_reminder_cut_off_before_the_model_answered_comes_back(engine, how):
     w = arm(engine, owner_requested=True); engine.tick(); start(engine); request(engine); cut(engine, w, how)
     assert engine.store.get_wake(w.id).status == 'active'
@@ -353,7 +353,7 @@ def test_the_agents_own_wake_cut_off_by_a_restart_still_ends(engine):
     assert engine.store.get_wake(w.id).status == 'failed' and 'cut off' not in notices(engine)
 
 
-@pytest.mark.parametrize('how', ['crash', 'stop'])
+@pytest.mark.parametrize('how', ['crash', 'stop', 'error'])
 @pytest.mark.parametrize('case', ['answered', 'responded', 'codex', 'acp', 'acp on its own address', 'fallback to acp', 'no request seen'])
 def test_a_reminder_whose_work_may_have_begun_is_not_repeated_but_told(engine, case, how):
     w = arm(engine, owner_requested=True); engine.tick(); start(engine)
@@ -369,7 +369,7 @@ def test_a_reminder_whose_work_may_have_begun_is_not_repeated_but_told(engine, c
     engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == 1
     told = notices(engine)
     if case == 'responded': assert 'cut off' not in told  # its turn had chosen silence
-    else: assert f'A restart cut off a one-time wake ({w.id}) the owner asked for: "Check the task."' in told
+    else: assert f'{"An error" if how == "error" else "A restart"} cut off a one-time wake ({w.id}) the owner asked for: "Check the task."' in told
 
 
 def test_the_cut_off_notice_escapes_the_note(engine):
