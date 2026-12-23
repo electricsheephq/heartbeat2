@@ -64,6 +64,8 @@ class Turn:
         self.paused = False   # its own reminder was paused in it
         self.stale = False   # /new came before its end: Hermes throws its reply away
         self.broken_off = 0.0  # when /new did that
+        self.heard = False  # and HeartBeat could record it
+        self.named = False  # Hermes said that /stop ended it
         self.outran = self.slow = self.known = False  # known: its start hook has come back
         self.waiting = False  # for the first answer of the model
         self.worked = False   # it may have begun its work
@@ -482,13 +484,14 @@ class World:
             engine.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=mid, text=text))
 
     def command(self, chat, text):
-        """/stop or /new: a message of the owner, and then the end of the turn that runs. True: it ran, and Hermes still does."""
+        """/stop or /new: a message of the owner, and then the end of the turn that runs. True: it ran, and Hermes still does.
+        A turn that /new broke off no longer runs for Hermes, even while it takes long to end: a later /stop finds nothing and reports nothing."""
         self.turns += 1
         self.oracle.owner_wrote(chat, self.now)
         self.hear(chat, f'm{self.turns}', text)
-        turn = chat.turn
+        turn = chat.turn if chat.turn and not chat.turn.stale else None
         if turn:
-            turn.script = {**turn.script, 'end': text[1:]}
+            turn.script, turn.named = {**turn.script, 'end': text[1:]}, True
             with self.inside(turn.process, chat, turn.sid) as engine:
                 engine.intake.agent_loop_stopped(session_key=chat.key, platform='telegram', reason='', invalidation_reason=f'{text[1:]}_command')
         return bool(turn and chat.turn)
@@ -629,7 +632,7 @@ class World:
         if self.down: return
         self.oracle.leaves(chat, '/new')
         if self.command(chat, '/new'):
-            chat.turn.stale, chat.turn.broken_off = True, self.now
+            chat.turn.stale, chat.turn.broken_off, chat.turn.heard = True, self.now, not self.locked_out
             if hang: chat.turn.ends = self.clock.passed + hang
             else: self.finish(chat)
         if self.down: return  # It died as the turn stopped.

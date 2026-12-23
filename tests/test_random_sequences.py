@@ -306,6 +306,20 @@ def test_a_turn_the_owner_stopped_just_before_new_stays_stopped(tmp_path, monkey
     assert seen(steps, tmp_path / 'bad', monkeypatch, Poller, 'interrupt', takes_a_stop_for_a_restart) == {'stopped'}
 
 
+def test_a_turn_interrupted_by_a_message_just_before_new_is_counted_by_name(tmp_path):
+    steps = lambda s: with_turn(end='stop', slow=True)[:1] + [['wait', {'s': 620 + s}], ['new', {}], ['write', {}], ['wait', {'s': 2000}]]
+    assert set(broken(steps(20), tmp_path / 'near')) == {('stopped', oracle.INTERRUPTED), ('told', oracle.INTERRUPTED)}
+    assert broken(steps(80), tmp_path / 'far') == []
+
+
+def test_a_stop_after_new_finds_no_turn_to_stop(tmp_path):
+    steps = with_turn(slow=True, dur=60)[:1] + [['wait', {'s': 620}], ['new', {'hang': 30}], ['wait', {'s': 5}]]
+    for then in ('stop', 'new', 'kill', 'restart'):  # And if Hermes dies then, the ten minutes still count from /new.
+        world = play({'steps': [*steps, [then, {}], ['wait', {'s': 2000}]]}, tmp_path / then)
+        assert world.oracle.broken == [] and world.oracle.reminders['r1'].dues[-1].said == 1
+        assert [name for name in world.oracle.counts if name.startswith('cut off: ')] == ['cut off: new, before the model answered']
+
+
 def test_quiet_hours_hold_only_what_was_not_asked_for_in_them(tmp_path):
     put_off = {**ARM, 'turns': [{'answer': [{'outcome': 'progress', 'notify': False, 'next_check': 1800}]}]}
     for name, quiet, ask, at in (('tonight', '11:00-14:00', ARM, 660), ('put off', '11:00-14:00', put_off, 2480), ('before', '12:05-14:00', ARM, 7200),

@@ -34,6 +34,7 @@ STEERED = "changed for the owner while another reminder's turn ran, it is no lon
 
 
 LOCKED = 'the database was locked when a turn began or ended, so the chat seemed busy for up to five hours'
+INTERRUPTED = 'a message of the owner interrupted its turn up to a minute before /new, and HeartBeat takes that for a turn that /new stopped'
 TWO = 'a turn was cut off by a crash while a second Hermes process ran, so the chat seemed busy until that one was gone'
 
 
@@ -63,6 +64,8 @@ class Due:
     leapt: bool = False       # the clock was set hours ahead while its turn ran
     turn: object = None       # the reminder's own turn that chose this time
     dropped: bool = False     # Hermes dropped its prompt with the old conversation; ten minutes later it comes again
+    interrupted: float | None = None  # when a message of the owner ended its turn; Hermes names a /stop, but not that
+    mistaken: bool = False    # and /new came within a minute
     could: float | None = None  # and since when it could have, whatever turns came in between
     put_off: bool = False     # the agent chose it by putting the reminder off
 
@@ -139,6 +142,8 @@ class Oracle:
     def known(self, rule, r, text, turn):
         """Open faults and open questions. Each exemption is as narrow as its cause; the runner counts it and keeps an example."""
         if rule == 'told' and text.endswith('some set after it began') and r.chat.unreported: return 'set after a /resume or a reset by Hermes that nobody reported, and announced as moved'
+        if rule == 'stopped' and r.due.mistaken and text.startswith('came again'): return INTERRUPTED
+        if rule == 'told' and text.endswith('some set after it began') and any(x.chat is r.chat and any(d.mistaken for d in x.dues) for x in self.reminders.values()): return INTERRUPTED
         if rule == 'lost' and 'ended as interrupted:no_session_end' in text and any(d.leapt for d in r.dues): return 'the clock was set hours ahead while its turn ran, so the turn was given up'
         if rule == 'lost' and r.due.turn and r.due.at <= r.due.turn.began and text.startswith('never said'): return 'moved in its own turn, and then the clock was set back to before that turn began'
         if rule == 'lost' and text.startswith('the agent answered') and turn.due.leapt: return 'the clock was set hours ahead while its turn ran, so the turn was given up'
@@ -309,8 +314,9 @@ class Oracle:
         if turn.void or d.closed: return
         if turn.outran and d.put_off and turn.began < d.at: return self.note('the prompt of a turn already put off came once more')  # The promised time stands.
         if turn.outran: now, how = turn.began, 'restart'  # The first tick had already taken it for a turn the restart cut off.
-        if how == 'new' and turn.broken_off: now = turn.broken_off  # HeartBeat hears of it at once, however long the turn takes to end.
+        if turn.broken_off and (how == 'new' or turn.heard): now, how = turn.broken_off, 'new'  # HeartBeat hears of it at once, however long the turn takes to end, or if Hermes dies first.
         d.closed, d.cut = 'cut off', how
+        if how == 'stop' and not turn.named: d.interrupted = now
         self.note('cut off: ' + how + ('' if turn.worked else ', before the model answered'))
         if turn.put_off and not r.stopped and r.due is d: self.comes_back(r, turn)  # The tool said so, whatever the end of the turn.
         elif (answer := turn.answer or turn.trying) and not answer['notify'] and not turn.put_off and not answer.get('next_check'): d.closed = 'silent'  # Also if it died on just this answer.
@@ -368,6 +374,7 @@ class Oracle:
     def leaves(self, chat, how):
         """Which states the reminders are in when it begins, so that a run can show it has tried them all."""
         for r in self.reminders.values():
+            if r.chat is chat and how == '/new' and r.due.interrupted is not None and 0 <= self.world.now - r.due.interrupted <= 60: r.due.mistaken = True
             if r.chat is not chat or r.stopped or r.due.closed: continue
             turn, now = chat.turn, self.world.now
             state = ('runs' if turn and turn.reminder is r else 'waits in the queue' if any(r.wid in i['text'] for i in chat.queue) else 'is paused' if r.paused else
