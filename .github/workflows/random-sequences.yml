@@ -1,5 +1,7 @@
 name: Random sequences
 on:
+  push:
+    branches: [run/random-sequences-next]
   workflow_dispatch:
     inputs:
       reminders:
@@ -27,9 +29,9 @@ jobs:
     steps:
       - id: plan
         env:
-          REMINDERS: ${{ inputs.reminders }}
-          SHARDS: ${{ inputs.shards }}
-          SEED: ${{ inputs.seed }}
+          REMINDERS: ${{ inputs.reminders || '1000000' }}
+          SHARDS: ${{ inputs.shards || '20' }}
+          SEED: ${{ inputs.seed || '3000000000' }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'PY'
           import json, os
