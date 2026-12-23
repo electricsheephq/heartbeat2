@@ -31,7 +31,7 @@ jobs:
         env:
           REMINDERS: ${{ inputs.reminders || '1000000' }}
           SHARDS: ${{ inputs.shards || '20' }}
-          SEED: ${{ inputs.seed || '3000000000' }}
+          SEED: ${{ inputs.seed || '4000000000' }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'PY'
           import json, os

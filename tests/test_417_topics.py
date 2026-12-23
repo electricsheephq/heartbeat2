@@ -10,6 +10,7 @@ from conftest import clock
 
 A, B = KEY, KEY + ':77'
 SOON = 60
+MAP = {}  # which conversation each chat is in, as Hermes would say it; empty: this gateway can't say
 
 
 @pytest.fixture
@@ -29,7 +30,7 @@ def write(e, chat, text, n=[0]):
     n[0] += 1; thread = None if chat == A else '77'
     source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), chat_type='dm', chat_id='unit', thread_id=thread, message_id=f'w{n[0]}', is_bot=False)
     e.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=f'w{n[0]}', text=text),
-                                  gateway=SimpleNamespace(_session_key_for_source=lambda source: chat))
+                                  gateway=SimpleNamespace(_session_key_for_source=lambda source: chat, **({'session_store': SimpleNamespace(peek_session_id=MAP.get)} if MAP else {})))
 
 
 def begin(e, chat, sid, text='hello', turn='t'):
@@ -122,7 +123,7 @@ def test_new_in_both_topics_at_nearly_the_same_time(e, first):
 def test_a_reset_without_a_message_moves_only_what_names_that_conversation(e, why):
     a, b = arm(e, A, 'sid', next_due_at=e.clock.now() + 9000), arm(e, B, 'b0', next_due_at=e.clock.now() + 9000)
     if why == 'used up': slash_new(e, B, 'b0', 'b1')
-    if why == 'too old': write(e, B, '/new'); e.clock.advance(121)
+    if why == 'too old': write(e, B, '/new'); e.clock.advance(301)
     if why == 'another word': write(e, B, '/newest')
     before = state(e, b); reset(e, 'sid', 'a1')
     assert state(e, b) == before and e.store.get_wake(a.id).armed_session_id == 'a1'
@@ -162,3 +163,36 @@ def test_a_reminder_made_right_after_new_belongs_to_the_new_conversation(e, monk
 def test_a_reset_reported_late_leaves_a_running_turn_busy(e):
     write(e, A, '/new'); talk(e, A, 'x'); write(e, A, 'hello'); begin(e, A, 'new', turn='o'); reset(e, 'sid', 'new')
     chat = e.store.get_session(A); assert chat.current_session_id == 'new' and chat.busy_since is not None
+
+
+@pytest.fixture
+def hermes(monkeypatch):
+    monkeypatch.setitem(MAP, A, 'sid'); monkeypatch.setitem(MAP, B, 'b0'); return MAP
+
+
+def confirmed(e, chat, new): old, MAP[chat] = MAP[chat], new; reset(e, old, new)
+
+
+@pytest.mark.parametrize('how', ['confirmed in B two minutes later', 'typed in an attached terminal', 'both in one conversation'])
+def test_a_new_nobody_confirmed_is_not_spent_on_another_reset(e, hermes, how):
+    """Hermes asks before it carries out /new in an idle chat. In A nobody answers; the reset is another one's, and A's running reminder stays."""
+    w = arm(e, A, 'sid'); b = arm(e, B, 'b0', next_due_at=e.clock.now() + 9000); talk(e, A, 'sid'); talk(e, B, 'b0')
+    if how == 'both in one conversation': hermes[B] = 'sid'; talk(e, B, 'sid')
+    if how == 'confirmed in B two minutes later': write(e, B, '/new'); e.clock.advance(100)
+    write(e, A, '/new'); assert fire(e, SOON) == 1; begin(e, A, 'sid', prompt(e), 'wake')
+    if how == 'both in one conversation': write(e, B, '/new')
+    before = state(e, w)
+    if how == 'typed in an attached terminal': reset(e, 'local', 'new')
+    else: confirmed(e, B, 'new')
+    assert state(e, w) == before and e.store.get_wake(b.id).armed_session_id == ('b0' if how == 'typed in an attached terminal' else 'new')
+
+
+@pytest.mark.parametrize('wait', [5, 290])
+@pytest.mark.parametrize('was', ['resumed', 'compressed since'])
+def test_new_right_after_a_change_nobody_reported(e, hermes, monkeypatch, was, wait):
+    """The chat's own conversation counts, not the one its reminder names, for as long as Hermes waits for the answer."""
+    w = arm(e, A, 'sid'); talk(e, A, 'sid')
+    if was == 'resumed': hermes[A] = 'older'
+    write(e, A, '/new'); e.clock.advance(wait)
+    if was == 'compressed since': hermes[A] = 'child'; monkeypatch.setattr(e, 'compression_tip', lambda sid: 'child' if sid in {'sid', 'child'} else sid)
+    confirmed(e, A, 'new'); assert e.store.get_wake(w.id).armed_session_id == 'new'

@@ -444,3 +444,17 @@ def test_the_quick_row_reader_reads_what_the_store_reads(tmp_path, clock):
 
 def test_the_oracle_never_looks_at_the_engine():
     assert 'heartbeat2' not in Path(oracle.__file__).read_text().split('"""', 2)[2]
+
+
+def test_a_new_confirmed_late_moves_only_its_own_chat(tmp_path, monkeypatch):
+    """Typed in c1, and confirmed more than two minutes later; the one typed in c0 meanwhile is never confirmed."""
+    from heartbeat2 import intake
+    from bench.sequences.world import World
+    look = lambda s: {'answer': [{'outcome': 'progress', 'notify': False, 'next_check': s}]}
+    steps = [['add', {'ref': 'r1', 's': 145, 'turns': [look(600), look(2674)]}], ['ask_new', {'chat': 'c1'}], ['wait', {'s': 100}], ['ask_new', {}], ['wait', {'s': 35}],
+             ['new', {'chat': 'c1', 'confirms': True}], ['wait', {'s': 2400}]]
+    assert play({'chats': 2, 'steps': steps}, tmp_path / 'now').oracle.broken == []
+    monkeypatch.setattr(intake, 'NEW_CONFIRM_S', 120)  # As it was: a short memory, and it did not ask where the chats are.
+    was = World.__init__
+    monkeypatch.setattr(World, '__init__', lambda self, *a, **k: (was(self, *a, **k), setattr(self, 'says_where', False))[0])
+    assert 'told' in {b.rule for b in play({'chats': 2, 'steps': steps}, tmp_path / 'before').oracle.broken}

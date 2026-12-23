@@ -116,6 +116,10 @@ def make(seed):
                 if rng.random() < .2: at(max(1, t - spread(rng, 1, 60)), 'stop', chat=chat)
                 more = {**({'hang': spread(rng, 2, 120)} if rng.random() < .2 else {}), **({'begun': 'old'} if rng.random() < .4 else {})}
                 if 'begun' in more and rng.random() < .5: more['compact'] = rng.choice(('before', 'after'))
+                if rng.random() < .3:  # Typed, and confirmed later; meanwhile perhaps one in another chat that nobody confirms.
+                    asked, more['confirms'] = max(1, t - spread(rng, 2, 290)), True
+                    at(asked, 'ask_new', chat=chat)
+                    if chats > 1 and rng.random() < .7: at(rng.uniform(asked, t), 'ask_new', chat=f'c{1 - int(chat[1:])}')
                 at(t, 'new', chat=chat, **more)
                 goes_on(t, chat)
                 if rng.random() < .2: at(t + spread(rng, 1, 1200), 'new', chat=chat)
