@@ -1672,7 +1672,7 @@ class Poller:
         chats={chat.session_key:chat for chat in s.list_sessions(platforms=MESSAGING_PLATFORMS)} if self.policy.owner_silent_checkin else {}
         if self.policy.owner_silent_checkin:
             self.cancel_non_gateway_builtins()
-            def wake_id(key): return 'checkin_'+hashlib.sha1(key.encode()).hexdigest()[:16]
+            def wake_id(key): return 'checkin_'+hashlib.sha1(key.encode(),usedforsecurity=False).hexdigest()[:16]
             def check_in(key):
                 session=s.get_session(key)
                 if session is None or not deliverable_platform(session.platform) or session.platform in LOCAL_SURFACES: return
