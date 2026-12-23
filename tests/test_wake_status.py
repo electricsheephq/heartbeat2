@@ -8,7 +8,7 @@ import pytest
 from heartbeat2.model import Session, Wake
 from heartbeat2.registration import Runtime, _register_surfaces
 from test_backend_wakes import CHAT, hosts  # noqa: F401 (fixture)
-from test_engine import GatewayCtx, KEY, arm, pending, session
+from test_engine import GatewayCtx, KEY, arm, pending, session, start
 from test_v014a import bind
 
 ZONE = {'quiet_hours': '', 'timezone': 'Asia/Bangkok'}
@@ -67,6 +67,53 @@ def test_running_is_the_wakes_own_turn(rt, state):
     got = rt.wake_status([w.id, other.id])
     assert got[w.id]['running'] is True and got[other.id]['running'] is False
     assert got[w.id]['due'] == '2025-10-12T19:00:00+07:00'
+
+
+def answered(e, w, **answer):
+    """Its turn runs, answers (or not) and ends."""
+    e.tick(); start(e); e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    if answer: assert e.tool.handle({'action': 'respond', 'outcome': 'done', 'notify': True, 'summary': 'At the depot.', **answer}, session_id='sid')['ok']
+    e.intake.transform_llm_output(response_text='text', session_id='sid', turn_id='turn')
+    e.intake.on_session_end(session_id='sid', turn_id='turn', completed=True, failed=False, interrupted=False)
+
+
+@pytest.mark.parametrize('answer, muted, reason', [
+    ({'outcome': 'done'}, True, 'message_held'), ({'outcome': 'done'}, False, 'completed'), ({'notify': False}, True, 'completed'),
+    ({}, True, 'unreported'), ({}, False, 'unreported')])
+def test_done_says_whether_the_owner_can_have_heard(rt, answer, muted, reason):
+    e = rt.get_engine()
+    if muted: session(e, unanswered_count=5)
+    w = arm(e); answered(e, w, **answer)
+    assert rt.wake_status([w.id, w.id]) == {w.id: {'status': 'done', 'due': None, 'reason': reason, 'running': False}}
+    if reason == 'message_held':
+        e.store.mark_reported([(w.id, e.store.list_occurrences(w.id)[0].dedupe_key)])
+        assert rt.wake_status([w.id])[w.id]['reason'] == 'completed'
+
+
+def test_one_that_was_moved_and_then_answered_is_judged_by_its_last_turn(rt):
+    e = rt.get_engine()
+    w = arm(e, status='done', status_reason='completed', next_due_at=None)
+    for key, outcome in (('t:1', 'unreported'), ('t:2', 'done')):
+        pending(e, w, key)
+        e.store.connection.execute("UPDATE occurrences SET state='done', outcome=?, delivered=1 WHERE dedupe_key=?", (outcome, key))
+    assert rt.wake_status([w.id])[w.id]['reason'] == 'completed'
+
+
+@pytest.mark.parametrize('changes, queued, says', [
+    ({}, None, 'expired'), ({}, 'pending', 'expired'), ({}, 'claimed', 'expired'), ({}, 'started', 'active'), (dict(status='paused'), None, 'paused'),
+    (dict(creator='user'), 'pending', 'active'), (dict(owner_requested=True), None, 'active'),  # the owner's still has its turn, late
+    (dict(creator='user', next_due_at=NOON + 7200), None, 'expired'), (dict(creator='user', agent_edited=True), 'pending', 'expired')])
+def test_past_its_expiry_it_is_not_active_unless_its_turn_still_comes(rt, changes, queued, says):
+    e = rt.get_engine()
+    w = arm(e, **{'expires_at': NOON + 3600, **changes, **({'next_due_at': None} if queued else {})})
+    if queued:
+        pending(e, w, f't:{NOON}')
+        e.store.connection.execute('UPDATE occurrences SET state=? WHERE wake_id=?', (queued, w.id))
+    assert rt.wake_status([w.id])[w.id]['status'] == changes.get('status', 'active')
+    rt.clock.advance(3601)
+    got = rt.wake_status([w.id])[w.id]
+    assert got['running'] is (says == 'active' and queued == 'started')
+    assert got['status'] == says and got.keys() == {'status', 'due', 'reason', 'running'} and (says != 'expired' or got['reason'] == 'expired')
 
 
 def test_any_chat_of_the_profile_and_none_only_for_an_id_nobody_has(rt):

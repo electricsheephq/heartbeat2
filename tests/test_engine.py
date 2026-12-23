@@ -354,7 +354,7 @@ def test_I15_schema_default_and_group_refused(engine):
 def test_I16_dispatch_gate_matrix(engine):
     e = engine
     e.tick()  # acquire and reconcile before seeding the matrix
-    dropped = {'creator':'user','agent_edited':True}  # the agent's own one-time wake is postponed (test_promises_wait)
+    dropped = {'kind':'owner_silent'}  # one-time wakes are postponed (test_promises_wait)
     cases = [ ('wake_inactive', {'status':'paused'}, {}, {}),
               ('expired', {'expires_at':e.clock.now()-1}, {}, {}),
               ('max_fires', {'kind':'every','next_due_at':e.clock.now()+3600,'max_fires':1,'fires':1}, {}, {}),

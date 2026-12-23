@@ -215,7 +215,7 @@ def test_again_preserves_classification(reminder, fields):
         e.clock.advance(e.policy.wake_spacing_minutes * 60)
         e.tick()
         retry, = e.store.list_occurrences(rearmed.id)
-        assert (retry.state, retry.error, len(e.ctx.calls)) == ('skipped', 'daily_cost_cap', 1)
+        assert (retry.state, retry.error, len(e.ctx.calls)) == ('pending', 'held_daily_cap', 1)
     assert owner_class(rearmed) == owner_class(original)
     assert agent_authored(rearmed) == agent_authored(original)
     assert (rearmed.creator, rearmed.owner_requested) == (original.creator, original.owner_requested)

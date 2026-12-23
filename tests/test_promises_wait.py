@@ -1,13 +1,15 @@
 """The agent's own one-time wake is postponed by a limit, never dropped: it works silently, or waits for room."""
 from dataclasses import replace
 import json
+from types import SimpleNamespace
 
 import pytest
 
 from conftest import clock, clear_gateway_turn_registry
+from heartbeat2 import commands
 from heartbeat2.poller import Poller
 from heartbeat2.store import Store
-from test_engine import engine, session, arm, start, end, fold, KEY
+from test_engine import admit, engine, session, arm, start, end, fold, KEY
 
 DAY = 86400
 
@@ -262,6 +264,14 @@ def test_an_owner_who_wants_something_every_5_minutes_holds_promises_visibly(eng
     play(e, 2, 300, busy); assert status(e, p) == 'expired' and owner_writes(e).count(p.id) == 1
 
 
+def test_the_check_of_a_waiting_one_never_reads_the_history_of_the_chat(engine, monkeypatch):
+    e = engine; mute(e); limit(e, max_model_wakes_per_day=0); w = arm(e); e.tick(); e.clock.advance(5)
+    asked, read = [], e.store.list_occurrences
+    monkeypatch.setattr(e.store, 'list_occurrences', lambda wid=None, **by: asked.append((wid, by.get('state'))) or read(wid, **by))
+    e.dispatch(row(e, w)); asked = asked[1:]  # row() itself asks for one wake's
+    assert row(e, w).error == 'held_daily_cap' and all(wid or state for wid, state in asked)
+
+
 # --- quiet hours -----------------------------------------------------------------------------------------------------
 
 @pytest.mark.parametrize('muted', [False, True])
@@ -288,6 +298,17 @@ def test_one_that_expires_while_it_waits_is_named_once(engine, between, why):
     told = owner_writes(e)
     assert told.count(w.id) == 1 and 'Ask about the parcel' in told and 'due Sun 12 Oct 12:00' in told and 'expired' in told
     assert w.id not in owner_writes(e)
+
+
+@pytest.mark.parametrize('n', [10, 11, 50])
+def test_however_many_expire_all_are_accounted_for(engine, between, n):
+    e = engine; limit(e, max_model_wakes_per_day=0); e.notice(KEY, 'Something else to know.')
+    made = [arm(e, note=f'Promise {i}.', expires_at=e.clock.now() + 3600 + i // 25) for i in range(n)]
+    e.tick(); e.clock.advance(3600); e.tick(); e = between(e); e.clock.advance(60); e.tick()
+    told = owner_writes(e)
+    assert sum(w.id in told for w in made) == 10 and 'Something else to know.' in told
+    assert [line for line in told.split('\n') if 'more one-time' in line] == ([f'{n - 10} more one-time wake(s) of yours expired while they waited, and will not run; pulse list shows them.'] if n > 10 else [])
+    assert 'expired' not in owner_writes(e)
 
 
 def test_an_expiry_the_dispatch_sees_first_is_named_too(engine):
@@ -367,6 +388,46 @@ def test_the_owner_writes_while_the_silent_turn_runs(engine):
     assert len(e.ctx.calls) == 1 and 'parcel' not in owner_writes(e)
 
 
+def cut(e, how):
+    """The turn that is running ends badly, after its answer."""
+    if how == 'restart': return restarted(e)
+    if how == 'failed': e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=True, interrupted=False)
+    if how == 'stopped': e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True, turn_exit_reason='interrupted_by_user')
+    if how == 'never ended': e.clock.advance(86400)
+    if how == '/new': e.intake.on_session_reset(old_session_id='sid', new_session_id='sid2'); e.intake.on_session_reset(old_session_id='sid2', new_session_id='sid')
+    return e
+
+
+@pytest.mark.parametrize('how', ['restart', 'failed', 'stopped', 'never ended', '/new'])
+@pytest.mark.parametrize('held', ['mute', 'message limit'])
+def test_a_finished_result_survives_a_turn_that_ends_badly(engine, how, held):
+    e = engine; mute(e) if held == 'mute' else limit(e, max_messages_per_day=0)
+    w = arm(e); e.tick(); start(e); respond(e)
+    e = cut(e, how); e.tick(); e.tick()
+    assert status(e, w) == 'done' and (row(e, w).state, row(e, w).delivered) == ('done', False)
+    assert len(e.ctx.calls) == 1 and e.daily(KEY)['delivered'] == 0
+    told = owner_writes(e); assert told.count('The parcel is at the depot.') == 1 and 'cut off' not in told
+    e = restarted(e); assert 'parcel' not in owner_writes(e)
+    for _ in range(5): e.clock.advance(3600); e.tick()
+    assert len(e.ctx.calls) == 1
+
+
+@pytest.mark.parametrize('args', [dict(notify=False), dict(summary=''), dict(outcome='no_change'), None])
+def test_a_turn_cut_off_with_nothing_for_the_owner_still_reads_as_cut_off(engine, args):
+    e = engine; mute(e); w = arm(e); e.tick(); start(e)
+    if args is not None: respond(e, **args)
+    e = restarted(e); e.tick()
+    assert status(e, w) == 'failed' and row(e, w).state == 'interrupted' and 'parcel' not in owner_writes(e)
+
+
+def test_a_finished_result_survives_and_the_new_time_it_set_too(engine):
+    e = engine; mute(e); w = arm(e); e.tick(); start(e)
+    assert e.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': 'in 3h'}}, session_id='sid')['ok']; respond(e, outcome='progress')
+    e = restarted(e); e.tick()
+    assert status(e, w) == 'active' and 'parcel' in owner_writes(e)
+    e.clock.advance(3 * 3600); e.tick(); assert len(e.ctx.calls) == 2
+
+
 def test_the_owner_is_there_again_before_the_silent_turn_starts(engine):
     """Their turn came first and found nothing: the mute is over, so one report-back turn tells them, as for a watcher."""
     e = engine; mute(e); arm(e); e.tick(); assert 'parcel' not in owner_writes(e)
@@ -413,11 +474,53 @@ def test_the_receipt_is_true(engine):
     assert len(receipt) <= 240
 
 
+# --- places in the chat's list ---------------------------------------------------------------------------------------
+
+def test_waiting_ones_take_no_place_from_the_owner(engine, monkeypatch):
+    e = engine; limit(e, max_model_wakes_per_day=0, max_active=5, max_active_profile=5)
+    for n in range(5): arm(e, note=f'Promise {n}.')
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    add = lambda: commands.handle('add in 2h call mum', SimpleNamespace(get_engine=lambda: e))
+    assert 'max_active' in add()  # They are not due yet, and then each has its place, as before.
+    e.tick(); assert 'Error' not in add()
+    make = lambda **more: e.tool.handle({'action': 'create', 'note': 'Call mum.', 'trigger': {'kind': 'at', 'at': 'in 2h'}, **more}, session_id='sid')
+    admit(e, 'h1', 'remind me in 2h'); e.intake.pre_llm_call(session_id='sid', turn_id='o1', user_message='remind me in 2h', platform='telegram')
+    assert make()['error'] == 'max_active'  # The agent's own creates stay limited, so the list can't grow without end.
+    for _ in range(4): assert make(owner_asked=True).get('ok')
+    assert make(owner_asked=True)['error'] == 'max_active' and 'max_active' in add()
+
+
+# --- a reminder of the owner's that the agent changed on its own ------------------------------------------------------
+
+EDITED = dict(creator='user', agent_edited=True)
+
+@pytest.mark.parametrize('why', ['mute', 'message limit', 'turns', 'cost', 'asleep'])
+def test_the_owners_reminder_that_the_agent_changed_waits_too(engine, between, why):
+    e = engine
+    if why == 'mute': mute(e)
+    if why == 'message limit': limit(e, max_messages_per_day=0)
+    if why == 'turns': limit(e, max_model_wakes_per_day=0)
+    if why == 'cost': limit(e, daily_cost_limit_usd=1.0); spend(e, 2)
+    if why == 'asleep': limit(e, sleep_after_days=1); session(e, last_human_at=e.clock.now() - 2 * DAY)
+    w = arm(e, note='Pay the rent.', **EDITED); e.tick()
+    if why in ('mute', 'message limit'):
+        assert turn(e) == '[SILENT]' and status(e, w) == 'done'; e = between(e)
+        assert 'parcel' in owner_writes(e)
+    else:
+        assert not e.ctx.calls and status(e, w) == 'active' and row(e, w).error == ('held_asleep' if why == 'asleep' else 'held_daily_cap')
+        e = between(e); owner_writes(e); limit(e, max_model_wakes_per_day=24); e.clock.advance(DAY - 3600); e.tick()
+        assert len(e.ctx.calls) == 1 and turn(e) is None and row(e, w).delivered
+
+
+def test_one_of_the_owners_that_expires_is_named_as_theirs(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0); w = arm(e, expires_at=e.clock.now() + 60, **EDITED); e.tick(); e.clock.advance(60); e.tick()
+    told = owner_writes(e); assert told.count(w.id) == 1 and "A one-time reminder of the owner's that you changed" in told
+
+
 # --- what must not change --------------------------------------------------------------------------------------------
 
-@pytest.mark.parametrize('kind, changes', [('owner_silent', {}), ('at', dict(creator='user', agent_edited=True))])
-def test_only_the_agents_own_one_time_wakes_change(engine, kind, changes):
-    e = engine; mute(e); w = arm(e, kind, **changes)
+def test_an_owner_silence_wake_is_still_dropped(engine):
+    e = engine; mute(e); w = arm(e, 'owner_silent')
     e.store.add_occurrence(w.id, 'x'); e.dispatch(row(e, w))
     assert (row(e, w).state, row(e, w).error) == ('skipped', 'unanswered') and not e.ctx.calls
 

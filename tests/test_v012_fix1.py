@@ -26,7 +26,7 @@ def test_R1_agent_owner_edit_revokes_owner_privilege(engine, edit):
     engine.clock.advance(61)
     engine.dispatch(pending(engine, changed, 'e:due'))
     assert not engine.ctx.calls
-    assert engine.store.list_occurrences(w.id)[0].error == 'daily_model_cap'
+    assert engine.store.list_occurrences(w.id)[0].error == ('held_daily_cap' if changed.kind == 'at' else 'daily_model_cap')
 
 
 def test_R1_builtin_repro_is_settings_owned_and_capped(engine):

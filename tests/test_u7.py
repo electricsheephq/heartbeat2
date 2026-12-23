@@ -25,15 +25,10 @@ def test_R7_L5_owner_wake_exempt_from_unanswered(engine, urgent):
     assert e.store.get_wake(w.id).status == 'done'
 
 
-@pytest.mark.parametrize('reason', ['unanswered', 'daily_model_cap', 'daily_message_cap'])
+@pytest.mark.parametrize('reason', ['nothing_to_report'])  # limits postpone the others now (test_promises_wait)
 def test_R7_L5_dispatch_skip_terminal_one_shot(runtime, reason):
     e = runtime.get_engine()
-    if reason == 'unanswered':
-        session(e, unanswered_count=e.policy.max_unanswered)
-    else:
-        setting = 'max_model_wakes_per_day' if reason == 'daily_model_cap' else 'max_messages_per_day'
-        e.policy = replace(e.policy, **{setting: 0})
-    w = arm(e, creator='user', agent_edited=True)  # the agent's own is postponed instead (test_promises_wait)
+    w = arm(e, creator='agent', trigger_json={'builtin': True, 'report_back': True})
     e.tick()
     o, = e.store.list_occurrences(w.id)
     assert o.state == 'skipped' and o.error == reason

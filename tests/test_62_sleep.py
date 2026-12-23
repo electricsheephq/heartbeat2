@@ -65,7 +65,8 @@ def test_asleep_from_exactly_n_days_and_awake_without_a_record(engine):
 
 @pytest.mark.parametrize('changes,expected', [
     (dict(kind='at'), ('held_asleep', True)),
-    (dict(kind='at', creator='user', agent_edited=True), ('asleep', False)),
+    (dict(kind='at', creator='user', agent_edited=True), ('held_asleep', True)),
+    (dict(kind='owner_silent'), ('asleep', False)),
     (dict(kind='every'), ('asleep', False)),
     (dict(kind='subagent_done'), ('held_asleep', True)),
     (dict(kind='at', creator='user'), ('', None)),
