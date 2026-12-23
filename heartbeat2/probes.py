@@ -426,9 +426,26 @@ def _url(wake, policy):
 
 
 def _kill_group(proc):
-    try: os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError: pass
-    proc.wait()
+    kill_failed = False
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # On macOS, killpg() can raise EPERM while the session leader is exiting
+        # or already a zombie; fall back to killing proc directly so cleanup
+        # never masks the original exception (e.g. ValueError on MAX_BODY).
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                kill_failed = True
+    try:
+        proc.wait(timeout=0.5 if kill_failed else None)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 def _command_env(secrets=()):

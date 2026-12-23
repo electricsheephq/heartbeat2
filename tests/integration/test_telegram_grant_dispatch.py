@@ -63,11 +63,11 @@ def test_grant_on_real_telegram_slash_dispatch(tmp_path, monkeypatch, clock):
         assert 'Only the owner' in await send(bot=True)
         assert not await send('/pulse@otherbot allow here')
         assert 'Use this in the group' in await send(chat_type='dm', thread=None)
-        assert 'Only the owner' in await send(internal=True)
+        assert "couldn't check who sent this" in await send(internal=True)
         # A human event can be admitted without reaching the idle dispatcher.
         # A later internal event must not reuse that event's ingress evidence.
         assert await runner._hm_admit_event(telegram_event())
-        assert 'Only the owner' in await send(internal=True)
+        assert "couldn't check who sent this" in await send(internal=True)
         assert engine.store.get_meta('grant:telegram:-10001234:11') is None
         if 'shared_session' in shared:
             from gateway.session_context import get_session_env

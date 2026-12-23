@@ -130,6 +130,47 @@ def test_owner_steer_during_wake(make_rig):
     busy_case(make_rig, command=True)
 
 
+def hermes_runs_plugin_commands_mid_turn():
+    """Hermes v1.0.2 lets a plugin command run during a turn (`busy_policy`, hermes_cli/plugins_context.py)."""
+    path = Path(os.environ.get("HEARTBEAT2_E2E_HERMES", "")) / "hermes_cli" / "plugins_context.py"
+    try:
+        return "busy_policy" in path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+@pytest.mark.xfail(not hermes_runs_plugin_commands_mid_turn(), strict=True, raises=Finding,
+                   reason="Hermes drops a plugin command sent during a turn (upstream NousResearch/hermes-agent#131051)")
+def test_pulse_command_during_a_running_turn(make_rig):
+    rig = make_rig()
+    later = rig.arm("e2e-later", "2h")
+    before_events, before_human = len(rig.events()), rig.session()["last_human_at"]
+    during = {}
+
+    def cancel(record):
+        # Runs while the model request is open, so what it sees happened during the turn.
+        before = rig.visible_ids()
+        rig.driver.dm(f"/pulse cancel {later}")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not (during.get("answered") and during["status"] == "cancelled"):
+            during["answered"] = any(later in t for t in rig.new_visible(before))
+            during["status"] = rig.rows("wakes", "WHERE id=?", (later,))[0]["status"]
+            time.sleep(0.2)
+        return rig.director.respond()
+
+    rig.director.action = cancel
+    wid = rig.arm()
+    row = rig.settled(wid)
+    rig.assert_tools_ok()
+    # On every version the command leaves the running turn alone and isn't a reply.
+    assert row["state"] == "done" and row["delivered"] == 1, row
+    assert len(rig.events()) == before_events and rig.session()["last_human_at"] == before_human
+    if during["status"] != "cancelled":
+        raise Finding("/pulse was not carried out while the turn ran")  # older Hermes hands it to the model as text
+    assert not any("/pulse cancel" in json.dumps(r) for r in rig.llm.main_requests())
+    assert during["answered"], "/pulse cancelled the wake but gave no answer during the turn"
+
+
 def test_steer_in_setup_window(make_rig):
     rig = make_rig(barrier=True)
     before_events = len(rig.events())
@@ -575,7 +616,7 @@ def test_role_takes_its_own_turn(make_rig):
     # turn in this chat, with its desk in the wake text. `/pulse run` queues that turn now.
     rig = make_rig()
     before = {w["id"] for w in rig.rows("wakes")}
-    rig.owner("/pulse role every 1d at 09:00 Keep the release notes current", "w_")
+    rig.owner(f"/pulse role every 1d at {half_a_day_away()} Keep the release notes current", "w_")
     new = [w for w in rig.rows("wakes") if w["id"] not in before]
     assert len(new) == 1 and new[0]["role"] and new[0]["creator"] == "user", new
     wid = new[0]["id"]
@@ -589,6 +630,11 @@ def test_role_takes_its_own_turn(make_rig):
     assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 1
 
 
+def half_a_day_away():
+    """A role's own time that a test can't run into. The rig's timezone is UTC."""
+    return time.strftime("%H:00", time.gmtime(time.time() + 12 * 3600))
+
+
 def test_role_hands_off_to_another_role(make_rig):
     # #138: a role names a follow-on role in this chat. Its silent progress summary is queued for
     # that role, which is brought forward and shows the summary in its own wake text.
@@ -597,7 +643,7 @@ def test_role_hands_off_to_another_role(make_rig):
     rig = make_rig()
     roles = []
     # The source runs on its own minute: a /pulse run turn carries a payload, so it can't hand off.
-    for rhythm, note in (("every 1d at 09:00", "Draft the release notes"), ("every 1m", "Research the changes")):
+    for rhythm, note in ((f"every 1d at {half_a_day_away()}", "Draft the release notes"), ("every 1m", "Research the changes")):
         before = {w["id"] for w in rig.rows("wakes")}
         rig.owner(f"/pulse role {rhythm} {note}", "w_")
         new = [w for w in rig.rows("wakes") if w["id"] not in before]
