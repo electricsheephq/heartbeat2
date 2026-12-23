@@ -1691,7 +1691,8 @@ class Intake:
             for key,orphaned in keys.items():
                 session=s.get_session(key)
                 if session:
-                    self._leave(key,new_session_id,session.current_session_id,old)  # also when no reminder went along
+                    # Also when no reminder went along; but only where messages are seen, or nothing could show that the owner is back.
+                    if key==chat: self._leave(key,new_session_id,session.current_session_id,old)
                     s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=new_session_id,busy_since=None,busy_epoch=None)
                 if orphaned: e.notice(key,'Wakes from the old conversation were orphaned after /new.')
             for f in self.flights.values():
