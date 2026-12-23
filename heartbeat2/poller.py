@@ -2207,9 +2207,11 @@ class Poller:
         return (None if due is None or w.expires_at is not None and due>=w.expires_at else due),quiet
 
     def put_off_until(self,w,o):
-        """When a put-off wake is due again. The rest of the turn, or a restart, may have used up the time before it expires."""
+        """When a put-off wake is due again. The rest of the turn, or a restart, may have used up the time before it expires.
+
+        Due before the expiry even if that has passed: an owner's own reminder is then still owed its turn."""
         due=self.clock.now()+o.next_check_s
-        return due if w.expires_at is None else min(due,max(self.clock.now(),w.expires_at-60))
+        return due if w.expires_at is None else min(due,w.expires_at-60)
 
     def put_offs_left(self,w):
         """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this."""
