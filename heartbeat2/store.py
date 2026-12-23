@@ -259,12 +259,16 @@ def read_wake_status(path, ids, *, timeout=.5):
     connection = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=timeout)
     try:
         connection.row_factory = sqlite3.Row
+        held = sorted(HELD_REPORT_OUTCOMES)
         return connection.execute(
-            f"""SELECT w.id, w.status, w.status_reason, w.next_due_at, s.enabled, o.state, o.error, o.dedupe_key,
-            EXISTS (SELECT 1 FROM meta host WHERE host.key='host:' || w.session_key AND host.value='backend') AS backend
+            f"""SELECT w.*, s.enabled, o.state, o.error, o.dedupe_key,
+            EXISTS (SELECT 1 FROM meta host WHERE host.key='host:' || w.session_key AND host.value='backend') AS backend,
+            EXISTS (SELECT 1 FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' AND d.held_reason LIKE 'message_held:%' AND d.notify=1
+                    AND d.delivered=0 AND d.outcome IN ({','.join('?' for _ in held)}) AND trim(d.summary, ?)<>'') AS untold,
+            (SELECT d.outcome FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' ORDER BY d.rowid DESC LIMIT 1) AS last_outcome
             FROM wakes w LEFT JOIN sessions s ON s.session_key=w.session_key
             LEFT JOIN occurrences o ON o.wake_id=w.id AND o.state IN ('pending','claimed','started')
-            WHERE w.id IN ({','.join('?' for _ in ids)}) ORDER BY o.rowid""", ids).fetchall()
+            WHERE w.id IN ({','.join('?' for _ in ids)}) ORDER BY o.rowid""", [*held, _WHITESPACE, *ids]).fetchall()
     finally:
         connection.close()
 

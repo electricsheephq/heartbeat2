@@ -295,9 +295,12 @@ class Runtime:
     def wake_status(self,ids):
         """For other plugins: what became of these wakes, in any chat of this profile. Reads only, and raises if it can't tell.
 
-        An id nobody has is None. One that belongs to the profile's other host (gateway or app backend) is left out."""
+        An id nobody has is None. One that belongs to the profile's other host (gateway or app backend) is left out. `done` with the
+        reason `message_held`: the owner hasn't been told the result yet; with `unreported`: its last turn gave no answer."""
         from datetime import datetime
-        from .store import read_wake_status
+        from .model import Wake
+        from .policy import one_shot, owner_class
+        from .store import read_wake_status, _record
         ids=list(ids) if not isinstance(ids,str) else None
         if ids is None or not all(isinstance(wid,str) for wid in ids): raise TypeError('wake_status needs a list of wake ids')
         if self.closed: raise RuntimeError('heartbeat2 runtime unloaded')
@@ -308,21 +311,30 @@ class Runtime:
             policy=self._last_good or self.policy()
             tz=policy.resolved_timezone()
         out=dict.fromkeys(ids)
+        started={row['id'] for row in rows if row['state']=='started'}
         for row in rows:
             wid,status,reason,due=row['id'],row['status'],row['status_reason'],row['next_due_at']
             if bool(row['backend'])!=backend:
                 out.pop(wid,None)
                 continue
-            if status=='active':
-                if row['state']=='pending' and row['error']: reason=row['error']
-                if not policy.enabled: status,reason='paused','setting_off'
-                elif row['enabled']==0: status,reason='paused','session_off'
             if due is None and (row['dedupe_key'] or '').startswith('t:'):
                 # Its turn is queued, held or running: only that row still has the time.
                 try: due=float(row['dedupe_key'][2:])
                 except ValueError: pass
+            if status=='active':
+                w,now=_record(Wake,row),self.clock.now()
+                # Past its expiry only a running turn, or the owner's own reminder that came due in time, still counts.
+                over=(w.expires_at is not None and w.expires_at<=now and wid not in started
+                      and not (owner_class(w) and one_shot(w) and due is not None and due<=w.expires_at))
+                if row['state']=='pending' and row['error']: reason=row['error']
+                if over: status,reason='expired','expired'
+                elif not policy.enabled: status,reason='paused','setting_off'
+                elif row['enabled']==0: status,reason='paused','session_off'
+            elif status=='done':
+                if row['untold']: reason='message_held'
+                elif row['last_outcome']=='unreported' and reason=='completed': reason='unreported'
             out[wid]={'status':status,'due':datetime.fromtimestamp(due,tz).isoformat() if due is not None else None,'reason':reason or None,
-                      'running':row['state'] in {'claimed','started'} or bool((out[wid] or {}).get('running'))}
+                      'running':status!='expired' and (row['state'] in {'claimed','started'} or bool((out[wid] or {}).get('running')))}
         return out
 
     def command(self,raw_args,*,source=None):
