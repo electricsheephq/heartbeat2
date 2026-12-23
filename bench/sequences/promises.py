@@ -33,6 +33,7 @@ class Run:
     unsure: bool = False   # the process died as the turn ended, so nobody knows what was recorded
     handed: int = 0        # turns that were given the summary and ended well
     seen: int = 0          # turns that were given it at all
+    again: int = 0         # ended turns in which the plugin was loaded again: HeartBeat no longer knows what it had given them
 
 
 @dataclass
@@ -47,6 +48,7 @@ class Promise:
     runs: list = field(default_factory=list)
     stopped: str = ''
     stopped_at: float = 0.0
+    thrown: bool = False   # its turn began in the old conversation after /new, and Hermes threw the reply away
     parked: bool = False   # paused, or the chat was off, at some time
     told: int = 0          # how often the owner's turn heard that it expired or was missed
 
@@ -114,7 +116,8 @@ class Promises:
         if not turn.wake:
             for p in self.all.values():
                 if p.chat is turn.chat: p.told += sum(p.wid in line and any(gone in line for gone in GONE) for line in told.splitlines())
-        if turn.promise and not turn.void and not turn.stale: turn.promise.runs.append(Run(turn))
+        if turn.promise and turn.stale: turn.promise.thrown = True
+        elif turn.promise: turn.promise.runs.append(Run(turn))
 
     def worked(self, turn):
         """Its first model answer: from here on it counts, against the limit too."""
@@ -154,7 +157,7 @@ class Promises:
             self.unsure.add(turn.chat)
             for one in turn.handed + ([run] if run else []): one.unsure = True
         else:
-            for one in turn.handed: one.handed += 1
+            for one in turn.handed: one.handed += 1; one.again += turn.reloaded
 
     def cut_off(self, turn, how):
         run = self.run_of(turn)
@@ -164,6 +167,10 @@ class Promises:
             if turn.put_off: turn.promise.dues += 1; turn.promise.at = turn.put_off
 
     # The end
+    def untold(self, p, text):
+        last = p.runs[-1] if p.runs else None
+        return bool(last and last.summary and not last.handed) or text.split()[1] in ('expired', 'failed') and not p.told and not p.runs
+
     def settle(self, why):
         """`why` is what /pulse why shows of one."""
         for p in self.all.values():
@@ -172,7 +179,7 @@ class Promises:
             if len(real) > p.dues and any(run.turn.outran for run in real): self.note('KNOWN its prompt was still in the queue of Hermes after a crash, and its work ran again')
             elif len(real) > p.dues: self.breach('twice', p, f'its work ran {len(real)} times for {p.dues} due times')
             for run in p.runs:
-                if run.summary and run.handed > 1 and not run.unsure: self.breach('twice', p, f'its summary was handed over {run.handed} times')
+                if run.summary and run.handed - run.again > 1 and not run.unsure: self.breach('twice', p, f'its summary was handed over {run.handed} times')
             last = p.runs[-1] if p.runs else None
             if last and len(p.runs) >= p.dues or last and last.end not in ('', 'ok'): self.done(p, last, shown, reason)
             elif p.stopped: self.note('stopped: ' + p.stopped)
@@ -183,6 +190,7 @@ class Promises:
             elif self.world.now < p.at and shown == 'active': self.note('still scheduled')
             elif shown == 'active' and any(f'pending · {wait}' in text for wait in WAITS): self.note('still waiting: ' + next(w for w in WAITS if f'pending · {w}' in text))
             elif p.parked and shown in ('paused', 'cancelled'): self.note('parked: ' + shown)
+            elif p.thrown and shown == 'done': self.note('KNOWN its turn began in the old conversation after /new; HeartBeat takes the reply that Hermes threw away for sent')
             elif reason.startswith('interrupted:') and p.chat in self.unsure: self.note('KNOWN cut off (crash) as its turn began; the agent\'s own work is neither repeated nor reported')
             else: self.breach('lost', p, f'its time came, it never ran, and /pulse shows it as {shown} ({reason})')
 
