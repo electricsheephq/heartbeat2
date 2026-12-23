@@ -35,7 +35,7 @@ def test_the_agent_is_told_that_the_same_words_are_not_sent(engine):
     arm(engine, 'every'); assert run(engine) == ({'ok': True, 'clamped': {}}, True)
     engine.clock.advance(3600)
     result, said = run(engine)
-    assert not said and 'Sun 12:00' in result['not_sent'] and 'respond again' in result['not_sent']
+    assert not said and 'Sun 12:00' in result['not_sent'] and 'respond again' in result['not_sent'] and 'SILENT' not in result['not_sent']
 
 
 def test_other_words_in_the_same_turn_are_sent(engine):
