@@ -25,9 +25,10 @@ It needs Hermes ≥ 0.21.6 with a messaging gateway (Telegram, Discord, Slack, W
    hermes config set plugins.entries.heartbeat2.allow_gateway_injection true
    hermes gateway restart
    ```
-   If you run the gateway in a terminal instead of as a service, stop it and start it again. Then send `/pulse` in your DM: it should say injection is allowed.
-2. **Ask for something soon.** In the same DM, write: "Remind me in 1 minute to stretch." The agent arms a one-time reminder and replies with a one-line receipt saying when it will really fire.
-3. **It writes first.** A minute later the reminder arrives in that chat, from the agent, with no message from you in between. `/pulse list` and `/pulse why <id>` show what happened. **Trying this at night?** During quiet hours (22:00–08:00 by default) a reminder waits until they end. Send `/pulse quiet off` before step 2, and `/pulse quiet default` when you're done.
+   If you run the gateway in a terminal instead of as a service, stop it and start it again.
+2. **Start a new conversation.** Give the bot about ten seconds to come back. Then send `/new` in your DM, and `/approve` if it asks you to confirm: Hermes shows a new plugin's tools to the agent only from the next conversation on. Send `/pulse`: it should say injection is allowed.
+3. **Ask for something soon.** In the same DM, write: "Remind me in 1 minute to stretch." The agent arms a one-time reminder and replies with a one-line receipt saying when it will really fire.
+4. **It writes first.** A minute later the reminder arrives in that chat, from the agent, with no message from you in between. `/pulse list` and `/pulse why <id>` show what happened. **Trying this at night?** During quiet hours (22:00–08:00 by default) a reminder waits until they end. Send `/pulse quiet off` before step 3, and `/pulse quiet default` when you're done.
 
 Next, hand it a role and watch its desk ([Your first role](#your-first-role)), or have it watch something without a timer ([What it feels like](#what-it-feels-like)).
 
@@ -454,6 +455,7 @@ After a chat's oldest closed-window hold reaches ten minutes, HeartBeat sends on
 
 ## Troubleshooting
 - **`/pulse` shows a YAML snippet.** The consent key isn't set yet: set it (see [Try it](#try-it)) and restart the messaging gateway.
+- **`/pulse` works, but the agent says it has no reminder tool, or uses another one.** The conversation is older than the plugin. Send `/new` and ask again.
 - **`/pulse` doesn't answer.** The agent was probably mid-turn: Hermes drops a plugin command sent during a turn. Wait a minute and send the same command again.
 - **A message never arrived.** If the chat refused a wake's reply (a deleted chat, a blocked bot), `/pulse why <id>` and `/pulse status` say it was not delivered and why, about five minutes later. That message doesn't count as unanswered, but it still uses a slot of the daily message cap. HeartBeat reads this from Hermes' own delivery record, so it stays silent when that record is off or unclear, for example when another turn starts in the chat within a minute. A deleted Telegram topic isn't caught: Hermes sends the reply to the group's General topic and records it as delivered (#297, #338).
 - **Receive refused wake replies in another chat.** With Hermes v1.0.2 or later, use `/pulse fallback here` in a one-to-one chat on the same messaging platform, a Slack group DM, or a Telegram group or topic where you used `/pulse allow here`. Slack and Discord channels are ineligible. HeartBeat posts when the admin who set the fallback next writes there, including for urgent wakes and reminders you asked the agent to set. [Immediate fallback delivery is planned in #348](https://github.com/electricsheephq/heartbeat2/issues/348).
