@@ -68,7 +68,7 @@ JOB_CHANGE_REFUSED=('Nothing was saved. In a turn you started yourself, Hermes w
 def job_cards():
     """Hermes asks the owner on a card before a model changes a scheduled job (v1.1.0 and later)."""
     try: return importlib.util.find_spec('tools.cronjob_consent') is not None
-    except (ImportError,ValueError): return False
+    except Exception: return False  # Runs while the plugin registers; it must never keep it from loading.
 
 
 @contextmanager
