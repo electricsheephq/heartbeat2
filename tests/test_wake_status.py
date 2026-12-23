@@ -58,6 +58,35 @@ def test_a_held_wake_says_why_and_keeps_its_time(rt):
     assert rt.wake_status([w.id])[w.id] == {'status': 'active', 'due': '2025-10-12T19:00:00+07:00', 'reason': 'held_daily_cap', 'running': False}
 
 
+@pytest.mark.parametrize('more', [{}, dict(creator='user')])
+def test_one_paused_while_it_waits_keeps_its_time(rt, more):
+    rt.ctx.settings['max_model_wakes_per_day'] = 0
+    e = rt.get_engine(); e.policy = rt.policy()
+    w = arm(e, **more)
+    if more: pending(e, w, f't:{NOON:.17g}'); e.store.cas_wake(w.id, 'active', next_due_at=None)
+    else: e.tick()
+    assert e.tool.handle({'action': 'pause', 'id': w.id}, session_id='sid')['ok']
+    assert rt.wake_status([w.id])[w.id] == {'status': 'paused', 'due': '2025-10-12T19:00:00+07:00', 'reason': 'agent', 'running': False}
+
+
+def test_one_paused_after_its_turn_has_no_time_left(rt):
+    e = rt.get_engine(); w = arm(e); answered(e, w, notify=False)
+    e.store.connection.execute("UPDATE wakes SET status='paused' WHERE id=?", (w.id,))
+    assert rt.wake_status([w.id])[w.id]['due'] is None
+
+
+@pytest.mark.parametrize('stop, reason', [('chat', 'session_paused'), ('hermes', 'paused_all')])
+def test_an_active_one_that_is_stopped_says_why(rt, monkeypatch, stop, reason):
+    e = rt.get_engine(); w, runs = arm(e, next_due_at=NOON + 60), arm(e, next_due_at=None); pending(e, runs, f't:{NOON}')
+    e.store.connection.execute("UPDATE occurrences SET state='started' WHERE wake_id=?", (runs.id,))
+    if stop == 'chat': session(e, paused_until=NOON + 3600)
+    else: monkeypatch.setattr('heartbeat2.poller.check_paused', lambda: True)
+    got = rt.wake_status([w.id, runs.id])
+    assert got == {w.id: {'status': 'active', 'due': '2025-10-12T19:01:00+07:00', 'reason': reason, 'running': False},
+                   runs.id: {'status': 'active', 'due': '2025-10-12T19:00:00+07:00', 'reason': None, 'running': True}}
+    if stop == 'chat': rt.clock.advance(3600); assert rt.wake_status([w.id])[w.id]['reason'] is None
+
+
 @pytest.mark.parametrize('state', ['claimed', 'started'])
 def test_running_is_the_wakes_own_turn(rt, state):
     e = rt.get_engine()

@@ -660,3 +660,121 @@ def test_a_reply_and_pulse_off_still_end_it(engine):
     w = arm(e, cancel_on_reply=True); e.tick(); assert status(e, w) == 'active'
     owner_writes(e); assert (status(e, w), row(e, w).state) == ('cancelled', 'superseded')
     w = arm(e); e.tick(); session(e, enabled=False); e.tick(); assert status(e, w) == 'cancelled'
+
+
+# --- the second review: a watcher the owner asked for, whole results, silent turns that are cut off --------------------
+
+@pytest.mark.parametrize('trigger', ['match', 'deadline'])
+@pytest.mark.parametrize('n', [0, 1, 10])
+def test_a_watcher_the_owner_asked_for_does_not_wait_behind_promises(engine, n, trigger):
+    e = engine; mute(e); made = [arm(e, note=f'Promise {i}.') for i in range(n)]
+    e.clock.advance(1); w = arm(e, 'subagent_done', owner_requested=True, next_due_at=None, note='The flight.')
+    if trigger == 'deadline': e.store.cas_wake(w.id, 'active', deadline_at=e.clock.now() + 300)
+    play(e, 5 / 60)
+    if trigger == 'match': e.store.add_occurrence(w.id, 'e:1')
+    turns = play(e, 1)
+    assert turns[0] == (0, w.id) and row(e, w).delivered and not any(wid == w.id for _, wid in turns[1:])
+    assert len(turns) == 1 + min(n - (n > 0 and trigger == 'match'), 5)  # The promises still come, one every ten minutes.
+
+
+def test_a_watcher_the_owner_asked_for_holds_no_promise_back_until_it_has_a_match(engine):
+    e = engine; mute(e); arm(e, 'url', owner_requested=True, next_due_at=e.clock.now() + 60, note='The flight.', trigger_json={'check_every': '5m'})
+    w = arm(e); e.tick(); assert row(e, w).state == 'claimed'
+
+
+LONG = ('The visa office said yes. ' * 20)[:230] + ' and the deadline is 14 January at 09:00.'
+
+def test_a_held_result_reaches_the_owners_turn_whole(engine):
+    e = engine; mute(e); w = arm(e); e.tick(); turn(e, summary=LONG)
+    e.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': 'in 3h'}}, session_id='sid')
+    assert len(LONG) <= 280 and LONG in owner_writes(e)
+
+
+def test_a_held_result_reaches_the_report_back_turn_whole(engine):
+    e = engine; limit(e, max_messages_per_day=0); arm(e); e.tick(); turn(e, summary=LONG)
+    limit(e, max_messages_per_day=6); e.clock.advance(DAY); e.tick()
+    assert len(e.ctx.calls) == 2 and LONG in e.ctx.calls[-1][0]
+
+
+def errs(e, turn_id='turn'):
+    """The model provider refuses, and that ends the turn."""
+    e.intake.api_request_error(session_id='sid', turn_id=turn_id, reason='quota', status_code=429)
+    e.intake.on_session_end(session_id='sid', turn_id=turn_id, completed=False, failed=True, interrupted=False)
+
+
+def works_again(e):
+    e.intake.human(KEY, 'telegram'); e.intake.pre_llm_call(session_id='sid', turn_id='again', user_message='Hi', platform='telegram')
+    e.intake.post_api_request(session_id='sid', turn_id='again', usage={}); e.intake.on_session_end(session_id='sid', turn_id='again', completed=True, failed=False, interrupted=False)
+
+
+@pytest.mark.parametrize('asked', [False, True], ids=['', 'after a model answer'])
+@pytest.mark.parametrize('how', ['restart', 'failed', 'provider'])
+@pytest.mark.parametrize('held', ['mute', 'message limit'])
+def test_a_silent_turn_cut_off_before_its_answer_is_named_once_and_not_run_again(engine, held, how, asked):
+    e = engine; mute(e) if held == 'mute' else limit(e, max_messages_per_day=0)
+    w = arm(e); e.tick(); start(e)
+    e.intake.pre_api_request(session_id='sid', turn_id='turn', conversation_history=[])
+    if asked: e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    if how == 'provider': errs(e)
+    else: e = cut(e, how)
+    for _ in range(3): e.clock.advance(3600); e.tick()
+    assert status(e, w) == 'failed' and len(e.ctx.calls) == 1
+    if how == 'provider': works_again(e)
+    assert owner_writes(e).count(w.id) == 1 and w.id not in owner_writes(e)
+
+
+def test_a_silent_turn_that_tried_the_provider_again_is_named_too(engine):
+    """It waited while the provider was away, and was the turn that tried it."""
+    e = engine; mute(e); e.provider_failure('quota'); w = arm(e); e.tick(); assert not e.ctx.calls
+    e.clock.advance(1000); e.tick(); assert len(e.ctx.calls) == 1
+    start(e); errs(e); works_again(e); assert owner_writes(e).count(w.id) == 1 and w.id not in owner_writes(e)
+
+
+@pytest.mark.parametrize('urgent', [False, True])
+@pytest.mark.parametrize('case', ['kept', 'chose silence', 'moved', 'could speak'])
+def test_after_a_provider_error_nothing_is_said_twice_or_for_nothing(engine, case, urgent):
+    e = engine
+    if case != 'could speak': mute(e)
+    w = arm(e, urgent=urgent); e.tick(); start(e)
+    if case == 'kept': respond(e)
+    if case == 'chose silence' and not urgent: respond(e, notify=False)
+    if case == 'moved': assert e.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': 'in 9h'}}, session_id='sid')['ok']
+    errs(e); e.intake.human(KEY, 'telegram')
+    told = (e.intake.pre_llm_call(session_id='sid', turn_id='again', user_message='Hi', platform='telegram') or {}).get('context', '')
+    e.intake.post_api_request(session_id='sid', turn_id='again', usage={}); e.intake.on_session_end(session_id='sid', turn_id='again', completed=True, failed=False, interrupted=False)
+    told += owner_writes(e)
+    assert told.count('The parcel is at the depot.') == (case == 'kept')
+    if case == 'kept' or not urgent: assert "couldn't run" not in told and 'cut off' not in told
+
+
+def test_the_owner_may_resume_beside_waiting_promises(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0, max_active=5); mine = arm(e, 'every', creator='user', status='paused', status_reason='agent')
+    own = arm(e, 'every', status='paused', status_reason='agent')
+    for n in range(5): arm(e, note=f'Promise {n}.')
+    e.tick(); admit(e, 'h1', 'resume it'); e.intake.pre_llm_call(session_id='sid', turn_id='o1', user_message='resume it', platform='telegram')
+    resume = lambda w, **more: e.tool.handle({'action': 'resume', 'id': w.id, **more}, session_id='sid')
+    assert resume(own)['error'] == 'max_active' and resume(mine, owner_asked=True).get('ok')
+
+
+def test_one_cancelled_by_the_owners_reply_gets_no_report_back_turn(engine):
+    e = engine; mute(e); w = arm(e, cancel_on_reply=True); e.tick(); start(e); respond(e)
+    e.clock.advance(5); e.intake.human(KEY, 'telegram'); assert status(e, w) == 'cancelled'; close(e)
+    for _ in range(3): e.clock.advance(1200); e.tick()
+    assert len(e.ctx.calls) == 1 and owner_writes(e).count('The parcel is at the depot.') == 1  # Their own turn has it.
+
+
+def test_one_whose_turn_was_void_is_named_when_it_expires(engine):
+    e = engine; due = e.clock.now(); w = arm(e, expires_at=due + 3 * DAY); e.tick(); assert row(e, w).state == 'claimed'
+    e.compression_tip = lambda sid: None
+    e.intake.pre_llm_call(session_id='sid2', turn_id='turn', user_message=e.ctx.calls[-1][0], platform='telegram')
+    e.intake.on_session_end(session_id='sid2', turn_id='turn', completed=True, failed=False, interrupted=False); e.compression_tip = lambda sid: sid
+    assert (status(e, w), row(e, w).error) == ('active', 'stale_turn')
+    for _ in range(4 * 24): e.clock.advance(3600); e.tick()
+    told = owner_writes(e); assert status(e, w) == 'expired' and told.count(w.id) == 1 and 'due Sun 12 Oct 12:00' in told and w.id not in owner_writes(e)
+
+
+def test_one_that_dispatch_finds_expired_is_named_once(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0); w = arm(e, expires_at=e.clock.now() + 60); e.tick(); e.clock.advance(60)
+    e.dispatch(row(e, w)); told = e.store.get_meta('notice:' + KEY); assert told.count(w.id) == 1
+    for _ in range(3): e.tick(); e.clock.advance(3600)
+    assert owner_writes(e).count(w.id) == 1
