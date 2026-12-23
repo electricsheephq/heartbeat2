@@ -2073,7 +2073,7 @@ class Poller:
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
              backend_reinject=backend_reinject,
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
-             put_off=put_off,unanswered=self.times_unanswered(w),puts_left=self.put_offs_left(w),
+             put_off=put_off,unanswered=self.times_unanswered(w),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
@@ -2097,9 +2097,12 @@ class Poller:
                 return
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
-            if ended and o.state=='interrupted' and o.error=='restart' and o.api_calls and not o.delivered and owner_class(w) and not self.store.backend:
-                self.notice(w.session_key,f'A restart cut off a one-time wake the owner asked for: "{w.note[:120]}". '
-                            'Its reply was not sent and it will not run again: check what is already done, and tell the owner.')
+            if ended and o.state=='interrupted' and o.error=='restart' and not self._nothing_done(o) and not o.delivered and owner_class(w) and not self.store.backend:
+                if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
+                    from .wake_text import escape_text
+                    self.notice(w.session_key,f'A restart cut off a one-time wake ({w.id}) the owner asked for: '
+                                f'"{escape_text(" ".join(w.note.split())[:120])}". Its reply may not have been sent, and it will not '
+                                'run again: check what is already done, and tell the owner.')
             if (ended and self.store.backend and (owner_class(w) or w.urgent)
                     and (o.state=='dead' or o.state=='interrupted' and o.error!='app_invalidation')):
                 data={'id':'failed:'+o.id,'attempts':0}
@@ -2220,12 +2223,20 @@ class Poller:
 
     def times_unanswered(self,w):
         """Turns of a one-time wake that ended without `respond`, or that a restart cut off before they did anything."""
-        return sum(o.state=='done' and o.outcome=='unreported' or self._nothing_done(o) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+        return sum(self._unanswered(o) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
 
-    @staticmethod
-    def _nothing_done(o):
-        """A restart cut this turn off before its first model call came back, so no tool can have run."""
-        return o.state=='interrupted' and o.error=='restart' and not o.api_calls
+    def first_unanswered_due(self,w):
+        """When the first of those turns was due, so the agent can tell how late it is now."""
+        due=[o.dedupe_key[2:] for o in self.store.list_occurrences(w.id) if o.dedupe_key.startswith('t:') and self._unanswered(o)]
+        return min(map(float,due),default=None)
+
+    def _unanswered(self,o):
+        return o.state=='done' and o.outcome=='unreported' or self._nothing_done(o)
+
+    def _nothing_done(self,o):
+        """A restart cut this turn off before its first model answer, and Hermes was to run its tools, so none has run."""
+        return (o.state=='interrupted' and o.error=='restart' and not o.api_calls and o.outcome is None
+                and bool(self.store.get_meta('hermes_tools:'+o.id)))
 
     def retry_unanswered(self,w):
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).

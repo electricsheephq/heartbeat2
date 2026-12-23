@@ -123,7 +123,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                 held_by: str = "", message_held: str = "", cache_line: str = "", marker_tag: str | None = None,
                 desk: str = "", handoffs: str = "", held_reports: str = "", late_window_s: float | None = None,
                 downtime_s: float | None = None, stop_hint: str = 'once', stop_hint_shown: bool | None = None,
-                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, puts_left: int | None = None) -> str:
+                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, first_due: float | None = None, puts_left: int | None = None) -> str:
     now = clock.now()
     local = datetime.fromtimestamp(now, zone(timezone))
     label = ("role" if wake.role else "check-in" if wake.kind == "owner_silent"
@@ -146,7 +146,9 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         f"⟦pulse o:{occurrence.id} a:{occurrence.attempt}{tag}⟧ [HeartBeat 2.0 · {label} {wake.id}{title} · armed by {owner} {_age(now - wake.created_at)} ago]",
         f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {returned + 1 if returned else wake.fires + 1} of {fire_limit}"
         + (f" · you put it off {put_off}×" if put_off else ""),
-        *([f"An earlier turn of this wake ended without an answer ({unanswered}×), and its final reply was not sent. Check what is already done, and don't do it twice."] if unanswered else []),
+        *([f"An earlier turn of this wake ended without an answer ({unanswered}×), and its final reply was not sent. "
+           + (f"It was due {datetime.fromtimestamp(first_due, zone(timezone)):%a %d %b %H:%M}: if that makes it late, say so. " if first_due is not None else "")
+           + "Check what is already done, and don't do it twice."] if unanswered else []),
         f"Why: {escape_text(why)}", f"Your note: {escape_text(wake.note)}",
     ]
     # The owner's own one-time reminder after downtime (#230): late, it says so; past the late window it reports the miss.
