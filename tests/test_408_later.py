@@ -360,3 +360,18 @@ def test_an_app_chat_served_by_the_gateway_gets_no_second_turn(engine):
     session(engine, platform='desktop')
     engine.intake.post_api_request(session_id='sid', turn_id='turn', usage={}); close(engine)
     assert engine.store.get_wake(w.id).status == 'done'
+
+
+def test_an_update_to_the_time_it_already_had_keeps_the_put_off(engine):
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine); respond(engine, next_check='10m')
+    told = engine.clock.now() + 600
+    assert engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': '2025-10-12T12:00:00+00:00'}}, session_id='sid')['ok']
+    close(engine); w = engine.store.get_wake(w.id); assert w.status == 'active' and w.next_due_at == told
+
+
+def test_quiet_hours_do_not_carry_a_put_off_past_the_limit_for_reminders(engine):
+    from dataclasses import replace
+    w = arm(engine, owner_requested=True); bound = w.created_at + engine.policy.due_bound_s(w); now = bound - 3600
+    engine.store.cas_wake(w.id, 'active', expected_version=w.version, next_due_at=now, expires_at=bound + 14 * 86400)
+    engine.clock.advance(now - engine.clock.now()); engine.policy = replace(engine.policy, quiet_hours='11:30-20:00'); engine.tick(); start(engine)
+    result = respond(engine, next_check='50m'); assert 'later' not in result, result

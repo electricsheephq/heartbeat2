@@ -2198,13 +2198,14 @@ class Poller:
         return min(LATER_MAX_S,min(end,w.expires_at if w.expires_at is not None else end)-self.clock.now()-LATER_MIN_S)
 
     def comes_back(self,w,seconds):
-        """When a wake put off by this long really runs, and whether quiet hours are what holds it. None: it expires first."""
+        """When a wake put off by this long really runs, and whether quiet hours are what holds it. None: it would be too late by then."""
         from .commands import QUIET_ALL_DAY, quiet_until
         due=self.clock.now()+max(seconds,self.policy.wake_spacing_minutes*60)
         release=quiet_until(self,w.session_key,urgent=w.urgent,now=due)
         quiet=bool(release) and (release==QUIET_ALL_DAY or release>due)
         due=None if quiet and release==QUIET_ALL_DAY else release if quiet else due
-        return (None if due is None or w.expires_at is not None and due>=w.expires_at else due),quiet
+        end=min(w.created_at+self.policy.due_bound_s(w)+1,w.expires_at if w.expires_at is not None else math.inf)
+        return (None if due is None or due>=end else due),quiet
 
     def put_off_until(self,w,o):
         """When a put-off wake is due again: at the time the agent was told, even if the turn or a restart has used it up.
