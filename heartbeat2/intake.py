@@ -53,6 +53,7 @@ LATE = 'Some wakes were late / scheduler was stalled.'
 VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it will run again later. '
              'Do not act on its note or call tools for it. Reply only [SILENT]. '
              'If the owner also writes in this turn, answer them normally instead.')
+NEW_CONFIRM_S = 300  # as long as Hermes waits for the answer when it asks whether to carry out /new
 NEW_STOP_S = 60  # /new reports the reset this long after it stopped a turn at most; Hermes cleans up for up to 40 s first
 BARE_SILENCE = {'[silent]','silent','no_reply','[no_reply]','heartbeat_ok','no changes',
                 'no changes.','no change','no change.','nothing to report','nothing to report.'}
@@ -405,7 +406,7 @@ class Intake:
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.owner_stops,self.new_stops={},{}  # chat → when Hermes last said that /stop, or /new, stopped a turn there
-        self.new_sent={}  # chat → when its owner sent a /new that Hermes hasn't carried out yet
+        self.new_sent={}  # chat → when its owner sent a /new that Hermes hasn't carried out yet, and the conversation it was in
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
         self.inbound_ids=vars(state).setdefault('inbound_ids', {})  # Chat -> the id of the message in `inbounds`.
         self.owner_messages=vars(state).setdefault('owner_messages', {})  # Session -> the owner message its turn rests on (#364).
@@ -674,8 +675,10 @@ class Intake:
     def _new_sent_in(self,old):
         """The chat whose /new this reset carries out, once; None if its message wasn't seen. The hook itself names no chat (#417)."""
         e=self.engine
-        found=[key for key,at in list(self.new_sent.items()) if e.clock.now()-at<=120]
-        if len(found)>1:  # Sent in two topics at nearly the same time: the one that is in this conversation.
+        # Hermes waits up to five minutes for the owner to confirm a /new; one nobody confirms must not count for another reset.
+        found=[(key,sid) for key,(at,sid) in reversed(list(self.new_sent.items())) if e.clock.now()-at<=NEW_CONFIRM_S and (not sid or old in {sid,e.compression_tip(sid)})]
+        found=[key for key,sid in found if sid][:1] or [key for key,_ in found]
+        if len(found)>1:  # Hermes couldn't say where they were: the one that HeartBeat last saw in this conversation.
             chats=[c for c in map(e.store.get_session,found) if c]
             found=[c.session_key for c in chats if old in {c.current_session_id,e.compression_tip(c.current_session_id)}]
         if found: self.new_sent.pop(found[0],None)
@@ -778,7 +781,11 @@ class Intake:
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
         if key: self.inbounds.add(key); self.inbound_ids[key]=mid
-        if key and NEW_COMMAND.match(text): self.new_sent[key]=self.engine.clock.now()
+        if key and NEW_COMMAND.match(text):
+            try: sid=gateway.session_store.peek_session_id(key)
+            except Exception: sid=None
+            self.new_sent.pop(key,None)  # the latest last
+            self.new_sent[key]=(self.engine.clock.now(),sid if isinstance(sid,str) else '')
         if not mid and getattr(source,'message_id',None): return None
         # A leftover ORIGIN steer always becomes a turn; B owns its count.
         if text.startswith(ORIGIN): return None
