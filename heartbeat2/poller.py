@@ -22,7 +22,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
                     FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
-from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, is_promise, sleeps
+from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, is_promise, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
@@ -1267,8 +1267,9 @@ class Poller:
         """Name the agent's own one-time wake that came due and expires before its turn, once, on the owner's next turn."""
         chat=self.store.get_session(w.session_key)
         if not is_promise(w) or chat is None or not chat.enabled: return  # /pulse off ended it on purpose
+        rows=self.store.list_occurrences(w.id)
         if not (w.next_due_at is not None and w.next_due_at<=now
-                or any(o.state in {'pending','claimed'} for o in self.store.list_occurrences(w.id))): return
+                or any(o.state in {'pending','claimed'} for o in rows) or rows and rows[-1].error=='stale_turn'): return  # its turn was void
         from .wake_text import escape_text
         when=datetime.fromtimestamp(self.due_at(w),zone(self.policy.resolved_timezone()))
         whose="A one-time reminder of the owner's that you changed" if w.creator=='user' else 'A one-time wake of yours'
@@ -1287,7 +1288,7 @@ class Poller:
         """When a wake is due. A queued turn carries that time in its key: the wake itself then has no next time."""
         if o is None:
             if w.next_due_at is not None: return w.next_due_at
-            o=next((x for x in reversed(self.store.list_occurrences(w.id)) if x.state in {'pending','claimed','started'}),None)
+            o=next((x for x in reversed(self.store.list_occurrences(w.id)) if x.state in {'pending','claimed','started'} or x.error=='stale_turn'),None)
         try: return float(o.dedupe_key[2:]) if o is not None and o.dedupe_key.startswith('t:') else self.clock.now()
         except ValueError: return self.clock.now()
 
@@ -1845,7 +1846,7 @@ class Poller:
         if o.error=='app_closed' and now<self._app_closed_until.get(o.id,0): return 'app_closed',True,None
         if s.busy_since is not None: return 'busy',True,None
         spacing=self.policy.wake_spacing_minutes*60
-        last=self.last_turn(s,owner_class(w))
+        last=self.last_turn(s,goes_first(w))
         if last is not None and now-last<spacing or silent and self.owner_first(s,now+spacing): return 'wake_spacing',True,None
         if span is not None:
             # A pending slot may have been queued before a settings change raised the gap.
@@ -2184,7 +2185,7 @@ class Poller:
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
             # At /new the agent hears of its own cut-off wake too, since it used to hear of every wake that stopped there (#417).
-            told=not self._nothing_done(o) if owner_class(w) else o.error in {'session_reset','session_switched'}
+            told=not self._nothing_done(o) if owner_class(w) else self._silent_promise(w,o) or o.error in {'session_reset','session_switched'}
             if ended and o.state=='interrupted' and o.error in CUT_OFF and told and not o.delivered and not self.store.backend:
                 if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
                     from .wake_text import escape_text
@@ -2197,6 +2198,11 @@ class Poller:
                 if o.api_calls: data['partial']=True
                 if self.store.get_meta(HEADS_UP_PREFIX+o.id): data['after_heads_up']=True
                 self.store.set_meta(FAILURE_NOTICE_PREFIX+o.id,json.dumps(data))
+
+    @staticmethod
+    def _silent_promise(w,o):
+        """Nobody saw this turn: when it is cut off before its answer, only a notice can say so. It is never run again."""
+        return is_promise(w) and o.held_reason.startswith('message_held:')
 
     def keep_result(self,w,cause):
         """Before its conversation ends: a promise whose running turn has given its held answer is done, not stopped."""
@@ -2242,8 +2248,9 @@ class Poller:
                 attempt_at=float(s.get_meta('provider_error_at:'+o.id) or attempt_at)
                 if not recovered_at or float(recovered_at)<attempt_at:
                     self.provider_failure(provider,o)
-            if (provider and provider_exempt(w) and not (s.backend and s.get_meta(FAILURE_NOTICE_PREFIX+o.id))
-                    and health.get('trial')!=o.id and s.get_meta('provider_trial:'+o.id)!=str(o.attempt)):
+            lost=self._silent_promise(w,o) and (o.outcome is None or o.notify) and s.get_wake(w.id).status=='failed'
+            if (provider and not kept and (provider_exempt(w) or lost) and not (s.backend and s.get_meta(FAILURE_NOTICE_PREFIX+o.id))
+                    and (lost or health.get('trial')!=o.id and s.get_meta('provider_trial:'+o.id)!=str(o.attempt))):
                 self.record_provider_miss(w,o)
             session=s.get_session(w.session_key)
             if session:

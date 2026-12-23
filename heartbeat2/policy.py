@@ -47,6 +47,11 @@ def agreed_watcher(wake):
             and not wake.babysit and not wake.role and not wake.trigger_json.get('builtin'))
 
 
+def goes_first(wake):
+    """The owner's own wake, or a watcher they asked for: it never waits behind a promise that can't speak."""
+    return owner_class(wake) or agreed_watcher(wake)
+
+
 def is_watcher(wake):
     return wake.kind in PROBE_KINDS | EVENT_KINDS
 

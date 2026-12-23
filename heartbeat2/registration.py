@@ -300,6 +300,7 @@ class Runtime:
         from datetime import datetime
         from .model import Wake
         from .policy import one_shot, owner_class
+        from .poller import check_paused
         from .store import read_wake_status, _record
         ids=list(ids) if not isinstance(ids,str) else None
         if ids is None or not all(isinstance(wid,str) for wid in ids): raise TypeError('wake_status needs a list of wake ids')
@@ -309,7 +310,7 @@ class Runtime:
         backend=serving.state(self.ctx._manager)==serving.BACKEND
         with home_scope(self.home):
             policy=self._last_good or self.policy()
-            tz=policy.resolved_timezone()
+            tz,stopped=policy.resolved_timezone(),check_paused()
         out=dict.fromkeys(ids)
         started={row['id'] for row in rows if row['state']=='started'}
         for row in rows:
@@ -317,9 +318,9 @@ class Runtime:
             if bool(row['backend'])!=backend:
                 out.pop(wid,None)
                 continue
-            if due is None and (row['dedupe_key'] or '').startswith('t:'):
-                # Its turn is queued, held or running: only that row still has the time.
-                try: due=float(row['dedupe_key'][2:])
+            if due is None and (key:=row['dedupe_key'] or row['paused_key'] or '').startswith('t:'):
+                # Its turn is queued, held or running, or was paused before it ran: only that row still has the time.
+                try: due=float(key[2:])
                 except ValueError: pass
             if status=='active':
                 w,now=_record(Wake,row),self.clock.now()
@@ -330,6 +331,7 @@ class Runtime:
                 if over: status,reason='expired','expired'
                 elif not policy.enabled: status,reason='paused','setting_off'
                 elif row['enabled']==0: status,reason='paused','session_off'
+                elif row['state'] not in {'claimed','started'} and (stopped or (row['paused_until'] or 0)>now): reason='paused_all' if stopped else 'session_paused'
             elif status=='done':
                 if row['untold']: reason='message_held'
                 elif row['last_outcome']=='unreported' and reason=='completed': reason='unreported'

@@ -8,7 +8,7 @@ import logging
 import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
-from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher
+from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, goes_first
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
@@ -512,7 +512,7 @@ class Tool:
                         if action == 'resume':
                             if w.status != 'paused' and not orphan:
                                 return {'error':'not_resumable'}
-                            cap = e.policy.cap_gate(*cap_counts(e.store, s.session_key))
+                            cap = e.policy.cap_gate(*cap_counts(e.store, s.session_key, for_owner=asked))
                             if not cap.allowed:
                                 if orphan and bulk:
                                     results.append({'id':w.id,'error':cap.reason,'detail':cap.detail})
@@ -701,7 +701,7 @@ class Tool:
         if point is None or w.expires_at is None: return w
         nominal=point
         session=e.store.get_session(w.session_key)
-        if p.wake_spacing_minutes>0 and session and (last:=e.last_turn(session,owner_class(w))) is not None:
+        if p.wake_spacing_minutes>0 and session and (last:=e.last_turn(session,goes_first(w))) is not None:
             point=max(point,last+p.wake_spacing_minutes*60)
         if w.kind in {'at','owner_silent'} or watcher:
             point=max(point,e.clock.now())
@@ -768,7 +768,7 @@ class Tool:
                 skip=w.kind in RECURRING_KINDS  # Poller.gate drops a recurring tick in quiet hours before spacing
                 release=quiet_until(e,w.session_key,urgent=w.urgent,now=due) if skip and not holds_messages(w) else None
                 if release and release!=QUIET_ALL_DAY and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
-                if p.wake_spacing_minutes>0 and (last:=e.last_turn(s,owner_class(w))) is not None and not (release and skip and due==release):
+                if p.wake_spacing_minutes>0 and (last:=e.last_turn(s,goes_first(w))) is not None and not (release and skip and due==release):
                     spacing=last+p.wake_spacing_minutes*60
                     if spacing>due: parts.append(f'Wake spacing holds it until {local(spacing)}.')
                     due=max(due,spacing)

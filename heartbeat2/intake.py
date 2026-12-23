@@ -1579,7 +1579,7 @@ class Intake:
             from .store import is_held_report
             # The agent's own one-time wake is reported the same way after the message limit; under the mute, and after a turn
             # the owner joined, its result waits for their next message.
-            reported=is_watcher(w) and holds_messages(w) or (is_promise(w) and not f.owner_replied
+            reported=is_watcher(w) and holds_messages(w) or (is_promise(w) and w.status!='cancelled' and not f.owner_replied
                 and not e.policy.unanswered_gate(w,s.get_session(key).unanswered_count))
             if reported and not delivered and is_held_report(o): e.arm_report_back(key)
             shown=s.get_meta('report_shown:'+o.id)

@@ -267,11 +267,13 @@ def read_wake_status(path, ids, *, timeout=.5):
         connection.row_factory = sqlite3.Row
         held = sorted(HELD_REPORT_OUTCOMES)
         return connection.execute(
-            f"""SELECT w.*, s.enabled, o.state, o.error, o.dedupe_key,
+            f"""SELECT w.*, s.enabled, s.paused_until, o.state, o.error, o.dedupe_key,
             EXISTS (SELECT 1 FROM meta host WHERE host.key='host:' || w.session_key AND host.value='backend') AS backend,
             EXISTS (SELECT 1 FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' AND d.held_reason LIKE 'message_held:%' AND d.notify=1
                     AND d.delivered=0 AND d.outcome IN ({','.join('?' for _ in held)}) AND trim(d.summary, ?)<>'') AS untold,
-            (SELECT d.outcome FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' ORDER BY d.rowid DESC LIMIT 1) AS last_outcome
+            (SELECT d.outcome FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' ORDER BY d.rowid DESC LIMIT 1) AS last_outcome,
+            (SELECT CASE WHEN d.state='superseded' AND w.kind='at' AND w.status='paused' THEN d.dedupe_key END
+             FROM occurrences d WHERE d.wake_id=w.id ORDER BY d.rowid DESC LIMIT 1) AS paused_key
             FROM wakes w LEFT JOIN sessions s ON s.session_key=w.session_key
             LEFT JOIN occurrences o ON o.wake_id=w.id AND o.state IN ('pending','claimed','started')
             WHERE w.id IN ({','.join('?' for _ in ids)}) ORDER BY o.rowid""", [*held, _WHITESPACE, *ids]).fetchall()
@@ -580,11 +582,11 @@ class Store:
 
     def owner_wakes(self, session_key):
         """The active wakes of this chat that the owner made or asked for."""
-        from .policy import owner_class
+        from .policy import goes_first
         with self._lock:
             rows = self.connection.execute(f"SELECT * FROM wakes WHERE session_key=? AND status='active' AND (creator='user' OR owner_requested=1) "
                                            f"AND {self._host_filter('wakes.session_key')}", (session_key,)).fetchall()
-        return [w for w in (_record(Wake, row) for row in rows) if owner_class(w)]
+        return [w for w in (_record(Wake, row) for row in rows) if goes_first(w)]
 
     def active_wake_counts(self, session_key, exclude_id=None, *, for_owner=False):
         """Count slots across the profile while keeping wake records private to their host. `for_owner`: what the owner adds
