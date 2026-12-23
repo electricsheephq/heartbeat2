@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **`/pulse` works while the agent is busy.** On Hermes 1.0.2 and later, a `/pulse` command sent during a turn runs at once and leaves that turn alone. Before, `/pulse cancel` or `/pulse off` could be dropped, and the wake still ran.
+
 ## 0.6.8 — 2026-12-23
 
 - **Bot messages are recognised in more places.** A bot's message is recorded as a bot's whatever its text says, under both message ids Hermes gives (plain, and hashed as redacted ORIGIN headers use). A bot's message that reaches a busy chat skips the dispatch hook; on Hermes 0.23.2 and later its `from_bot` ORIGIN header now marks it. A bot's steer folded into a running wake no longer counts as the owner replying or as owner activity. (PR #389)
