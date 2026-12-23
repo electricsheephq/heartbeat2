@@ -55,8 +55,9 @@ def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int |
     else:
         wait = ("- Otherwise let it wait and send nothing, not even a question about when. That is the right choice when the talk is personal or "
                 "emotional, when they are in a rush, or when they are concentrating or expect something else from you, and an hour changes nothing. "
-                + ('To let it wait, end the turn with outcome="progress", notify=false and next_check="45m" (you choose the time, early enough to still '
-                   'be of use): this same wake then comes back by itself. Keep what you found in scratch.' if puts_left else
+                + ('To let it wait, end the turn with outcome="progress", notify=false and next_check: this same wake then comes back by itself. '
+                   'Work out the time from when they need it, and leave them room to act: 10m if it is needed within the hour, a few hours if '
+                   'any time today will do. If no later time would still be of use, say it now. Keep what you found in scratch.' if puts_left else
                    'To let it wait, end the turn with notify=false and arm a one-time "at" wake for a better moment, early enough to still be of use, '
                    'with what you found in its note.'))
     return [
@@ -183,8 +184,9 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         contract = ['Contract: this turn is yours to act on. Do the work the note describes, then ' + respond]
     elif quiet_live(wake):
         contract = [f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). Don't take that thread over: "
-                    "do this work quietly (notify=false) unless the owner must hear it now; then say it in one line and carry on "
-                    "with the thread. Then " + respond]
+                    "do this work quietly (notify=false). Speak only if they must hear something now, because an hour would make it late or useless; "
+                    "then say it in one or two short lines. If they should hear it, but not at this moment, stay silent and arm a one-time \"at\" wake "
+                    "with what to tell them, early enough to still be of use. Routine results never need a message. Then " + respond]
     else:
         contract = live_contract(owner_age, respond, asked=owner_class(wake) or agreed_watcher(wake), puts_left=puts_left)
     lines += [
