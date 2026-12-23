@@ -319,3 +319,13 @@ def test_put_offs_and_unanswered_turns_have_their_own_limits(engine):
         engine.tick(); start(engine); close(engine); engine.clock.advance(601)
     engine.tick(); start(engine); assert 'later' in respond(engine, next_check='10m'); close(engine)
     assert engine.put_offs_left(engine.store.get_wake(w.id)) == LATER_MAX - 1
+
+
+@pytest.mark.parametrize('how', ['a long turn', 'a restart'])
+def test_a_put_off_near_the_expiry_still_comes_back_before_it(engine, how):
+    w = arm(engine, owner_requested=True, expires_at=engine.clock.now() + 900); engine.tick(); start(engine)
+    assert respond(engine, notify=False, outcome='progress', next_check='10m')['ok']
+    engine.clock.advance(400)  # the turn goes on, or the gateway is down
+    if how == 'a restart': engine.interrupt(engine.store.list_occurrences(w.id)[0], 'restart')
+    close(engine); due = engine.store.get_wake(w.id).next_due_at; assert due < w.expires_at
+    engine.clock.advance(due - engine.clock.now() + 1); engine.tick(); assert len(engine.ctx.calls) == 2
