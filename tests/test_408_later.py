@@ -330,3 +330,33 @@ def test_a_put_off_near_the_expiry_is_not_lost(engine, how, later):
     if how == 'a restart': engine.interrupt(engine.store.list_occurrences(w.id)[0], 'restart')
     close(engine); due = engine.store.get_wake(w.id).next_due_at; assert due < w.expires_at
     engine.clock.advance(max(0, due - engine.clock.now()) + 1); engine.tick(); assert len(engine.ctx.calls) == 2
+
+
+def test_it_comes_back_at_the_time_the_agent_was_told(engine):
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine); told = engine.clock.now() + 600
+    respond(engine, next_check='10m'); engine.clock.advance(400); close(engine)
+    assert engine.store.get_wake(w.id).next_due_at == told
+
+
+def test_a_put_off_near_the_limit_for_reminders_is_not_lost(engine):
+    w = arm(engine, owner_requested=True); bound = w.created_at + engine.policy.due_bound_s(w)
+    engine.store.cas_wake(w.id, 'active', expected_version=w.version, next_due_at=bound - 1800, expires_at=bound + 14 * 86400)
+    engine.clock.advance(bound - 1800 - engine.clock.now()); engine.tick(); start(engine)
+    respond(engine, next_check='6h'); engine.clock.advance(400); close(engine)
+    due = engine.store.get_wake(w.id).next_due_at; assert due <= bound
+    engine.clock.advance(due - engine.clock.now() + 1); engine.tick(); assert len(engine.ctx.calls) == 2
+
+
+def test_a_move_replaces_a_put_off_from_the_same_turn_and_does_not_count(engine):
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine)
+    respond(engine, next_check='10m')
+    assert engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': 'in 2h'}}, session_id='sid')['ok']
+    close(engine); w = engine.store.get_wake(w.id); assert engine.times_put_off(w) == 0 and w.next_due_at == engine.clock.now() + 7200
+    engine.clock.advance(7201); engine.tick(); assert '· fire 2 of 2\n' in engine.ctx.calls[-1][0]
+
+
+def test_an_app_chat_served_by_the_gateway_gets_no_second_turn(engine):
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine)
+    session(engine, platform='desktop')
+    engine.intake.post_api_request(session_id='sid', turn_id='turn', usage={}); close(engine)
+    assert engine.store.get_wake(w.id).status == 'done'

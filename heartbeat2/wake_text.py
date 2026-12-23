@@ -137,14 +137,15 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         late_age = 'less than 1 min' if late_by_s < 60 else _age(late_by_s, minute_suffix=' min' if backend_reinject else 'm')
         why += f" (late by {late_age}" + (" after restart" if after_restart else "") + ")"
     owner_clause = f" · owner last wrote {owner_age} ago" if session.last_human_at is not None else ""
-    returned = put_off + unanswered
-    fire_limit = returned + 1 if wake.kind == "at" else wake.max_fires if wake.max_fires is not None else "∞"
+    # A one-time wake fires again only after a put-off, a turn without an answer or a move, so its number is its own limit.
+    fire = (max(put_off + unanswered, wake.fires) if wake.kind == "at" else wake.fires) + 1
+    fire_limit = fire if wake.kind == "at" else wake.max_fires if wake.max_fires is not None else "∞"
     tz_name = getattr(local.tzinfo, "key", None) or local.tzname()
     tag = f" n:{marker_tag}" if marker_tag is not None else ""
     title = f" · {escape_text(wake.title)}" if wake.title.strip() else ""
     lines = [
         f"⟦pulse o:{occurrence.id} a:{occurrence.attempt}{tag}⟧ [HeartBeat 2.0 · {label} {wake.id}{title} · armed by {owner} {_age(now - wake.created_at)} ago]",
-        f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {returned + 1 if returned else wake.fires + 1} of {fire_limit}"
+        f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {fire} of {fire_limit}"
         + (f" · you put it off {put_off}×" if put_off else ""),
         *([f"An earlier turn of this wake ended without an answer ({unanswered}×), and its final reply was not sent. Check what is already done, and don't do it twice."] if unanswered else []),
         f"Why: {escape_text(why)}", f"Your note: {escape_text(wake.note)}",
