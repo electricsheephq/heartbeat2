@@ -1,0 +1,319 @@
+"""The agent's own one-time wake is postponed by a limit, never dropped: it works silently, or waits for room."""
+from dataclasses import replace
+import json
+
+import pytest
+
+from conftest import clock, clear_gateway_turn_registry
+from heartbeat2.poller import Poller
+from heartbeat2.store import Store
+from test_engine import engine, session, arm, start, end, fold, KEY
+
+DAY = 86400
+
+
+def respond(e, **args):
+    e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    return e.tool.handle({'action': 'respond', 'outcome': 'done', 'notify': True, 'summary': 'The parcel is at the depot.', **args}, session_id='sid')
+
+
+def close(e):
+    out = e.intake.transform_llm_output(response_text='text', session_id='sid', turn_id='turn')
+    e.intake.on_session_end(session_id='sid', turn_id='turn', completed=True, failed=False, interrupted=False)
+    return out
+
+
+def turn(e, **args):
+    """The turn that the last tick sent: its answer, or [SILENT]."""
+    start(e); assert respond(e, **args)['ok']
+    return close(e)
+
+
+def owner_writes(e, text='I am back.'):
+    """The owner's own turn; what HeartBeat tells the agent in it."""
+    e._n = getattr(e, '_n', 0) + 1
+    e.intake.human(KEY, 'telegram')
+    told = e.intake.pre_llm_call(session_id='sid', turn_id=f'owner{e._n}', user_message=text, platform='telegram')
+    e.intake.transform_llm_output(response_text='Sure.', session_id='sid', turn_id=f'owner{e._n}')
+    e.intake.on_session_end(session_id='sid', turn_id=f'owner{e._n}', completed=True, failed=False, interrupted=False)
+    return (told or {}).get('context', '')
+
+
+def restarted(e):
+    """The next gateway process: a new poller on the same file."""
+    e.close(); clear_gateway_turn_registry()
+    path = e.store.path; e.store.close()
+    new = Poller(e.ctx, Store(path, e.clock), e.policy, e.clock, session_key_fn=lambda: KEY,
+                 paused=lambda: False, jitter=lambda: 0, compression_tip=lambda sid: sid)
+    new._n = getattr(e, '_n', 0)
+    return new
+
+
+def same(e): return e
+
+
+def row(e, w): return e.store.list_occurrences(w.id)[-1]
+def status(e, w): return e.store.get_wake(w.id).status
+def mute(e): session(e, unanswered_count=5)
+
+
+def limit(e, **settings): e.policy = replace(e.policy, **settings)
+
+
+def spend(e, dollars):
+    w = arm(e, 'every', next_due_at=e.clock.now() + 90 * DAY, note='Spent it.')
+    with e.store.atomic(): e.store.add_agent_spend(w, w.id + '/x', e.policy.resolved_timezone(), int(dollars * 1e6), 0)
+
+
+@pytest.fixture(params=[same, restarted], ids=['', 'restart'])
+def between(request): return request.param
+
+
+# --- the main cases --------------------------------------------------------------------------------------------------
+
+def test_muted_it_works_silently_and_the_owner_hears_of_it_once(engine, between):
+    e = engine; mute(e); w = arm(e)
+    e.tick(); assert len(e.ctx.calls) == 1
+    assert turn(e) == '[SILENT]'
+    assert status(e, w) == 'done' and row(e, w).held_reason == 'message_held:unanswered' and not row(e, w).delivered
+    assert e.store.get_session(KEY).unanswered_count == 5 and e.daily(KEY) == {'model_turns': 1, 'delivered': 0}
+    e = between(e)
+    for _ in range(5): e.clock.advance(3600); e.tick()
+    assert len(e.ctx.calls) == 1  # Nothing more while they are away, a report-back included.
+    assert owner_writes(e).count('The parcel is at the depot.') == 1
+    e = between(e)
+    assert 'parcel' not in owner_writes(e)
+    for _ in range(5): e.clock.advance(3600); e.tick()
+    assert len(e.ctx.calls) == 1
+
+
+def test_at_the_message_limit_it_works_silently_and_is_reported_when_messages_can_be_sent(engine, between):
+    e = engine; limit(e, max_messages_per_day=0); w = arm(e)
+    e.tick(); assert len(e.ctx.calls) == 1 and turn(e) == '[SILENT]'
+    assert status(e, w) == 'done' and row(e, w).held_reason == 'message_held:daily_message_cap'
+    e = between(e)
+    e.clock.advance(3600); e.tick(); assert len(e.ctx.calls) == 1
+    limit(e, max_messages_per_day=6); e.clock.advance(DAY); e.tick()
+    assert len(e.ctx.calls) == 2 and 'The parcel is at the depot.' in e.ctx.calls[-1][0]  # one report-back turn
+    assert turn(e, summary='Told them.') is None
+    assert 'parcel' not in owner_writes(e) and e.store.held_reports(KEY) == []
+
+
+def test_at_the_message_limit_the_owner_writes_first(engine):
+    e = engine; limit(e, max_messages_per_day=0); arm(e); e.tick(); turn(e)
+    assert 'The parcel is at the depot.' in owner_writes(e)
+    limit(e, max_messages_per_day=6); e.clock.advance(DAY); e.tick()
+    assert len(e.ctx.calls) == 1
+
+
+@pytest.mark.parametrize('cap', ['turns', 'cost'])
+def test_at_a_limit_on_turns_or_cost_it_waits_for_the_next_day(engine, between, cap):
+    e = engine
+    if cap == 'turns': limit(e, max_model_wakes_per_day=0)
+    else: limit(e, daily_cost_limit_usd=1.0); spend(e, 2)
+    w = arm(e); e.tick()
+    assert not e.ctx.calls and status(e, w) == 'active' and (row(e, w).state, row(e, w).error) == ('pending', 'held_daily_cap')
+    e = between(e)
+    e.clock.advance(3600); e.tick(); assert not e.ctx.calls and status(e, w) == 'active'
+    if cap == 'turns': limit(e, max_model_wakes_per_day=24)
+    e.clock.advance(DAY); e.tick()
+    assert len(e.ctx.calls) == 1
+    text = e.ctx.calls[0][0]
+    assert 'late by 1d 01h' in text and 'Held since Sun 12 Oct 12:00 (daily cap).' in text and 'merged' not in text
+    assert turn(e) is None and row(e, w).delivered and status(e, w) == 'done'
+    e.clock.advance(3600); e.tick(); assert len(e.ctx.calls) == 1
+
+
+def test_asleep_it_waits_for_the_owner(engine, between):
+    e = engine; limit(e, sleep_after_days=1); w = arm(e, next_due_at=e.clock.now() + 2 * DAY)
+    e.clock.advance(2 * DAY); e.tick()
+    assert not e.ctx.calls and status(e, w) == 'active' and row(e, w).error == 'held_asleep'
+    e = between(e)
+    for _ in range(3): e.clock.advance(DAY); e.tick()
+    assert not e.ctx.calls and status(e, w) == 'active'
+    owner_writes(e); e.clock.advance(60); e.tick()
+    assert len(e.ctx.calls) == 1 and turn(e) is None and row(e, w).delivered and status(e, w) == 'done'
+
+
+def test_no_message_and_no_turn_beyond_the_limits(engine):
+    """A busy day: 40 promises, 6 messages and 10 turns allowed, and an owner who never answers."""
+    e = engine; limit(e, max_messages_per_day=6, max_model_wakes_per_day=10, max_unanswered=2)
+    made = [arm(e, note=f'Promise {n}.', next_due_at=e.clock.now() + 60 * n) for n in range(40)]
+    spoken, days = 0, {}
+    for _ in range(3 * 24 * 12):
+        n = len(e.ctx.calls); e.tick(); assert len(e.ctx.calls) - n <= 1
+        if len(e.ctx.calls) > n:
+            spoken += turn(e, summary=f'Result {n}.') is None
+            day = int(e.clock.now() // DAY); days[day] = days.get(day, 0) + 1
+        e.clock.advance(300)
+    assert spoken == 2 and e.store.get_session(KEY).unanswered_count == 2  # Two went out, and then the mute held the rest.
+    assert set(days.values()) == {10} and len(e.ctx.calls) == 40 and all(status(e, w) == 'done' for w in made)
+    assert len({c[0].split('Your note: ')[1].split('\n')[0] for c in e.ctx.calls}) == 40  # Each ran once.
+    assert len(e.store.held_reports(KEY)) == 38
+
+
+# --- quiet hours -----------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('muted', [False, True])
+def test_quiet_hours_still_hold_it_and_then_the_mute_applies(engine, muted):
+    e = engine; e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * 3600}))
+    if muted: mute(e)
+    w = arm(e); e.tick()
+    assert not e.ctx.calls and (row(e, w).state, row(e, w).error, row(e, w).force_silent) == ('pending', 'quiet_hours', False)
+    e.clock.advance(3 * 3600); e.tick(); assert len(e.ctx.calls) == 1
+    assert (turn(e) == '[SILENT]') is muted and row(e, w).delivered is not muted
+
+
+# --- nothing ends silently, nothing comes twice ----------------------------------------------------------------------
+
+@pytest.mark.parametrize('why', ['turns', 'asleep', 'quiet', 'never queued'])
+def test_one_that_expires_while_it_waits_is_named_once(engine, between, why):
+    e = engine; w = arm(e, title='Ask about the parcel', expires_at=e.clock.now() + 7200)
+    if why == 'turns': limit(e, max_model_wakes_per_day=0)
+    if why == 'asleep': limit(e, sleep_after_days=1); session(e, last_human_at=e.clock.now() - 2 * DAY)
+    if why == 'quiet': e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * DAY}))
+    if why != 'never queued': e.tick(); assert status(e, w) == 'active'
+    e = between(e); e.clock.advance(7200); e.tick(); e.tick()
+    assert not e.ctx.calls and status(e, w) == 'expired'
+    told = owner_writes(e)
+    assert told.count(w.id) == 1 and 'Ask about the parcel' in told and 'due Sun 12 Oct 12:00' in told and 'expired' in told
+    assert w.id not in owner_writes(e)
+
+
+def test_an_expiry_the_dispatch_sees_first_is_named_too(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0); w = arm(e, expires_at=e.clock.now() + 60); e.tick()
+    e.clock.advance(60); e.dispatch(row(e, w))
+    e.tick(); assert status(e, w) == 'expired' and owner_writes(e).count(w.id) == 1
+
+
+def test_one_that_expires_in_its_own_turn_still_ends_that_turn(engine):
+    e = engine; mute(e); w = arm(e, expires_at=e.clock.now() + 60); e.tick(); start(e); respond(e)
+    e.clock.advance(120); e.tick(); assert close(e) == '[SILENT]'
+    e.tick(); told = owner_writes(e)
+    assert 'The parcel is at the depot.' in told and 'expired' not in told and status(e, w) == 'done'
+
+
+@pytest.mark.parametrize('kind', ['owner', 'every', 'not due'])
+def test_no_other_expiry_is_named(engine, kind):
+    e = engine; limit(e, max_model_wakes_per_day=0)
+    changes = {'owner': dict(creator='user'), 'every': dict(), 'not due': dict(next_due_at=e.clock.now() + DAY)}[kind]
+    w = arm(e, 'every' if kind == 'every' else 'at', expires_at=e.clock.now() + 60, **changes)
+    if kind == 'owner': e.store.set_meta('quiet:' + KEY, json.dumps({'until': e.clock.now() + 3 * DAY}))
+    e.tick(); e.clock.advance(60); e.tick(); assert 'expired' not in owner_writes(e)
+
+
+def test_paused_while_it_waits_and_resumed_it_runs_once(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0); w = arm(e); e.tick()
+    assert e.tool.handle({'action': 'pause', 'id': w.id})['ok']; e.clock.advance(DAY); e.tick()
+    limit(e, max_model_wakes_per_day=24); e.tick(); assert not e.ctx.calls
+    assert e.tool.handle({'action': 'resume', 'id': w.id})['ok']; e.tick(); assert len(e.ctx.calls) == 1
+    start(e); respond(e, outcome='progress', notify=False, next_check='3h'); close(e)
+    e.clock.advance(3600); e.tick(); assert len(e.ctx.calls) == 1  # No second row that comes before its time.
+    e.clock.advance(7200); e.tick(); assert len(e.ctx.calls) == 2
+
+
+def test_moved_while_it_waits_it_comes_at_the_new_time_only(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0); w = arm(e); e.tick()
+    assert e.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': 'in 30h'}})['ok']
+    limit(e, max_model_wakes_per_day=24); e.clock.advance(DAY); e.tick(); assert not e.ctx.calls
+    e.clock.advance(6 * 3600); e.tick(); assert len(e.ctx.calls) == 1 and turn(e) is None and status(e, w) == 'done'
+
+
+def test_put_off_from_its_silent_turn_it_comes_back_and_can_speak(engine):
+    e = engine; mute(e); w = arm(e, max_fires=1); e.tick(); start(e)
+    assert 'comes back about' in respond(e, outcome='progress', notify=False, next_check='2h')['later']
+    assert close(e) == '[SILENT]' and status(e, w) == 'active' and e.store.held_reports(KEY) == []
+    owner_writes(e); e.clock.advance(7200); e.tick()
+    assert len(e.ctx.calls) == 2 and turn(e) is None and status(e, w) == 'done'
+
+
+def test_the_sweeps_leave_a_waiting_one_alone(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0); w = arm(e, max_fires=1); e.tick()
+    for _ in range(12):
+        e.clock.advance(3600); e.terminal_one_shot(e.store.get_wake(w.id)); e.end_max_fires(e.store.get_wake(w.id)); e.acks(); e.tick()
+    assert status(e, w) == 'active' and len(e.store.list_occurrences(w.id)) == 1 and not e.ctx.calls
+
+
+def test_many_at_once_run_once_each_and_the_list_shows_five(engine):
+    e = engine; mute(e); made = [arm(e, note=f'Promise {n}.') for n in range(8)]
+    for n in range(8):
+        e.tick(); assert len(e.ctx.calls) == n + 1; turn(e, summary=f'Result {n}.')
+        e.clock.advance(300); e.tick(); assert len(e.ctx.calls) == n + 1  # wake spacing
+        e.clock.advance(300)
+    e.tick(); assert len(e.ctx.calls) == 8 and all(status(e, w) == 'done' for w in made)
+    first, second = owner_writes(e), owner_writes(e)
+    assert [n for n in range(8) if f'Result {n}.' in first] == [0, 1, 2, 3, 4] and '3 more after these' in first
+    assert [n for n in range(8) if f'Result {n}.' in second] == [5, 6, 7] and 'Result' not in owner_writes(e)
+
+
+def test_the_owner_writes_while_the_silent_turn_runs(engine):
+    """Their message waits behind the turn: their own turn has the result, and no other turn repeats it."""
+    e = engine; mute(e); arm(e); e.tick(); start(e); respond(e)
+    e.intake.human(KEY, 'telegram'); assert close(e) == '[SILENT]'
+    told = e.intake.pre_llm_call(session_id='sid', turn_id='o', user_message='Hi', platform='telegram')['context']
+    e.intake.on_session_end(session_id='sid', turn_id='o', completed=True, failed=False, interrupted=False)
+    assert told.count('The parcel is at the depot.') == 1
+    for _ in range(3): e.clock.advance(3600); e.tick()
+    assert len(e.ctx.calls) == 1 and 'parcel' not in owner_writes(e)
+
+
+def test_the_owner_is_there_again_before_the_silent_turn_starts(engine):
+    """Their turn came first and found nothing: the mute is over, so one report-back turn tells them, as for a watcher."""
+    e = engine; mute(e); arm(e); e.tick(); assert 'parcel' not in owner_writes(e)
+    assert turn(e) == '[SILENT]'
+    e.clock.advance(1200); e.tick()
+    assert len(e.ctx.calls) == 2 and 'The parcel is at the depot.' in e.ctx.calls[-1][0] and turn(e, summary='Told.') is None
+
+
+def test_the_owner_talks_into_the_silent_turn(engine):
+    """Their words join that turn and its reply goes out: no extra turn repeats it, and their next message still has it."""
+    e = engine; mute(e); arm(e); e.tick(); start(e); fold(e); respond(e); assert close(e) is None
+    for _ in range(3): e.clock.advance(3600); e.tick()
+    assert len(e.ctx.calls) == 1
+    assert 'parcel' in owner_writes(e) and 'parcel' not in owner_writes(e)
+
+
+# --- what the agent and the owner are told ---------------------------------------------------------------------------
+
+def test_the_silent_turn_says_how_a_one_time_wake_reaches_the_owner(engine):
+    e = engine; mute(e); arm(e); e.tick(); muted = e.ctx.calls[-1][0]
+    held = next(line for line in muted.split('\n') if line.startswith('Messages are held right now'))
+    assert "hands it back on the owner's next message." in held and 'role' not in held and 'report-back' not in held
+    assert 'ends with this turn' in held and 'your notes too' not in held
+    turn(e); owner_writes(e); limit(e, max_messages_per_day=0); e.clock.advance(3600); arm(e); e.tick()
+    assert "or in one report-back turn once messages can be sent" in e.ctx.calls[-1][0]
+
+
+@pytest.mark.parametrize('args', [dict(summary=''), dict(outcome='no_change')])
+def test_an_answer_that_would_not_be_kept_says_so(engine, args):
+    e = engine; mute(e); arm(e); e.tick(); start(e)
+    assert 'Respond again' in respond(e, **args)['held'] and 'held' not in respond(e)
+    close(e); assert 'parcel' in owner_writes(e)
+
+
+def test_a_put_off_while_messages_are_held_does_not_say_they_are_told_now(engine):
+    e = engine; mute(e); arm(e); e.tick(); start(e)
+    assert 'telling the owner now' not in respond(e, outcome='progress', next_check='2h')['clamped']['next_check']
+
+
+def test_the_receipt_is_true(engine):
+    e = engine; mute(e)
+    receipt = e.tool.handle({'action': 'create', 'note': 'n', 'trigger': {'kind': 'at', 'at': 'in 2h'}})['receipt']
+    assert 'dropped' not in receipt and "Muted: unless you reply first, it works silently and you hear of it after your next message." in receipt
+    assert len(receipt) <= 240
+
+
+# --- what must not change --------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize('kind, changes', [('owner_silent', {}), ('at', dict(creator='user', agent_edited=True))])
+def test_only_the_agents_own_one_time_wakes_change(engine, kind, changes):
+    e = engine; mute(e); w = arm(e, kind, **changes)
+    e.store.add_occurrence(w.id, 'x'); e.dispatch(row(e, w))
+    assert (row(e, w).state, row(e, w).error) == ('skipped', 'unanswered') and not e.ctx.calls
+
+
+def test_a_reply_and_pulse_off_still_end_it(engine):
+    e = engine; limit(e, max_model_wakes_per_day=0)
+    w = arm(e, cancel_on_reply=True); e.tick(); assert status(e, w) == 'active'
+    owner_writes(e); assert (status(e, w), row(e, w).state) == ('cancelled', 'superseded')
+    w = arm(e); e.tick(); session(e, enabled=False); e.tick(); assert status(e, w) == 'cancelled'
