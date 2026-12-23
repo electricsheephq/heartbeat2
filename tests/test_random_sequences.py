@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from bench.sequences import host, oracle, plan, run
+from bench.sequences import host, oracle, plan, promises, run
 from bench.sequences.world import play, World
 from heartbeat2 import commands, delivery, poller, store, tool, wake_text
 from heartbeat2.intake import Intake
@@ -516,3 +516,51 @@ def test_messages_that_waited_together_bring_the_notices_once(tmp_path):
     steps = [['write', {'asks': [{**ARM, 'in': 90000}]}], ['wait', {'s': 60}], ['estop', {'s': 100}], ['new', {}], ['write', {'dur': 200}], ['write', {}], ['write', {}], ['wait', {'s': 400}], ['write', {}], ['wait', {'s': 60}]]
     world = play({'steps': steps}, tmp_path)
     assert world.oracle.broken == [] and world.oracle.counts['told how many moved'] == 1
+
+
+# The agent's own promises, with the mute and the daily limits.
+OWN = {'do': 'arm', 'ref': 'p1', 'in': 600, 'promise': True}
+SECOND = {**OWN, 'ref': 'p2', 'in': 1300}
+NO_MESSAGES, ONE_TURN = {'max_messages_per_day': 0}, {'max_model_wakes_per_day': 1}
+
+
+def own(*asks): return [['write', {'asks': list(asks)}], ['wait', {'s': 3000}]]
+def counts_nothing(name): return Poller, 'daily', lambda self, key, daily=Poller.daily: {**daily(self, key), name: 0}
+
+
+OWN_FAULTS = {
+    'a limit drops it': ('lost', 'its time came, it never ran, and /pulse shows it as failed (skipped:daily_message_cap)', own(OWN), NO_MESSAGES, [(poller, 'is_promise', lambda wake: False)]),
+    'what it held is forgotten': ('lost', 'its summary never reached a turn that could tell the owner', own(OWN), NO_MESSAGES, [(store.Store, 'held_reports', lambda self, key: [])]),
+    'nobody hears that it expired': ('lost', ', and the owner was told of it 0 times', own(OWN, {**SECOND, 'expires': 5000}), ONE_TURN, [(Poller, 'promise_expired', lambda self, wake, now: None)]),
+    'what it held comes again': ('twice', 'its summary was handed over', own(OWN), NO_MESSAGES, [(store.Store, 'mark_reported', lambda self, items: None)]),
+    'its start is missed': ('twice', 'its work ran 2 times', own(OWN), {}, [(Intake, 'pre_llm_call', misses_the_start)]),
+    'the message limit counts nothing': ('limit', 'message 2 of the day', own(OWN, SECOND), {'max_messages_per_day': 1}, [counts_nothing('delivered')]),
+    'the turn limit counts nothing': ('limit', 'turn 2 of the day', own(OWN, SECOND), ONE_TURN, [counts_nothing('model_turns')]),
+    'the mute holds nothing': ('limit', 'message 3 that nobody answered', own(OWN, SECOND, {**OWN, 'ref': 'p3', 'in': 2000}), {}, [(Policy, 'unanswered_gate', lambda *a: None)]),
+    'quiet hours hold nothing': ('limit', 'sent in quiet hours', [['cmd', {'text': 'quiet 12:05-14:00'}]] + own(OWN), {}, [(commands, 'wake_quiet_until', lambda *a, **more: None)]),
+    'a cancelled one speaks': ('stopped', 'spoke after it was stopped (', own(OWN)[:1] + [['wait', {'s': 60}], ['cmd', {'text': 'cancel $', 'ref': 'p1'}]], {}, [(store.Store, 'cas_wake', never_cancels)]),
+}
+
+
+@pytest.mark.parametrize('seed', range(12))
+def test_a_random_sequence_keeps_the_agents_own_promises(tmp_path, seed):
+    world = play(promises.with_promises(plan.make(seed)), tmp_path)
+    assert [b for b in world.oracle.broken if not b.known] == []
+
+
+@pytest.mark.parametrize('name', OWN_FAULTS)
+def test_every_rule_of_the_agents_own_promises_sees_its_fault(tmp_path, monkeypatch, name):
+    rule, text, steps, limits, patches = OWN_FAULTS[name]
+    good = play({'steps': steps, 'limits': limits}, tmp_path / 'good')
+    assert good.promises.all and good.oracle.broken == []
+    for where, attribute, wrong in patches: monkeypatch.setattr(where, attribute, wrong)
+    found = play({'steps': steps, 'limits': limits}, tmp_path / 'bad').oracle.broken
+    assert any(b.rule == rule and text in b.text and not b.known for b in found), found
+
+
+def test_no_rule_of_the_agents_own_promises_is_left_out():
+    lines = re.findall(r"self\.breach\('(\w+)', [\w.]+, f?(.+)\)$", Path(promises.__file__).read_text(), re.M)
+    for rule, text in lines:
+        parts = [part.strip(" '\"") for part in re.sub(r'\{.*?\}', '\0', text).split('\0')]
+        assert any(rule == r and any(len(part) > 5 and (part in t or t in part) for part in parts) for r, t, *_ in OWN_FAULTS.values()), (rule, text)
+    assert len(lines) == len(OWN_FAULTS)

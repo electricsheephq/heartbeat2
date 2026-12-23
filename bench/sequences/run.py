@@ -10,6 +10,7 @@ import time
 import traceback
 
 from . import plan as plans
+from .promises import with_promises
 from .world import play
 
 
@@ -40,8 +41,10 @@ def work(args):
     totals, failures, sequences, end = {}, [], 0, time.time() + options['minutes'] * 60
     root = tempfile.mkdtemp(prefix='sequences-', dir=options['tmp'])
     seed, seen = first, {}
-    while totals.get('reminders', 0) < options['reminders'] and time.time() < end:
-        broken, counts, _ = attempt(plan := plans.make(seed), root, options['on_disk'])
+    while totals.get('reminders', 0) + totals.get('promises', 0) < options['reminders'] and time.time() < end:
+        plan = plans.make(seed)
+        if options['promises']: plan = with_promises(plan)
+        broken, counts, _ = attempt(plan, root, options['on_disk'])
         for name, n in counts.items(): totals[name] = totals.get(name, 0) + n
         sequences += 1
         for b in broken:
@@ -66,6 +69,7 @@ def main(argv=None):
     parser.add_argument('--jobs', type=int, default=1)
     parser.add_argument('--shrink', type=int, default=2, help='failures of each rule to shrink, per job')
     parser.add_argument('--tries', type=int, default=600)
+    parser.add_argument('--promises', action='store_true', help="make about half of them the agent's own, with the mute and tight daily limits")
     parser.add_argument('--on-disk', action='store_true', help='keep the database in a file instead of in memory')
     parser.add_argument('--tmp', help='where the scratch home goes')
     parser.add_argument('--out', type=Path)
@@ -83,7 +87,7 @@ def main(argv=None):
     took = time.time() - began
     new = [f for f in failures if not f['known']]
     summary = {'seed': options.seed, 'sequences': sum(r[2] for r in results), 'seconds': round(took, 1),
-               'reminders_per_second': round(totals.get('reminders', 0) / took, 1), 'failing_sequences': len(new), 'counts': dict(sorted(totals.items()))}
+               'reminders_per_second': round((totals.get('reminders', 0) + totals.get('promises', 0)) / took, 1), 'failing_sequences': len(new), 'counts': dict(sorted(totals.items()))}
     if options.out:
         options.out.mkdir(parents=True, exist_ok=True)
         (options.out / 'summary.json').write_text(json.dumps(summary, indent=1))
