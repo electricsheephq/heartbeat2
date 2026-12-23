@@ -56,9 +56,12 @@ class Due:
     turned: bool = False      # the clock was set back after its time had come, or to before the last wake
     refused: float | None = None
     unclear: bool = False     # another turn came within the minute, and HeartBeat says it can't tell then
+    older: bool = False       # the same, but it came before: the clock was set back to that very minute
+    looked: bool = False      # HeartBeat ran at some time between six minutes and a day after the refusal, by the wall clock
     old_quiet: bool = False   # quiet hours held it when the settings changed them
     leapt: bool = False       # the clock was set hours ahead while its turn ran
     turn: object = None       # the reminder's own turn that chose this time
+    put_off: bool = False     # the agent chose it by putting the reminder off
 
 
 @dataclass
@@ -66,7 +69,6 @@ class Reminder:
     ref: str
     wid: str
     chat: object
-    armed_at: float
     dues: list
     on_reply: bool = False
     stopped: str = ''      # cancel, reply, off, new
@@ -130,6 +132,9 @@ class Oracle:
         if rule == 'lost' and r.adopted and text.startswith(('its turn was cut off', 'it ended as')): return r.adopted
         if rule == 'lost' and r.adopted and r.unanswered and text.startswith(('never said', 'the agent never answered')): return r.adopted
         if rule == 'lost' and text.startswith('the chat refused') and any(d.refused is not None and (d.deaf or d.unstarted) for d in r.dues): return 'the database was locked when its turn began or ended, so nothing recorded that the chat refused the reply'
+        if rule == 'lost' and 'ended as interrupted:no_session_end' in text and any(d.refused is not None and d.deaf for d in r.dues[-2:]): return 'the database was locked when its turn ended, so neither the answer nor the refusal was recorded'
+        if rule == 'lost' and text.startswith('the chat refused') and all(d.older for d in r.dues if d.refused is not None and not d.unclear): return 'the clock was set back to a minute with an older message or wake in it, so HeartBeat could not tell whose reply was refused'
+        if rule == 'lost' and text.startswith('the chat refused') and all(not d.looked for d in r.dues if d.refused is not None and not d.unclear): return 'by the wall clock HeartBeat did not run between six minutes and a day after the refusal, and it does not look further back'
         if rule == 'lost' and r.due.cut == 'limit' and r.unanswered and text.startswith('its turn was cut off'): return 'a turn cut off before its answer brought it back while the provider was down, and the notice leaves that second try out'
         if rule == 'lost' and r.due.closed == 'cut off' and r.chat.untold: return 'Hermes died just as a turn had taken the notice about it'
         if rule == 'lost' and 'ended as interrupted:provider_error' in text and any(MISSED_MORE.search(line) for line in r.chat.told): return 'more than five were missed while the provider was down, and the notice does not name the rest'
@@ -150,7 +155,7 @@ class Oracle:
 
     # What was asked and answered
     def armed(self, ref, wid, chat, now, at, **more):
-        self.reminders[ref] = Reminder(ref, wid, chat, now, [Due(at)], **more)
+        self.reminders[ref] = Reminder(ref, wid, chat, [Due(at)], **more)
         self.note('reminders')
 
     def moved(self, r, at, turn=None, steered=False):
@@ -163,7 +168,7 @@ class Oracle:
         if not r.added: r.adopted = RESUMED
 
     def put_off(self, r, at):
-        r.dues.append(Due(at)); r.put_offs += 1; self.note('put off')
+        r.dues.append(Due(at, put_off=True)); r.put_offs += 1; self.note('put off')
         if r.put_offs > PUT_OFFS: self.breach('limit', r, f'put off {r.put_offs} times')
 
     def stop(self, r, why, turn=None):
@@ -172,22 +177,26 @@ class Oracle:
     def owner_wrote(self, chat, now):
         self.stirred(chat, now)
         for r in self.reminders.values():
-            if r.chat is chat and r.on_reply and now >= r.armed_at:
+            if r.chat is chat and r.on_reply:  # Whatever the wall clock says: the owner wrote after it was set.
                 turn = chat.turn
                 if not r.stopped and turn and turn.reminder is r and turn.answer: r.had_answer = turn
                 if not r.stopped: r.unheard = self.world.locked_out
                 self.stop(r, 'reply')
 
-    def stirred(self, chat, now):
+    def stirred(self, chat, now, wid=''):
+        chat.stirs.append((now, wid))
         for r in self.reminders.values():
             for d in r.dues:
                 if r.chat is chat and d.refused is not None and now - d.refused < 70: d.unclear = True
 
     def sent(self, chat, wid, now):
-        self.stirred(chat, now); r = self.by_wid(wid)
+        self.stirred(chat, now, wid); r = self.by_wid(wid)
         if r and now >= r.due.at: r.due.reached = True
         if r: r.due.waited_s = 0.0 if r.due.freed is None else self.world.clock.passed - r.due.freed
         if r and self.is_quiet(chat, now, strict=True): self.note('sent in quiet hours')
+
+    def turned_down(self, r, due, now):
+        due.refused, due.older = now, any(now < t < now + 70 and wid != r.wid for t, wid in r.chat.stirs)
 
     # Time
     def is_quiet(self, chat, now, strict=False):
@@ -221,6 +230,8 @@ class Oracle:
         """One scheduler tick has passed; the engine had its chance to start what is due. True: something is waiting that nothing holds."""
         waiting = False
         for r in self.reminders.values():
+            for old in r.dues:
+                if old.refused is not None and 360 <= now - old.refused <= 86400 and not self.world.locked: old.looked = True
             d = r.due
             if d.closed or r.stopped: continue
             if r.chat.off: r.was_off = True
@@ -259,6 +270,7 @@ class Oracle:
         """Its turn ended in the middle: the process died or restarted, the owner stopped it, or the model failed."""
         d = turn.due
         if turn.void or d.closed: return
+        if turn.outran and d.put_off and turn.began < d.at: return self.note('the prompt of a turn already put off came once more')  # The promised time stands.
         if turn.outran: now, how = turn.began, 'restart'  # The first tick had already taken it for a turn the restart cut off.
         d.closed, d.cut = 'cut off', how
         self.note('cut off: ' + how + ('' if turn.worked else ', before the model answered'))

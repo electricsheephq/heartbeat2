@@ -39,6 +39,7 @@ class Chat:
         self.turn, self.queue, self.told, self.log = None, [], [], []
         self.off, self.quiet, self.wakes, self.hermes_until = False, ('default', ''), [], 0.0  # wakes: when each one began, by the wall clock
         self.claimed = 0.0   # until then, ten quiet minutes, HeartBeat takes a wake whose start it never saw for still on its way
+        self.stirs = []      # (when by the wall clock, the wake or '') for every message of the owner and every wake
         self.untold = False  # a turn's start hook had taken the waiting notices when the process died in it
         self.deaf = None  # (the process that ran its last turn, why HeartBeat does not know that this turn has ended)
 
@@ -239,6 +240,7 @@ class World:
             "(SELECT min(CAST(value AS REAL)) FROM meta WHERE key LIKE 'resume_after:%' AND value!='')").fetchone()
         points = [x for x in (row[1], row[2]) if x is not None]
         for r in self.oracle.reminders.values():
+            points += [d.refused + s for d in r.dues if d.refused is not None for s in (305, 365)]  # HeartBeat looks for refused replies five minutes later.
             if not r.due.closed and not r.stopped: points += [r.due.at] + ([r.pause_end] if r.pause_end else [])
         for c in self.chats.values():
             points += [c.hermes_until] + [t + s for t in c.wakes[-3:] for s in (600, 605)]
@@ -374,7 +376,7 @@ class World:
         ledger.close()
         self.used_ledger = turn.denied = True
         self.log('refused', turn=turn.id)
-        if turn.reminder and not turn.folded: turn.due.refused = self.now
+        if turn.reminder and not turn.folded: self.oracle.turned_down(turn.reminder, turn.due, self.now)
         return False
 
     def compact(self, chat):
@@ -411,7 +413,7 @@ class World:
         elif what == 'move': self.oracle.moved(r, self.now + ask['in'], turn if turn.reminder is r else None, steered); turn.put_off = None; self.soon()
         elif what == 'cancel': self.oracle.stop(r, 'cancel', turn)
         elif what == 'pause': turn.paused = turn.reminder is r; r.due.soft = r.due.soft or r.due.retry; r.paused, r.pause_end = True, self.now + ask['for'] if ask.get('for') else None
-        elif what == 'resume' and result['armed']: r.paused, r.pause_end, r.due.freed = False, None, None; self.oracle.resumed(r); self.back(chat)
+        elif what == 'resume' and result['armed']: r.paused, r.pause_end, r.due.freed = False, None, None; self.oracle.resumed(r); self.back(chat, self.listed(chat))
 
     # Steps
     def play(self, steps):
@@ -464,14 +466,14 @@ class World:
             for x in self.of(chat): x.was_off = True
         elif word == 'quiet':
             chat.quiet = ('default', '') if rest == 'default' else ('until', now + float(rest[4:-1])) if rest.startswith('for ') else ('range', '' if rest == 'off' else rest)
-        elif word == 'status': self.oracle.listed(now, self.listing())
+        elif word == 'status': self.compare()
         else:
-            if word == 'resume': self.back(chat)
+            if word == 'resume': self.back(chat, self.listed(chat))
             for x in [r] if r else () if rest == 'orphaned' else self.of(chat):
                 if x.stopped or x.due.closed: continue
                 if word == 'cancel': self.oracle.stop(x, 'cancel')
                 elif word == 'pause': x.due.soft = x.due.soft or x.due.retry; x.paused, x.pause_end = True, now + float(rest.split(' for ')[1][:-1]) if ' for ' in rest else None
-                elif word == 'resume': x.paused, x.pause_end, x.due.freed = False, None, None
+                elif word == 'resume' and f'{x.wid}: skipped (this chat is off' not in out: x.paused, x.pause_end, x.due.freed = False, None, None
 
     def do_add(self, ref, s, chat='c0', turns=()):
         """The owner sets a reminder with /pulse add."""
@@ -590,21 +592,23 @@ class World:
         chat = self.chats[chat]
         if not chat.turn: self.compact(chat); self.log('compact', chat=chat.name)
 
-    def back(self, chat):
+    def back(self, chat, shown):
         """A resume can bring back what /new stopped."""
-        shown = self.listed(chat)
+        if shown is None: return self.uncertain.append((chat, 'back', None, None))
         for r in self.of(chat):
             if r.stopped == 'new' and shown.get(r.wid, {}).get('status') == 'active': r.stopped, r.due.freed = '', None
 
     def of(self, chat): return [r for r in self.oracle.reminders.values() if r.chat is chat]
 
     def listed(self, chat):
-        """The tool's list, by wake id."""
+        """The tool's list, by wake id; None if the process died before it could answer."""
+        if self.down: return None
         with self.inside(self.front, chat) as engine:
             return {w['id']: w for w in engine.tool.handle({'action': 'list'}, session_id=chat.sid).get('wakes', ())}
-        return {}
 
-    def listing(self): return {wid: w for chat in self.chats.values() for wid, w in self.listed(chat).items()}
+    def compare(self):
+        lists = [self.listed(chat) for chat in self.chats.values()]
+        if None not in lists: self.oracle.listed(self.now, {wid: w for shown in lists for wid, w in shown.items()})
 
     def recheck(self):
         """A process died before it could answer: look up what became of the request, as the owner or the agent would."""
@@ -624,6 +628,7 @@ class World:
                 if what == 'move' and w['next_due_at'] and abs(w['next_due_at'] - x.due.at) > 1: self.oracle.moved(x, w['next_due_at'])
                 if what in ('cancel', 'off', 'new') and w['status'] in ('cancelled', 'orphaned'): self.oracle.stop(x, what)
                 if what in ('pause', 'resume'): x.paused = w['status'] == 'paused'
+            if what in ('resume', 'back'): self.back(chat, wakes)
             if what in ('off', 'on'): chat.off = 'on' not in self.pulse(chat, 'status').split('·')[0]
 
     # The end
@@ -636,10 +641,10 @@ class World:
         for _, action in self.timers: action()
         self.timers = []
         if self.boot_at is not None: self.run(max(0, self.boot_at - self.clock.passed) + TICK_S)
-        self.oracle.listed(self.now, self.listing())
+        self.compare()
         for chat in self.chats.values(): self.do_write(chat=chat.name)
         self.run(DAY_S)
-        self.oracle.listed(self.now, self.listing())
+        self.compare()
         ahead = max((r.due.at - self.now for r in self.oracle.reminders.values() if not r.due.closed and not r.stopped), default=0)
         if 0 < ahead < 60 * DAY_S: self.run(ahead + DAY_S)
         for chat in self.chats.values(): self.do_write(chat=chat.name)  # Whatever the owner is still to be told comes with this.

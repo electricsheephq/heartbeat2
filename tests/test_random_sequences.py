@@ -61,6 +61,13 @@ def sends_late(self, wake, due=Poller._time):
 
 def says_nothing_of_it(*args, render=wake_text.render_wake, **kwargs): return render(*args, **{**kwargs, 'late_by_s': None})
 def spaced_by_an_hour(*args, make=Policy.from_settings, **kwargs): return replace(make(*args, **kwargs), wake_spacing_minutes=60)
+def forgets_the_time(self, args, handle=tool.Tool.handle, **more):
+    """Every reminder is listed two hours too late."""
+    out = handle(self, args, **more)
+    for wake in out.get('wakes', ()): wake['next_due_at'] = wake['next_due_at'] and wake['next_due_at'] + 7200
+    return out
+
+
 def with_turn(**turn): return [['write', {'asks': [{**ARM, 'turns': [turn]}]}], ['wait', {'s': 2000}]]
 
 
@@ -218,6 +225,77 @@ def test_what_is_parked_after_a_cut_off_is_not_lost(tmp_path, monkeypatch):
 
 CRASHES = {'as the plugin is loaded again': [['die', {'commits': 1}], ['reload', {}]],
            'as /new stops a turn': [['write', {}], ['die', {'commits': 26}], ['wait', {'s': 1}], ['new', {}]]}
+
+
+def seen(steps, home, monkeypatch, *patch, **settings):
+    """The breaches nobody has a name for, once something in HeartBeat is made wrong."""
+    with monkeypatch.context() as wrong:
+        wrong.setattr(*patch)
+        return {rule for rule, known in broken(steps, home, **settings) if not known}
+
+
+def test_a_list_that_died_shows_nothing(tmp_path, monkeypatch):
+    steps = lambda commits: with_turn()[:1] + [['wait', {'s': 60}], ['die', {'commits': commits}], ['cmd', {'text': 'status'}]]
+    worlds = [play({'steps': steps(n)}, tmp_path / str(n)) for n in range(1, 7)]
+    assert any(x['event'] == 'died' for world in worlds for x in world.trace) and all(world.oracle.broken == [] for world in worlds)
+    assert seen(steps(3)[:2], tmp_path / 'bad', monkeypatch, tool.Tool, 'handle', forgets_the_time) == {'lost'}
+
+
+def test_what_a_resume_brought_back_may_speak_even_if_hermes_died_right_after(tmp_path, monkeypatch):
+    steps = lambda commits, *then: [['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['new', {}], ['die', {'commits': commits}], ['cmd', {'text': 'resume orphaned'}], ['wait', {'s': 60}], *then, ['wait', {'s': 2000}]]
+    worlds = [play({'steps': steps(n)}, tmp_path / str(n)) for n in range(1, 10)]
+    assert all(world.oracle.broken == [] for world in worlds)
+    back = {tuple(x['event'] for x in world.trace if x['event'] in ('cmd', 'died', 'recheck')): n for n, world in enumerate(worlds, 1) if world.oracle.reminders['r1'].due.said}
+    assert ('died', 'recheck') in back and ('cmd', 'died', 'recheck') in back  # In the command, and in the list after it.
+    assert seen(steps(back['cmd', 'died', 'recheck'], ['cmd', {'text': 'cancel $', 'ref': 'r1'}]), tmp_path / 'bad', monkeypatch, store.Store, 'cas_wake', never_cancels) == {'stopped'}
+
+
+def test_a_put_off_stands_when_its_prompt_comes_twice_over_a_restart(tmp_path, monkeypatch):
+    put_off = {'answer': [{'outcome': 'progress', 'notify': False, 'next_check': 7200}], 'early': True, 'dur': 300}
+    steps = [['write', {'asks': [{**ARM, 'turns': [put_off, {'slow': True}]}]}], ['wait', {'s': 500}], ['inject', {'mode': 'twice', 's': 5}], ['wait', {'s': 150}], ['kill', {}], ['wait', {'s': 60}]]
+    world = play({'steps': steps}, tmp_path / 'good')
+    assert world.oracle.broken == [] and world.oracle.counts['the prompt of a turn already put off came once more'] == 1
+    assert 'late' in seen(steps, tmp_path / 'late', monkeypatch, Poller, 'put_off_until', later(Poller.put_off_until, 3600))
+    assert 'early' in seen(steps, tmp_path / 'early', monkeypatch, Poller, 'put_off_until', later(Poller.put_off_until, -6000))
+
+
+def test_a_resume_that_skips_a_chat_that_is_off_resumes_nothing(tmp_path, monkeypatch):
+    steps = with_turn()[:1] + [['wait', {'s': 400}], ['cmd', {'text': 'pause $ for 900s', 'ref': 'r1'}], ['cmd', {'text': 'off'}], ['cmd', {'text': 'resume all'}], ['cmd', {'text': 'on'}], ['wait', {'s': 2000}]]
+    assert broken(steps, tmp_path / 'skipped') == []
+    monkeypatch.setattr(wake_text, 'render_wake', says_nothing_of_it)
+    assert seen(steps, tmp_path / 'late', monkeypatch, Poller, '_time', sends_late) == {'late'}
+
+
+def test_a_reply_after_the_clock_was_set_back_still_cancels(tmp_path, monkeypatch):
+    steps = [['write', {'asks': [{**ARM, 'on_reply': True, 'turns': [{'dur': 300}]}]}], ['wait', {'s': 700}], ['jump', {'s': -7200}], ['write', {}], ['wait', {'s': 2000}]]
+    assert broken(steps, tmp_path / 'good') == []
+    assert seen(steps[:1] + [['wait', {'s': 60}]] + steps[2:4] + [['wait', {'s': 9000}]], tmp_path / 'bad', monkeypatch, store.Store, 'cas_wake', never_cancels) == {'stopped'}
+
+
+def test_a_refused_reply_in_the_same_minute_as_an_older_message_is_counted_by_name(tmp_path, monkeypatch):
+    steps = lambda before: [['wait', {'s': before}], ['write', {}], ['wait', {'s': 3000 - before}], ['jump', {'s': -3000}], ['write', {'asks': [{**ARM, 'turns': [{'refused': True}]}]}], ['wait', {'s': 6000}]]
+    (rule, known), = broken(steps(630), tmp_path / 'same')
+    assert rule == 'lost' and 'an older message' in known
+    assert broken(steps(1500), tmp_path / 'other') == []
+    assert seen(steps(1500), tmp_path / 'bad', monkeypatch, delivery, 'reconcile', lambda engine: None) == {'lost'}
+
+
+def test_a_refused_reply_is_missed_only_if_heartbeat_is_off_for_the_whole_day_after(tmp_path, monkeypatch):
+    steps = lambda after, down: with_turn(refused=True)[:1] + [['wait', {'s': 620 + after}], ['restart', {'down': down}], ['wait', {'s': 2000}]]
+    (rule, known), = broken(steps(60, 90000), tmp_path / 'missed')
+    assert rule == 'lost' and 'did not run between six minutes and a day' in known
+    ahead = broken(with_turn(refused=True)[:1] + [['wait', {'s': 680}], ['jump', {'s': 90000}], ['wait', {'s': 2000}]], tmp_path / 'ahead')
+    assert ahead == [(rule, known)]  # The clock set ahead does the same.
+    assert broken(steps(60, 80000), tmp_path / 'back in time') == broken(steps(400, 90000), tmp_path / 'looked before') == []
+    assert seen(steps(60, 80000), tmp_path / 'bad', monkeypatch, delivery, 'reconcile', lambda engine: None) == {'lost'}
+    assert seen(steps(400, 90000), tmp_path / 'worse', monkeypatch, delivery, 'reconcile', lambda engine: None) == {'lost'}
+
+
+def test_a_refused_reply_under_a_long_lock_ends_as_failed_and_is_counted_by_name(tmp_path):
+    steps = lambda s: with_turn(refused=True)[:1] + [['wait', {'s': 615}], ['lock', {'s': 5 + s}], ['wait', {'s': 30000}]]
+    assert broken(steps(4), tmp_path / 'short') == []
+    found = broken(steps(30), tmp_path / 'long')
+    assert len(found) == 2 and any('neither the answer nor the refusal' in known for _, known in found) and all(known for _, known in found)
 
 
 @pytest.mark.parametrize('name', CRASHES)
