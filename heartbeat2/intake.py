@@ -693,6 +693,13 @@ class Intake:
         o=self.engine.store.get_occurrence(*parsed[:2])
         return o is None or o.attempt!=parsed[2] or o.state not in {'claimed','started'}
 
+    def _leave(self,key,session_id,*old):
+        """Remember when this chat went on to `session_id`, so that a turn of an older conversation doesn't take it back."""
+        s=self.engine.store
+        gone=dict.fromkeys((x for x in old if x and x!=session_id),self.engine.clock.now())
+        left=[x for x in json.loads(s.get_meta('left:'+key) or '{}').items() if x[0]!=session_id and x[0] not in gone]
+        s.set_meta('left:'+key,json.dumps(dict([*left,*gone.items()][-9:])))
+
     def _move(self,w,session_id,reason,*,old='',opens=False):
         """Carry a reminder over. A prompt already handed to Hermes is taken back at no cost and sent again: no supported Hermes
         carries a plugin's queued prompt over /new, and a copy that still turns up is void. Only one that `opens` the new conversation
@@ -706,9 +713,7 @@ class Intake:
         if not self._moves(w) or not s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id): return
         origin=s.get_meta('moved:'+w.id) or w.armed_session_id
         s.set_meta('moved:'+w.id,'' if session_id==origin else origin)
-        gone=dict.fromkeys((w.armed_session_id,old or w.armed_session_id),e.clock.now())
-        left=[x for x in json.loads(s.get_meta('left:'+w.session_key) or '{}').items() if x[0]!=session_id and x[0] not in gone]
-        s.set_meta('left:'+w.session_key,json.dumps(dict([*left,*gone.items()][-9:])))
+        self._leave(w.session_key,session_id,w.armed_session_id,old or w.armed_session_id)
         ids=json.loads(s.get_meta('moved_notice:'+w.session_key) or '[]')
         if w.id not in ids: s.set_meta('moved_notice:'+w.session_key,json.dumps(ids+[w.id]))
 
@@ -1685,7 +1690,10 @@ class Intake:
                     keys[w.session_key]=True
             for key,orphaned in keys.items():
                 session=s.get_session(key)
-                if session: s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=new_session_id,busy_since=None,busy_epoch=None)
+                if session:
+                    # Also when no reminder went along; but only where messages are seen, or nothing could show that the owner is back.
+                    if key==chat: self._leave(key,new_session_id,session.current_session_id,old)
+                    s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=new_session_id,busy_since=None,busy_epoch=None)
                 if orphaned: e.notice(key,'Wakes from the old conversation were orphaned after /new.')
             for f in self.flights.values():
                 if f.session_id==old and chat in {None,f.session_key}: f.invalid=True
