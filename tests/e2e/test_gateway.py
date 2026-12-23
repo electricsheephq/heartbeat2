@@ -281,9 +281,11 @@ def test_restart_with_pending_wake(make_rig):
     assert not shown, "crash-resumed turn emitted visible text"
     assert rig.occurrence(second)["delivered"] == 0
     # Older Hermes replays the interrupted turn and the plugin silences it (resumed_after_restart);
-    # Hermes 0.23.x does not run it again and posts its recovered-reply notice instead (interrupted:restart).
-    reason = next(w for w in rig.rows("wakes") if w["id"] == second)["status_reason"]
-    assert reason == ("interrupted:restart" if rig.session_authority() else "resumed_after_restart"), reason
+    # Hermes 0.23.x does not run it again and posts its recovered-reply notice instead.
+    # Either way the model never answered, so nothing was done and the owner's reminder comes back later.
+    wake = next(w for w in rig.rows("wakes") if w["id"] == second)
+    assert wake["status_reason"] == ("" if rig.session_authority() else "resumed_after_restart"), wake
+    assert wake["status"] == "active" and wake["next_due_at"] > time.time(), wake
     assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 1
 
 

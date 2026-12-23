@@ -319,3 +319,26 @@ def test_put_offs_and_unanswered_turns_have_their_own_limits(engine):
         engine.tick(); start(engine); close(engine); engine.clock.advance(601)
     engine.tick(); start(engine); assert 'later' in respond(engine, next_check='10m'); close(engine)
     assert engine.put_offs_left(engine.store.get_wake(w.id)) == LATER_MAX - 1
+
+
+@pytest.mark.parametrize('asked', [True, False])
+def test_an_owners_reminder_cut_off_before_the_model_answered_comes_back(engine, asked):
+    w = arm(engine, owner_requested=asked); engine.tick(); start(engine)
+    engine.interrupt(engine.store.list_occurrences(w.id)[0], 'restart')
+    engine.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True)
+    if not asked: assert engine.store.get_wake(w.id).status == 'failed'; return
+    assert engine.store.get_wake(w.id).status == 'active'
+    engine.clock.advance(601); engine.tick(); assert len(engine.ctx.calls) == 2 and 'its final reply was not sent' in engine.ctx.calls[-1][0]
+    start(engine); respond(engine, notify=True, outcome='done'); assert close(engine) is None
+    engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == 2 and engine.store.get_wake(w.id).status == 'done'
+
+
+def test_a_reminder_cut_off_in_the_middle_of_its_work_is_not_repeated_but_told(engine):
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine)
+    engine.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    engine.interrupt(engine.store.list_occurrences(w.id)[0], 'restart')
+    engine.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True)
+    assert engine.store.get_wake(w.id).status == 'failed'; engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == 1
+    engine.intake.human(KEY, 'telegram')
+    told = engine.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message='hi', platform='telegram')
+    assert 'A restart cut off a one-time wake the owner asked for: "Check the task."' in told['context']

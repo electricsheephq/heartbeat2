@@ -2088,6 +2088,7 @@ class Poller:
             # The agent was told it comes back, and then the turn failed, was stopped or was cut off by a restart (#408).
             self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=self.clock.now()+o.next_check_s)
             return
+        if self._nothing_done(o) and self.retry_unanswered(w): return
         if o.state in {'interrupted','dead','missed'} or o.state=='skipped' and o.error in FINAL_SKIP_REASONS:
             # The owner ended these on purpose (a reply, or /pulse off), so they read as cancelled, not failed.
             if o.error in {'cancel_on_reply','session_off'} or self.store.backend and o.error=='owner_interrupted':
@@ -2096,6 +2097,9 @@ class Poller:
                 return
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
+            if ended and o.state=='interrupted' and o.error=='restart' and o.api_calls and not o.delivered and owner_class(w) and not self.store.backend:
+                self.notice(w.session_key,f'A restart cut off a one-time wake the owner asked for: "{w.note[:120]}". '
+                            'Its reply was not sent and it will not run again: check what is already done, and tell the owner.')
             if (ended and self.store.backend and (owner_class(w) or w.urgent)
                     and (o.state=='dead' or o.state=='interrupted' and o.error!='app_invalidation')):
                 data={'id':'failed:'+o.id,'attempts':0}
@@ -2215,8 +2219,13 @@ class Poller:
         return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
 
     def times_unanswered(self,w):
-        """Turns of a one-time wake that ended without `respond`."""
-        return sum(o.state=='done' and o.outcome=='unreported' for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+        """Turns of a one-time wake that ended without `respond`, or that a restart cut off before they did anything."""
+        return sum(o.state=='done' and o.outcome=='unreported' or self._nothing_done(o) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+
+    @staticmethod
+    def _nothing_done(o):
+        """A restart cut this turn off before its first model call came back, so no tool can have run."""
+        return o.state=='interrupted' and o.error=='restart' and not o.api_calls
 
     def retry_unanswered(self,w):
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
