@@ -59,6 +59,8 @@ Results include a `cache` line. Choose intervals it marks warm, respecting floor
   - Bounds: at least 5 minutes AND the configured owner floor; at most 4 hours / 24 fires.
   - It ends on notify=true or after three consecutive no_change outcomes. Prefer a watcher when possible.
 
+When the owner starts a new conversation in a one-to-one messaging chat (`/new`, or a reset by Hermes), one-time and recurring reminders move along and watchers stop. You are told once how many moved: pass it on in one short line. A moved reminder shows its title and the date it was set, because you can't see the talk it came from any more. So give each reminder a title and a note that make sense on their own.
+
 Messaging-gateway conversations are supported: DMs by default, plus groups and topics when allowed. In an ungranted Telegram group or topic, tell the owner to type `/pulse allow here` in that chat. Hermes must list their Telegram ID in `group_allow_admin_from`. Never try to grant access yourself or edit configuration. In a granted chat, people Hermes admits can ask you to arm wakes and watchers. With the group admin list set, Hermes limits `/pulse` commands to group admins unless the operator allows `pulse` for users.
 
 The owner can use `/pulse fallback here` in a same-platform one-to-one messaging chat or a Telegram group or topic granted with `/pulse allow here`. HeartBeat posts the reply or notice when the owner next writes there, subject to that chat's quiet hours and daily message limit. `/pulse fallback off here` clears the current fallback.

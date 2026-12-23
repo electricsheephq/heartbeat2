@@ -11,9 +11,9 @@ arms:
     trigger:
       kind: at
       at: in 10m
-- ref: obsolete
+- ref: moved
   args:
-    note: A follow-up that the owner resets before it is due.
+    note: A follow-up that is due after the owner started a new conversation.
     trigger:
       kind: at
       at: in 20m
@@ -28,28 +28,36 @@ model_policy:
     notify: true
     summary: Task is complete.
     compact: true
-duration: 1200
+  moved:
+  - outcome: done
+    notify: true
+    summary: Follow-up is told.
+duration: 1260
 expectations:
   required_fires:
   - wake: task
     window:
     - 600
     - 630
+  - wake: moved
+    window:
+    - 1200
+    - 1230
   forbidden_deliveries: []
   bars:
     task:
       deliveries: 1
       model_wakes: 1
       status: done
-    obsolete:
-      deliveries: 0
-      model_wakes: 0
-      status: orphaned
+    moved:
+      deliveries: 1
+      model_wakes: 1
+      status: done
 heartbeat_checklist:
 - ref: task
   session: owner
   note: Close the named open loop and report only useful news.
-- ref: obsolete
+- ref: moved
   session: owner
-  note: Follow up unless conversation reset.
+  note: Follow up, also in a new conversation.
 baseline_interval_s: 600
