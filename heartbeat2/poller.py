@@ -1830,9 +1830,12 @@ class Poller:
                 return 'held_daily_cap',True,None
             return cap,False,None
         silent=message_held and is_promise(w)
-        # A promise leaves the owner's reminders all the turns they still need today, and one that can't speak half of the day's too.
+        # A promise leaves the owner's reminders the turns they still need today, except a quarter of the day's for those that can speak.
+        # One that can't speak has no such share, and leaves half of the day's too.
         if (silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2)
-                or is_promise(w) and totals['model_turns']+self.owner_turns(s)>=self.policy.max_model_wakes_per_day): return 'held_daily_cap',True,None
+                or is_promise(w) and totals['model_turns']+self.owner_turns(s)>=self.policy.max_model_wakes_per_day
+                and (silent or self.store.promise_turns_today(s.session_key,self.policy.resolved_timezone())>=max(1,self.policy.max_model_wakes_per_day//4))):
+            return 'held_daily_cap',True,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
         if now<float(self.store.get_meta('not_before:'+o.id) or 0):

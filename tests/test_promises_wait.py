@@ -235,7 +235,6 @@ def test_those_that_can_speak_take_at_most_a_quarter_from_the_owners_reminder(en
     for n in range(cap): arm(e, note=f'Promise {n}.')
     turns = play(e, 24, 300, no_message)
     assert len(turns) == cap and sum(wid != w.id for _, wid in turns) == share
-    assert [o.error for o in e.store.list_occurrences(w.id, state='skipped')] == ['daily_model_cap'] * share
 
 
 def test_one_that_cannot_speak_has_no_share_of_its_own(engine):

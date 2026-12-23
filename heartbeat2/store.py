@@ -732,6 +732,14 @@ class Store:
                     totals['delivered'] += posts['count']
         return totals
 
+    def promise_turns_today(self, key, timezone):
+        """The turns that the agent's own one-time wakes had in this chat today."""
+        from .policy import is_promise
+        with self._lock:
+            rows = self.connection.execute(f"SELECT w.*, l.model_turns AS turns FROM ledger l JOIN wakes w ON w.id=l.wake_id WHERE l.day=? AND w.session_key=? "
+                                           f"AND {self._host_filter('w.session_key')}", (local_day(self.clock.now(), timezone), key)).fetchall()
+        return sum(row['turns'] for row in rows if is_promise(_record(Wake, row)))
+
     def add_fallback_message(self, key, timezone):
         """Charge one item to the destination on its first acknowledged part."""
         stamp = 'fallback_messages:' + key
