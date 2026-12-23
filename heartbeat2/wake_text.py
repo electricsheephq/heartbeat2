@@ -66,7 +66,8 @@ def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int |
         '- Say it now if it is urgent, if waiting would make it late or useless, if it belongs to what you are talking about, or if the talk is light and easy. '
         "One or two short lines, the point first, in the tone of the talk. Then stop: don't repeat or re-ask what you said before.",
         wait,
-        *([] if asked else ['- This is your own follow-up, not something they asked for now: when in doubt, let it wait, and drop it if it no longer matters.']),
+        *([] if asked else ['- This is your own follow-up, not something they asked for now: when in doubt, ' +
+                            ('end it.' if puts_left == 0 else 'let it wait, and drop it if it no longer matters.')]),
         'Then ' + respond]
 
 

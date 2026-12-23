@@ -64,6 +64,8 @@ def test_a_wake_that_cannot_be_put_off_again_is_said_or_ended(clock):
     text = render(clock, at_wake(clock, creator='agent', owner_requested=True), Session('s', last_human_at=clock.now() - 300), puts_left=0, put_off=3)
     assert "You can't put this off again: say it now in one line" in text and 'comes back by itself' not in text
     assert 'fire 4 of 4 · you put it off 3×' in text
+    own = render(clock, at_wake(clock, creator='agent'), Session('s', last_human_at=clock.now() - 300), puts_left=0, put_off=3)
+    assert 'when in doubt, end it.' in own and 'let it wait' not in own
 
 
 def test_roles_own_time_and_watchers_never_take_the_thread_over(clock):
