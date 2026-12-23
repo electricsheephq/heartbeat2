@@ -60,9 +60,10 @@ def one_shot(wake):
 
 
 def is_promise(wake):
-    """The agent's own one-time wake: a limit postpones it and never ends it. Muted or at the message limit it works silently
-    and its result is held; at a turn or cost limit, or while the chat sleeps, it waits. Quiet hours hold it as before."""
-    return one_shot(wake) and wake.creator == 'agent' and not owner_class(wake) and not wake.trigger_json.get('builtin')
+    """The agent's own one-time wake, or one of the owner's that the agent changed by itself: a limit postpones it and never
+    ends it. Muted or at the message limit it works silently and its result is held; at a turn or cost limit, or while the chat
+    sleeps, it waits. Quiet hours hold it as before."""
+    return one_shot(wake) and not owner_class(wake) and not wake.trigger_json.get('builtin')
 
 
 def is_keep_warm(wake):
