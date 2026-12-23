@@ -16,6 +16,7 @@ TOOL_HINT = 'Ask the owner to type /pulse allow here in this chat.'
 GROUP_ONLY = 'Use this in the group or topic you want to allow.'
 PRIVATE_CHAT_ONLY = 'Private marking works in a Telegram group or topic, or in a messaging DM.'
 OWNER_ONLY = 'Only the owner can allow HeartBeat here.'
+NOT_CHECKED = "I couldn't check who sent this, so nothing changed. If I'm in the middle of a reply, send it again once I'm done."
 ADMIN_LIST_HINT = OWNER_ONLY + " In Hermes, add the owner's Telegram id to group_allow_admin_from."
 UNKNOWN_THREAD = 'none-observed'
 PRIVATE_ACTIONS = {'private', 'private alone', 'private off'}
@@ -177,7 +178,9 @@ def authorize(action, proof, live_source, env):
     dm = chat_type == 'dm' and action in DM_ACTIONS
     if not dm and (platform != 'telegram' or chat_type not in TELEGRAM_GROUP_TYPES):
         return (PRIVATE_CHAT_ONLY if action in PRIVATE_ACTIONS else GROUP_ONLY), None
-    if proof is None or proof.action != action:
+    if proof is None:  # Hermes skips pre_gateway_dispatch for a command sent during the owner's own turn
+        return NOT_CHECKED, None
+    if proof.action != action:
         return OWNER_ONLY, None
     source = proof.source
     # Defense in depth for sources that might carry an event-level flag.

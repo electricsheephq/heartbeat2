@@ -17,6 +17,7 @@ from test_engine import engine
 
 OFF = 'HeartBeat is off in this chat. The owner can allow it here with /pulse allow here.'
 OWNER = 'Only the owner can allow HeartBeat here.'
+UNSEEN = "I couldn't check who sent this, so nothing changed. If I'm in the middle of a reply, send it again once I'm done."
 GROUP = 'Use this in the group or topic you want to allow.'
 CHAT = '-10001234'
 
@@ -119,19 +120,19 @@ def rig(engine, monkeypatch):
     ({'sender':''}, OWNER),
     ({'sender':'62','actor':'63'}, OWNER),
     ({'bot':True}, OWNER),
-    ({'internal':True}, OWNER),
-    ({'ingress':False}, OWNER),
-    ({'use_rewrite':False}, OWNER),
-    ({'control':False}, OWNER),
-    ({'kind':'text'}, OWNER),
-    ({'other_task':True}, OWNER),
+    ({'internal':True}, UNSEEN),
+    ({'ingress':False}, UNSEEN),
+    ({'use_rewrite':False}, UNSEEN),
+    ({'control':False}, UNSEEN),
+    ({'kind':'text'}, UNSEEN),
+    ({'other_task':True}, UNSEEN),
     ({'mid':'not-a-message-id'}, OWNER),
     ({'chat_type':'dm'}, GROUP),
     ({'platform':'desktop','chat_type':'dm'}, GROUP),
     ({'platform':'discord'}, GROUP),
     ({'raw':'/pulse@otherbot allow here'}, ''),
-    ({'raw':'ordinary text'}, OWNER),
-    ({'raw':'/pulse@ownbot allow here','text':'/other allow here'}, OWNER),
+    ({'raw':'ordinary text'}, UNSEEN),
+    ({'raw':'/pulse@ownbot allow here','text':'/other allow here'}, UNSEEN),
     ({'source_values':{'thread_id':'12'}}, OWNER),
     ({'source_values':{'message_id':'999'}}, OWNER),
     ({'live_source_values':{'chat_id':'different'}}, OWNER),
