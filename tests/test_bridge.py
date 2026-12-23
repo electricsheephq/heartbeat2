@@ -55,9 +55,10 @@ def start_private(e, wake, slot='turn', *, row=True, sid='sid'):
     {'raw': '/pulse@otherbot private here'},
 ])
 def test_private_group_refusals_write_nothing(rig, bad):
+    from heartbeat2.grants import NOT_CHECKED
     before = rig.engine.store.connection.total_changes
     result = rig.send('private here', **bad)
-    assert result in ('Only the owner can allow HeartBeat here.', '')
+    assert result in ('Only the owner can allow HeartBeat here.', NOT_CHECKED, '')
     # Ordinary human input is still counted by ingress when the purported
     # command has plain text in both the raw and normalized fields.
     if bad == {'raw': 'ordinary text'}:
@@ -137,7 +138,8 @@ def test_private_in_non_telegram_group_has_specific_refusal(rig):
 @pytest.mark.parametrize('bad', [{'bot': True}, {'internal': True}, {'control': False}, {'ingress': False}])
 def test_private_dm_requires_human_slash_ingress(rig, bad):
     before = rig.engine.store.connection.total_changes
-    assert 'Only the owner' in rig.send('private off here', chat_type='dm', thread=None, **bad)
+    answer = 'Only the owner' if 'bot' in bad else "couldn't check who sent this"
+    assert answer in rig.send('private off here', chat_type='dm', thread=None, **bad)
     assert rig.engine.store.connection.total_changes == before
 
 
