@@ -25,7 +25,7 @@ from .grants import armed_thread, destination_changed, dm_only_refuses, grant_sc
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, is_promise, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
-                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call)
+                    OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
 from . import delivery, fallback, governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
 
@@ -1268,8 +1268,17 @@ class Poller:
                 or any(o.state in {'pending','claimed'} for o in self.store.list_occurrences(w.id))): return
         from .wake_text import escape_text
         when=datetime.fromtimestamp(self.due_at(w),zone(self.policy.resolved_timezone()))
-        self.notice(w.session_key,f'A one-time wake of yours ({w.id}: "{escape_text(" ".join((w.title or w.note).split())[:120])}", due {when:%a %d %b %H:%M}) '
-                    'expired while it waited for its turn, and will not run. Tell the owner if it still matters.')
+        whose="A one-time reminder of the owner's that you changed" if w.creator=='user' else 'A one-time wake of yours'
+        text=(f'{whose} ({w.id}: "{escape_text(" ".join((w.title or w.note).split())[:120])}", due {when:%a %d %b %H:%M}) '
+              'expired while it waited for its turn, and will not run. Tell the owner if it still matters.')
+        # The first ten by name, and one line with the count of the rest: the list of notices is short, and others need it too.
+        more=' more one-time wake(s) of yours expired while they waited, and will not run; pulse list shows them.'
+        waiting=json.loads(self.store.get_meta('notice:'+w.session_key) or '[]')
+        if sum('expired while it waited for its turn' in line for line in waiting)>=10:
+            rest=[line for line in waiting if line.endswith(more)]
+            self.store.set_meta('notice:'+w.session_key,json.dumps([line for line in waiting if line not in rest]))
+            text=str(1+sum(int(line.split()[0]) for line in rest))+more
+        self.notice(w.session_key,text)
 
     def due_at(self,w,o=None):
         """When a wake is due. A queued turn carries that time in its key: the wake itself then has no next time."""
@@ -2193,14 +2202,19 @@ class Poller:
                 return True
             if s.backend and cause in {'owner_interrupted','app_invalidation'}: provider=''
             error='provider_error:'+provider if provider else cause
-            if not s.cas_occurrence(o.wake_id,o.dedupe_key,o.state,'interrupted',attempt=o.attempt,error=error,force_silent=True): return False
+            # A promise that gave its answer while messages are held has done its work: only the end of its turn is missing.
+            kept=o.state=='started' and is_held_report(o) and is_promise(s.get_wake(o.wake_id))
+            if not (s.finish(o.wake_id,o.dedupe_key,attempt=o.attempt,force_silent=True) if kept else
+                    s.cas_occurrence(o.wake_id,o.dedupe_key,o.state,'interrupted',attempt=o.attempt,error=error,force_silent=True)): return False
             if provider and o.api_calls == 0:
                 self.refund_model_count(o)
             w=s.get_wake(o.wake_id)
-            counts=self.usage_counts(o)
-            s.cas_wake(w.id,w.status,expected_version=w.version,**{k:getattr(w,k)+v for k,v in counts.items()})
-            self.ledger(w,**counts)
-            self.terminal_one_shot(s.get_wake(w.id))
+            if kept: governor.finish(self,w,s.get_occurrence(o.wake_id,o.dedupe_key))
+            else:
+                counts=self.usage_counts(o)
+                s.cas_wake(w.id,w.status,expected_version=w.version,**{k:getattr(w,k)+v for k,v in counts.items()})
+                self.ledger(w,**counts)
+                self.terminal_one_shot(s.get_wake(w.id))
             if count_error or provider: governor.error(self,s.get_wake(w.id))
             self.end_max_fires(s.get_wake(w.id))
             health=json.loads(s.get_meta('provider_health') or '{}') if provider else {}

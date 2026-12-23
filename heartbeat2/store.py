@@ -253,6 +253,12 @@ def prompt_digest(text, attempt):
     return f'{attempt}:' + hashlib.sha256(text.strip().encode(errors='surrogatepass')).hexdigest()
 
 
+def is_held_report(o):
+    """An answer for the owner that a limit held back, and that no turn has passed on yet."""
+    return (o.held_reason.startswith('message_held:') and o.notify and not o.delivered and bool(o.summary.strip())
+            and o.outcome in HELD_REPORT_OUTCOMES)
+
+
 def read_wake_status(path, ids, *, timeout=.5):
     """Rows for Runtime.wake_status, one per wake and open occurrence. A connection of its own that can only read: a write
     under way doesn't hold it up, and a locked database raises after `timeout` seconds."""
@@ -525,9 +531,7 @@ class Store:
 
     def held_reports(self, session_key: str) -> list[Occurrence]:
         return sorted((o for o in self.list_occurrences(session_key=session_key, state='done')
-                       if o.held_reason.startswith('message_held:') and o.notify and not o.delivered
-                       and o.summary.strip() and o.outcome in HELD_REPORT_OUTCOMES
-                       and o.ended_at is not None), key=lambda o: o.ended_at)
+                       if is_held_report(o) and o.ended_at is not None), key=lambda o: o.ended_at)
 
     def owner_budget(self, wake_id: str) -> int | None:
         """The role budget the owner set with /pulse budget: the agent may go under it, never over it unasked."""
