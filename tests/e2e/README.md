@@ -16,6 +16,7 @@ Use a separate read-only checkout for each exact Hermes commit:
 | v1.0.2 | `750c82d8c6ea29fe0d431cd71d4baef86692eb64` |
 | v1.0.7 | `364f6582025d4c9c85690e1030924699f175b02d` |
 | v1.0.8 | `a6a705983d77be85fa50121eb5f7768f4f6c321d` |
+| v1.1.0 | `064c0c9df2d1df27a813b5978bcd11fd757dcb2d` |
 | main | `04eb00cef7d9ac2730ed5fd9039a6f3287eb49ca` |
 
 From the plugin worktree, with `HERMES_PIN` pointing to that checkout:
