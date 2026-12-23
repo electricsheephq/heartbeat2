@@ -394,21 +394,24 @@ def test_owner_reply_clears_mute(make_rig):
     rig.assert_tools_ok()
 
 
-def test_new_session_orphans_wake(make_rig):
+def test_new_session_carries_wake_over(make_rig):
+    """A reminder due after /new arrives once in the new conversation, which says once that it moved (#417)."""
     rig = make_rig()
-    wid = rig.arm(delay="20s")
+    wid = rig.arm()
     old_sid = rig.session()["current_session_id"]
     rig.owner("/new")
-    rig.wait(lambda: any(w["status"] == "orphaned" for w in rig.rows("wakes")), "wake orphaned", 20)
-    assert rig.session()["current_session_id"] != old_sid
+    rig.wait(lambda: rig.session()["current_session_id"] != old_sid, "new conversation", 20)
+    wake = next(w for w in rig.rows("wakes") if w["id"] == wid)
+    assert (wake["status"], wake["armed_session_id"]) == ("active", rig.session()["current_session_id"]), wake
     from tests.fakes.fake_llm_provider import Text
+
+    phrase = "1 reminder from the previous conversation moved to this one"
 
     def notice(record):
         users = [m for m in record["body"]["messages"] if m["role"] == "user"]
         # Scripted model surfaces the notice supplied by the plugin, no invented notice.
         content = str(users[-1]["content"])
-        phrase = "Wakes from the old conversation were orphaned after /new."
-        assert phrase in content, content
+        assert phrase in content and "were orphaned after /new" not in content, content
         return Text(phrase)
 
     from tests.e2e.core.history._helpers import Script
@@ -416,13 +419,14 @@ def test_new_session_orphans_wake(make_rig):
     script = Script()
     script.actions = [notice]
     rig.llm._responder = script
-    rig.owner("hello again [in:new-session]", "Wakes from the old conversation were orphaned after /new.")
-    script.raise_errors("orphan notice")
+    rig.owner("hello again [in:new-session]", phrase)
+    script.raise_errors("moved notice")
     rig.llm._responder = rig.director
-    rig.tick_barrier(seconds=25)
-    assert len(rig.director.wake_starts) == 0
-    assert rig.wake_openers() == [], "orphaned wake reached the model"
-    assert sum("Wakes from the old conversation were orphaned after /new." in t for t in rig.texts()) == 1
+    row = rig.settled(wid)
+    rig.tick_barrier()
+    assert row["delivered"] == 1 and len(rig.wake_openers()) == 1, row
+    assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 1
+    assert sum(phrase in t for t in rig.texts()) == 1
 
 
 def test_api_error_watcher_no_self_loop(make_rig):

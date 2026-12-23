@@ -98,6 +98,13 @@ def escape_text(text: str) -> str:
     return html.escape(re.sub(r"⟦pulse\b", "[pulse", text), quote=False)
 
 
+def moved_line(wake: Wake, timezone) -> str:
+    """For a reminder that went along to a new conversation: the talk its note may lean on isn't there any more (#417)."""
+    name = escape_text(' '.join((wake.title or wake.note).split())[:80])
+    return (f'Set on {datetime.fromtimestamp(wake.created_at, zone(timezone)):%a %d %b %H:%M} in an earlier conversation of this chat: "{name}". '
+            "If your note leans on that talk, tell the owner what it was about by this title and date; don't guess the rest.")
+
+
 def offers_stop_hint(wake: Wake, session: Session, *, stop_hint: str = 'once',
                      stop_hint_shown: bool | None = None,
                      stop_hint_chat_shown: bool | None = None, message_held: str = '') -> bool:
@@ -123,7 +130,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                 held_by: str = "", message_held: str = "", cache_line: str = "", marker_tag: str | None = None,
                 desk: str = "", handoffs: str = "", held_reports: str = "", late_window_s: float | None = None,
                 downtime_s: float | None = None, stop_hint: str = 'once', stop_hint_shown: bool | None = None,
-                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, first_due: float | None = None, puts_left: int | None = None) -> str:
+                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, first_due: float | None = None, puts_left: int | None = None,
+                moved: bool = False) -> str:
     now = clock.now()
     local = datetime.fromtimestamp(now, zone(timezone))
     label = ("role" if wake.role else "check-in" if wake.kind == "owner_silent"
@@ -151,6 +159,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
            + (f"It was due {datetime.fromtimestamp(first_due, zone(timezone)):%a %d %b %H:%M}: if that makes it late, say so. " if first_due is not None else "")
            + "Check what is already done, and don't do it twice."] if unanswered else []),
         f"Why: {escape_text(why)}", f"Your note: {escape_text(wake.note)}",
+        *([moved_line(wake, timezone)] if moved else []),
     ]
     # The owner's own one-time reminder after downtime (#230): late, it says so; past the late window it reports the miss.
     # For a backend resend, the wait to start counts like downtime. Other holds keep their own label.

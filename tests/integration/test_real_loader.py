@@ -191,6 +191,21 @@ def test_a_reminder_asked_for_in_quiet_hours_through_real_hermes(tmp_path, monke
             clock.advance(20*60)
             engine.tick()
             assert len(calls) == 1 and tonight['wake']['id'] in calls[0]['content']
+            # /new before Hermes gets to it: the queued one runs in the new conversation, and the one still held moves along (#417).
+            manager.invoke_hook('on_session_reset',session_id='sid2',platform='telegram',reason='new_session',old_session_id='sid',new_session_id='sid2')
+            manager.invoke_hook('pre_llm_call',session_id='sid2',turn_id='wake',platform='telegram',user_message=calls[0]['content'])
+            assert json.loads(registry.dispatch('pulse',{'action':'respond','outcome':'done','notify':True,'summary':'Told.'},session_id='sid2'))['ok']
+            assert not any(manager.invoke_hook('transform_llm_output',session_id='sid2',turn_id='wake',response_text='Take the pills.'))
+            manager.invoke_hook('on_session_end',session_id='sid2',turn_id='wake',completed=True,failed=False,interrupted=False)
+            assert engine.store.get_wake(tonight['wake']['id']).status == 'done'
+            manager.invoke_hook('pre_gateway_dispatch',event=NS(internal=False,message_id='hello',text='Hello',
+                source=NS(platform=NS(value='telegram'),chat_type='dm',chat_id='night',message_id='hello',is_bot=False)))
+            said = str(manager.invoke_hook('pre_llm_call',session_id='sid2',turn_id='hello',platform='telegram',user_message='Hello'))
+            assert '1 reminder from the previous conversation moved to this one' in said, said
+            manager.invoke_hook('on_session_end',session_id='sid2',turn_id='hello',completed=True)
+            clock.advance(9*3600)  # 08:20
+            engine.tick(); engine.tick()
+            assert len(calls) == 2 and 'in an earlier conversation of this chat' in calls[1]['content']
         finally:
             reset_current_session_key(session_token)
             clear_session_vars(bound)

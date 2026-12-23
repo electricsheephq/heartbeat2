@@ -157,7 +157,7 @@ def test_I3_coalesce_and_missed_one_shot(engine):
     assert len(e.ctx.calls) == 1
 
 
-def test_I4_compaction_tip_and_new_orphans(engine):
+def test_I4_compaction_tip_and_new_cuts_off_the_running_turn(engine):
     e = engine
     w = arm(e)
     e.compression_tip = lambda sid: 'compressed'
@@ -165,7 +165,7 @@ def test_I4_compaction_tip_and_new_orphans(engine):
     start(e, sid='compressed')
     assert e.store.get_wake(w.id).armed_session_id == 'compressed'
     e.intake.on_session_reset(old_session_id='compressed', new_session_id='new', platform='telegram')
-    assert e.store.get_wake(w.id).status == 'orphaned'
+    assert (e.store.get_wake(w.id).status, e.store.get_wake(w.id).status_reason) == ('failed', 'interrupted:session_reset')
     assert e.intake.transform_llm_output(response_text='stale', session_id='compressed') == '[SILENT]'
 
 

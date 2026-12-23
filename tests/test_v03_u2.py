@@ -125,7 +125,7 @@ def test_role_lifetime_and_explicit_expiry(engine):
 def test_role_survives_session_change(engine, switch):
     e = engine
     role = arm(e, 'self', role=True, expires_at=None)
-    other = arm(e, 'every')
+    other = arm(e, 'every', next_due_at=e.clock.now()+3600)
     if switch == 'reset':
         e.intake.on_session_reset(old_session_id='sid', new_session_id='new')
     else:
@@ -134,7 +134,7 @@ def test_role_survives_session_change(engine, switch):
         session(e, current_session_id='new')
     assert e.store.get_wake(role.id).armed_session_id == 'new'
     assert e.store.get_wake(role.id).status == 'active'
-    assert e.store.get_wake(other.id).status == 'orphaned'
+    assert (e.store.get_wake(other.id).status, e.store.get_wake(other.id).armed_session_id) == ('active', 'new')
     e.tick()
     start(e, sid='new')
     assert e.intake.flights['new'].wake_id == role.id

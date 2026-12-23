@@ -135,10 +135,10 @@ def test_wake_text_and_tool_agree_on_what_can_be_put_off(engine):
     start(engine); refused_out_loud(respond(engine, next_check='10m'))
 
 
-def test_a_new_conversation_stops_a_put_off_wake_like_any_other_and_resume_brings_it_back(engine):
+def test_a_put_off_wake_goes_along_to_a_new_conversation(engine):
     w = arm(engine, owner_requested=True); fire(engine, w, next_check='30m')
     engine.clock.advance(60); owner_writes(engine, sid='brand-new')
-    got = engine.store.get_wake(w.id); assert (got.status, got.status_reason) == ('orphaned', 'session_switched')
+    got = engine.store.get_wake(w.id); assert (got.status, got.armed_session_id) == ('active', 'brand-new')
     assert got.owner_requested and got.next_due_at > engine.clock.now()
 
 

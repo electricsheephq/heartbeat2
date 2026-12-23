@@ -13,6 +13,8 @@ from heartbeat2.model import Wake
 @pytest.fixture(autouse=True)
 def temporary_hermes_home(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    # As in a group, or any chat its platform can't call one-to-one: there reminders don't move along (#417).
+    monkeypatch.setattr('heartbeat2.intake.is_direct_chat', lambda *a: False)
 
 
 def reset(e):

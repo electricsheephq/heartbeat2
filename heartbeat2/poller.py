@@ -40,7 +40,7 @@ EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 # An owner's one-time wake whose turn never answered comes back this soon, and this often.
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
-CUT_OFF = {'restart': 'A restart', 'failed': 'An error'}  # a turn's end that nobody chose
+CUT_OFF = {'restart': 'A restart', 'failed': 'An error', 'session_reset': 'A new conversation', 'session_switched': 'A new conversation'}  # a turn's end that nobody chose
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -2080,7 +2080,7 @@ class Poller:
              max_messages=self.policy.max_messages_per_day,governor_hint=governor.hint(self,w),late_by_s=late,
              after_restart=not backend_reinject and bool(s.get_meta('recovered:'+o.id)),held_by=held_by,message_held=message_held,
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
-             backend_reinject=backend_reinject,
+             backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
              put_off=put_off,unanswered=self.times_unanswered(w),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
@@ -2106,12 +2106,14 @@ class Poller:
                 return
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
-            if ended and o.state=='interrupted' and o.error in CUT_OFF and not self._nothing_done(o) and not o.delivered and owner_class(w) and not self.store.backend:
+            # At /new the agent hears of its own cut-off wake too, since it used to hear of every wake that stopped there (#417).
+            told=not self._nothing_done(o) if owner_class(w) else o.error in {'session_reset','session_switched'}
+            if ended and o.state=='interrupted' and o.error in CUT_OFF and told and not o.delivered and not self.store.backend:
                 if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
                     from .wake_text import escape_text
-                    self.notice(w.session_key,f'{CUT_OFF[o.error]} cut off a one-time wake ({w.id}) the owner asked for: '
+                    self.notice(w.session_key,f'{CUT_OFF[o.error]} cut off a one-time wake ({w.id}){" the owner asked for" if owner_class(w) else ""}: '
                                 f'"{escape_text(" ".join(w.note.split())[:120])}". Its reply may not have been sent, and it will not '
-                                'run again: check what is already done, and tell the owner.')
+                                'run again: check what is already done, and tell the owner'+('.' if owner_class(w) else ' if it still matters.'))
             if (ended and self.store.backend and (owner_class(w) or w.urgent)
                     and (o.state=='dead' or o.state=='interrupted' and o.error!='app_invalidation')):
                 data={'id':'failed:'+o.id,'attempts':0}
