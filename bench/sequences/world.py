@@ -42,6 +42,7 @@ class Chat:
         self.moving = set()  # the wakes that go along to the new conversation, until it is told
         self.lost = self.left = False  # Hermes lost a prompt; the chat went to another conversation, and HeartBeat has not seen it yet
         self.unreported = False  # the last change of conversation was a /resume or a reset nobody told HeartBeat of
+        self.asked = -1e9    # when Hermes asked whether to carry out /new
         self.hushed = False  # HeartBeat was off here meanwhile: the new conversation may hear of the moves later, or never
         self.home = self.sid # the conversation HeartBeat knows this chat to be in
         self.visited = False # a reminder's turn has run elsewhere since, and only that reminder went along
@@ -81,6 +82,7 @@ class World:
         self.route = {'provider': 'x', 'base_url': 'https://api.example', 'api_mode': 'codex_app_server' if plan.get('own_tools') else 'chat_completions'}
         self.settings = {'quiet_hours': plan.get('quiet', ''), 'timezone': plan.get('zone', 'UTC')}
         self.oracle = Oracle(self, self.settings['quiet_hours'], self.settings['timezone'])
+        self.says_where = bool(plan.get('seed', 1) % 5)  # Hermes tells HeartBeat which conversation a chat is in
         self.chats = {f'c{n}': Chat(f'c{n}') for n in range(plan.get('chats', 1))}
         self.locked = self.estop = self.provider_bad = False
         self.provider, self.lock_end = None, 0.0
@@ -481,14 +483,16 @@ class World:
         """Hermes shows HeartBeat every message of the owner before anything else, /stop and /new too."""
         with self.inside(self.front, chat) as engine:
             source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), chat_type='dm', chat_id=chat.name, message_id=mid, is_bot=False)
-            engine.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=mid, text=text))
+            gateway = SimpleNamespace(session_store=SimpleNamespace(peek_session_id=lambda key: next((c.sid for c in self.chats.values() if c.key == key), None)))
+            engine.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=mid, text=text), gateway=gateway if self.says_where else None)
 
-    def command(self, chat, text):
+    def command(self, chat, text, confirms=False):
         """/stop or /new: a message of the owner, and then the end of the turn that runs. True: it ran, and Hermes still does.
         A turn that /new broke off no longer runs for Hermes, even while it takes long to end: a later /stop finds nothing and reports nothing."""
-        self.turns += 1
-        self.oracle.owner_wrote(chat, self.now)
-        self.hear(chat, f'm{self.turns}', text)
+        if not confirms:  # A tap on Hermes's question is no message.
+            self.turns += 1
+            self.oracle.owner_wrote(chat, self.now)
+            self.hear(chat, f'm{self.turns}', text)
         turn = chat.turn if chat.turn and not chat.turn.stale else None
         if turn:
             turn.script, turn.named = {**turn.script, 'end': text[1:]}, True
@@ -624,14 +628,23 @@ class World:
             if process: process.engine.policy = Policy.from_settings(self.settings, clock=self.clock)
         self.soon()
 
-    def do_new(self, chat='c0', hang=0, begun='', compact=''):
+    def do_ask_new(self, chat='c0'):
+        """/new in an idle chat: Hermes asks first, and waits five minutes for the answer, which may never come."""
+        chat = self.chats[chat]
+        if self.down or chat.busy: return
+        self.turns += 1
+        self.oracle.owner_wrote(chat, self.now)
+        self.hear(chat, f'm{self.turns}', '/new'); chat.asked = self.clock.passed; self.log('ask new', chat=chat.name); self.soon()
+
+    def do_new(self, chat='c0', hang=0, begun='', compact='', confirms=False):
         """/new. Hermes stops the turn that runs, drops what waits in its queue, and only then reports the new conversation.
         hang: the turn takes that long to end. begun: Hermes had already begun with the first prompt of the queue, in the
         old conversation; HeartBeat sees that turn after the reset, and before or after it the old conversation was compacted."""
         chat = self.chats[chat]
         if self.down: return
         self.oracle.leaves(chat, '/new')
-        if self.command(chat, '/new'):
+        confirms, chat.asked = confirms and self.clock.passed - chat.asked <= 300, -1e9
+        if self.command(chat, '/new', confirms):
             chat.turn.stale, chat.turn.broken_off, chat.turn.heard = True, self.now, not self.locked_out
             if hang: chat.turn.ends = self.clock.passed + hang
             else: self.finish(chat)
