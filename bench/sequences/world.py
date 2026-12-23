@@ -196,9 +196,15 @@ class World:
                 if self.gap > TICK_S: self.idle_ticks(engine)
                 engine.tick()
                 process.ticked = True
-        busy = bool(alive) and self.oracle.ticked(self.now) or len(self.injections) != before
+        busy = bool(alive) and self.oracle.ticked(self.now) and self.can_send() or len(self.injections) != before
         self.gap = TICK_S if busy else self.skip()
         self.next_tick = self.clock.passed + self.gap
+
+    def can_send(self):
+        """Whether HeartBeat still has a wake that is due; if not, no tick will bring one, and the time can be skipped."""
+        return bool(self.front.engine.store.connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM occurrences WHERE state IN ('pending','claimed')) OR EXISTS(SELECT 1 FROM wakes WHERE status='active' AND next_due_at<=?)",
+            (self.now,)).fetchone()[0]) if self.front else False
 
     def idle_ticks(self, engine):
         """The scheduler ran all through a skipped stretch: leave the marks its idle ticks would have left."""
@@ -302,7 +308,7 @@ class World:
             self.log('respond', turn=turn.id, **answer, ok=result.get('ok', False), later='later' in result, error=result.get('error', ''))
             if not result.get('ok'): continue
             turn.answer, turn.put_off, turn.summary = answer, None, args['summary']
-            if 'later' in result: turn.put_off = min(max(answer['next_check'], 300), DAY_S)
+            if 'later' in result and turn.reminder: turn.put_off = self.oracle.promised(turn.reminder, self.now, min(max(answer['next_check'], 300), DAY_S), result['later'])
 
     def finish(self, chat):
         turn = chat.turn
@@ -377,7 +383,7 @@ class World:
         result = turn.process.engine.tool.handle(args, session_id=chat.sid)
         self.asking = None
         self.log('tool', turn=turn.id, ask=ask, ok=result.get('ok', False), error=result.get('error', ''), detail=result.get('detail', ''))
-        if not result.get('ok'): return
+        if not result.get('ok'): return self.oracle.refused(f'the tool\'s {what}', result.get('error', ''))
         if what == 'arm':
             if not result['armed'] or not result['wake']['owner_requested']: return
             self.oracle.armed(ask['ref'], result['wake']['id'], chat, self.now, self.now + ask['in'], on_reply=ask.get('on_reply', False),
@@ -431,12 +437,12 @@ class World:
         self.asking = None
         self.log('cmd', chat=chat.name, text=text, ref=ref, out=out)
         self.soon()
-        if out.startswith('Error'): return
+        if out.startswith('Error'): return self.oracle.refused(f'/pulse {word}', out)
         now = self.now
         if word in ('off', 'on'): chat.off = word == 'off'
         elif word == 'quiet':
             chat.quiet = ('default', '') if rest == 'default' else ('until', now + float(rest[4:-1])) if rest.startswith('for ') else ('range', '' if rest == 'off' else rest)
-        elif word == 'status': pass
+        elif word == 'status': self.oracle.listed(now, self.listing())
         else:
             if word == 'resume': self.back(chat)
             for x in [r] if r else self.of(chat):
@@ -455,7 +461,7 @@ class World:
         self.asking = None
         self.log('cmd', chat=chat.name, text='add', ref=ref, out=out)
         self.soon()
-        if out.startswith('Error'): return
+        if out.startswith('Error'): return self.oracle.refused('/pulse add', out)
         wid = next(word for word in out.replace('(', ' ').split() if word.startswith('w_'))
         self.oracle.armed(ref, wid, chat, self.now, self.now + s, scripts=[dict(x) for x in turns], added=True)
 
@@ -531,6 +537,7 @@ class World:
         self.later(s, lambda: setattr(self, 'estop', False)); self.soon()
 
     def do_setting(self, quiet=None, zone=None):
+        self.oracle.quiet_changes(self.now)
         if quiet is not None: self.settings['quiet_hours'] = self.oracle.quiet = quiet
         if zone: self.settings['timezone'] = self.oracle.zone = zone
         for process in (self.process, self.second):
@@ -573,6 +580,8 @@ class World:
             return {w['id']: w for w in engine.tool.handle({'action': 'list'}, session_id=chat.sid).get('wakes', ())}
         return {}
 
+    def listing(self): return {wid: w for chat in self.chats.values() for wid, w in self.listed(chat).items()}
+
     def recheck(self):
         """A process died before it could answer: look up what became of the request, as the owner or the agent would."""
         for entry in list(self.uncertain):
@@ -603,15 +612,15 @@ class World:
         for _, action in self.timers: action()
         self.timers = []
         if self.boot_at is not None: self.run(max(0, self.boot_at - self.clock.passed) + TICK_S)
+        self.oracle.listed(self.now, self.listing())
         for chat in self.chats.values(): self.do_write(chat=chat.name)
         self.run(DAY_S)
+        self.oracle.listed(self.now, self.listing())
         ahead = max((r.due.at - self.now for r in self.oracle.reminders.values() if not r.due.closed and not r.stopped), default=0)
         if 0 < ahead < 60 * DAY_S: self.run(ahead + DAY_S)
         for chat in self.chats.values(): self.do_write(chat=chat.name)  # Whatever the owner is still to be told comes with this.
         self.run(60)
-        times = {}
-        for chat in self.chats.values(): times.update({wid: w['next_due_at'] for wid, w in self.listed(chat).items()})
-        self.oracle.settle(self.now, self.shown, lambda r: times.get(r.wid))
+        self.oracle.settle(self.now, self.shown)
         return self.oracle.broken
 
     def shown(self, r):
