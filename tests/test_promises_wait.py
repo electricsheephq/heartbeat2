@@ -237,6 +237,23 @@ def test_those_that_can_speak_take_at_most_a_quarter_from_the_owners_reminder(en
     assert len(turns) == cap and sum(wid != w.id for _, wid in turns) == share
 
 
+@pytest.mark.parametrize('others', [18, 20])
+def test_a_reminder_once_a_day_keeps_its_turn_when_other_work_used_most_of_them(engine, others):
+    """The share is only for a day that the owner's reminders fill by themselves."""
+    e = engine; limit(e, max_unanswered=99); e.clock.advance(-12 * 3600); w = owners(e, 'every', after=18 * 3600)
+    e.ledger(arm(e, 'every', note='Own work.', next_due_at=e.clock.now() + 9 * DAY), model_turns=others)
+    for n in range(8): arm(e, note=f'Promise {n}.')
+    turns = play(e, 24, 300, no_message)
+    assert [at for at, wid in turns if wid == w.id] == [18 * 60] and len(turns) == 24 - others
+
+
+def test_the_only_turn_of_a_day_is_for_the_owners_reminder(engine):
+    e = engine; limit(e, max_model_wakes_per_day=1); e.clock.advance(-12 * 3600); w = owners(e, 'every', after=18 * 3600)
+    waits = arm(e, expires_at=e.clock.now() + 40 * 3600)
+    assert play(e, 48, 300, no_message) == [(18 * 60, w.id), (42 * 60, w.id)]
+    assert status(e, waits) == 'expired' and 'Check the task.' in owner_writes(e)
+
+
 def test_one_that_cannot_speak_has_no_share_of_its_own(engine):
     e = engine; mute(e); w = owners(e, 'every', every=1800); arm(e)
     assert {wid for _, wid in play(e, 12, 300, no_message)} == {w.id}
