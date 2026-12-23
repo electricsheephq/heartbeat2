@@ -74,6 +74,7 @@ class Turn:
         self.heard = False  # and HeartBeat could record it
         self.named = False  # Hermes said that /stop ended it
         self.outran = self.slow = self.known = False  # known: its start hook has come back
+        self.reloaded = False  # the plugin was loaded again while it ran
         self.waiting = False  # for the first answer of the model
         self.worked = False   # it may have begun its work
         self.denied = False   # the chat refused its reply
@@ -615,6 +616,8 @@ class World:
         """The plugin is loaded again inside the running process."""
         process = self.process
         if process is None or self.locked: return
+        for chat in self.chats.values():
+            if chat.turn and chat.turn.process is process: chat.turn.reloaded = True
         with self.inside(process) as engine:
             engine.close(); engine.store.close()
             self.boot(process)
@@ -808,6 +811,12 @@ class World:
         for _ in range(len(self.promises.all) // 5):  # One turn is given five held results at most.
             for chat in self.chats.values(): self.do_write(chat=chat.name); self.run(60)
         self.oracle.settle(self.now, self.shown)
+        for _ in range(2):  # What ended after the owner's last turn is told in their next one; in a chat that is off, once it is on again.
+            chats = {p.chat for p in self.promises.all.values() if self.promises.untold(p, self.shown(p)[2])}
+            for chat in chats:
+                if chat.off: self.do_cmd('on', chat=chat.name)
+                self.do_write(chat=chat.name)
+            if chats: self.run(60)
         self.promises.settle(lambda p: self.shown(p)[2])
         return self.oracle.broken
 
