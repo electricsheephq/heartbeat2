@@ -9,7 +9,7 @@ import sys
 import pytest
 
 from bench.sequences import host, oracle, plan, run
-from bench.sequences.world import play
+from bench.sequences.world import play, World
 from heartbeat2 import commands, delivery, poller, store, tool, wake_text
 from heartbeat2.intake import Intake
 from heartbeat2.model import Wake
@@ -386,7 +386,8 @@ def test_a_second_process_finds_a_turn_a_restart_cut_off_under_a_lock(tmp_path, 
 def test_a_cancel_ends_a_reminder_whose_failure_a_lock_kept_from_being_recorded(tmp_path):
     steps = with_turn(end='fail')[:1] + [['wait', {'s': 605}], ['lock', {'s': 30}], ['wait', {'s': 60}], ['cmd', {'text': 'cancel $', 'ref': 'r1'}], ['wait', {'s': 40000}]]
     assert broken(steps, tmp_path / 'cancelled') == []
-    assert broken(steps[:4] + steps[5:], tmp_path / 'not') == [('lost', '')]
+    (rule, known), = broken(steps[:4] + steps[5:], tmp_path / 'not')
+    assert rule == 'lost' and known.startswith('the database was locked when its turn was cut off')
 
 
 def test_new_throws_away_what_a_turn_of_the_old_conversation_still_writes(tmp_path):
@@ -458,3 +459,60 @@ def test_a_new_confirmed_late_moves_only_its_own_chat(tmp_path, monkeypatch):
     was = World.__init__
     monkeypatch.setattr(World, '__init__', lambda self, *a, **k: (was(self, *a, **k), setattr(self, 'says_where', False))[0])
     assert 'told' in {b.rule for b in play({'chats': 2, 'steps': steps}, tmp_path / 'before').oracle.broken}
+
+
+def test_hermes_can_die_at_any_commit_around_new(tmp_path):
+    for second in ([], [['second', {'s': 60}]]):
+        for commits in range(1, 25):
+            steps = [['write', {'asks': [ARM]}], ['wait', {'s': 30}], *second, ['die', {'commits': commits}], ['new', {}], ['write', {}], ['wait', {'s': 2000}]]
+            assert [b for b in run.attempt({'steps': steps}, tmp_path)[0] if not b['known']] == [], (second, commits)
+
+
+def test_a_process_dies_only_once_and_leaves_the_other_one_alone(tmp_path):
+    with World(tmp_path, {'steps': []}) as world:
+        world.play([['second', {'s': 60}]])
+        first, second = world.process, world.second
+        world.died(first); world.died(first)
+        assert world.second is second and second.alive and world.process is None
+
+
+def test_a_sequence_that_breaks_the_test_itself_leaves_no_process_behind(tmp_path):
+    with pytest.raises(RuntimeError), World(tmp_path, {'steps': []}) as world:
+        world.play([['second', {'s': 60}], ['wait', {'s': 30}]])
+        world.process, world.second = world.second, None  # Lost sight of, with the poller lock in its hands.
+        raise RuntimeError
+    assert run.attempt({'steps': [['write', {'asks': [ARM]}], ['wait', {'s': 2000}]]}, tmp_path)[0] == [] and world.processes
+
+
+REFUSED = {**ARM, 'in': 1251, 'turns': [{'dur': 1, 'refused': True}]}
+PUT_OFF_A_DAY = {'answer': [{'outcome': 'progress', 'notify': False, 'next_check': 63000}], 'early': True, 'dur': 60}
+SMALL = {  # Shortest forms of what a million found: the steps, and the name of the limit, or '' where the test itself was wrong.
+    'a message just before a refused reply': ([['write', {'asks': [REFUSED]}], ['wait', {'s': 1252}], ['new', {}], ['wait', {'s': 400}]], ''),
+    'the list just after a process died': ([['write', {'asks': [{**ARM, 'turns': [PUT_OFF_A_DAY]}]}], ['wait', {'s': 590}], ['second', {'s': 1800}], ['wait', {'s': 5}], ['kill', {}], ['wait', {'s': 25}]], ''),
+    'both processes die': ([['write', {'asks': [{**ARM, 'turns': [{'slow': True}]}]}], ['wait', {'s': 598}], ['second', {'s': 7}], ['wait', {'s': 6}], ['kill', {'down': 600}]], ''),
+    'a prompt lost after /new': ([['add', {'ref': 'r0', 's': 11767}], ['wait', {'s': 4777}], ['write', {'asks': [{**ARM, 'ref': 'r3', 'in': 6984}]}], ['wait', {'s': 6390}], ['inject', {'mode': 'raise', 's': 1}], ['wait', {'s': 60}],
+                                   ['inject', {'mode': 'lose', 's': 1}], ['wait', {'s': 453}], ['write', {'dur': 60}], ['wait', {'s': 47}], ['new', {'hang': 62}], ['wait', {'s': 22}], ['write', {}], ['wait', {'s': 283}]], ''),
+    'put off, and another one moved': ([['write', {'asks': [{**ARM, 'in': 4500}]}], ['wait', {'s': 15}], ['write', {'asks': [{**ARM, 'ref': 'r0', 'in': 3593, 'turns': [{**PUT_OFF, 'early': True}]}]}], ['wait', {'s': 3606}],
+                                        ['write', {'asks': [{'do': 'move', 'ref': 'r1', 'in': 1}], 'steer': True}], ['stop', {}]], ''),
+    'paused in the turn that is stopped': (with_turn(end='stop')[:1] + [['wait', {'s': 605}], ['write', {'asks': [{'do': 'pause', 'ref': 'r1', 'for': 60}], 'steer': True}], ['wait', {'s': 3000}]], ''),
+    'paused in that turn, and wanted sooner': (with_turn(end='stop')[:1] + [['wait', {'s': 605}], ['write', {'asks': [{'do': 'pause', 'ref': 'r1', 'for': 9000}], 'steer': True}], ['wait', {'s': 600}],
+                                                ['cmd', {'text': 'resume $', 'ref': 'r1'}], ['wait', {'s': 3000}]], ''),
+    'a stop nobody could record': (with_turn(slow=True)[:1] + [['wait', {'s': 610}], ['lock', {'s': 10}], ['stop', {}], ['wait', {'s': 3000}]], 'the database was locked when the turn that was stopped'),
+    'a /new nobody could record': (with_turn(slow=True)[:1] + [['wait', {'s': 610}], ['lock', {'s': 7}], ['new', {}], ['wait', {'s': 36000}]], 'the database was locked when its turn was cut off'),
+    'the clock set back before /resume': ([['write', {'asks': [{**ARM, 'ref': 'r2', 'in': 90000}]}], ['wait', {'s': 60}], ['new', {}], ['write', {'asks': [{**ARM, 'in': 90000}]}], ['wait', {'s': 60}], ['jump', {'s': -40000}], ['return', {}], ['return', {}], ['write', {}], ['wait', {'s': 60}]],
+                                          'the clock was set back to before the chat left'),
+}
+
+
+@pytest.mark.parametrize('name', SMALL)
+def test_what_a_million_found(tmp_path, name):
+    steps, known = SMALL[name]
+    seen = broken(steps, tmp_path)
+    assert seen == [] if not known else seen and all(k.startswith(known) for _, k in seen), seen
+
+
+def test_messages_that_waited_together_bring_the_notices_once(tmp_path):
+    """The first one can't: the emergency stop is on. The line comes with the owner's next message."""
+    steps = [['write', {'asks': [{**ARM, 'in': 90000}]}], ['wait', {'s': 60}], ['estop', {'s': 100}], ['new', {}], ['write', {'dur': 200}], ['write', {}], ['write', {}], ['wait', {'s': 400}], ['write', {}], ['wait', {'s': 60}]]
+    world = play({'steps': steps}, tmp_path)
+    assert world.oracle.broken == [] and world.oracle.counts['told how many moved'] == 1
