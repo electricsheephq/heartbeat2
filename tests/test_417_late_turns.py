@@ -101,7 +101,7 @@ def test_the_compressed_old_conversation_is_left_too(engine):
 def test_new_right_after_a_compression_finds_a_reminder_from_before_it(engine, kind, starts_in):
     """`/new` names the compressed conversation; no turn has run there yet, so the reminder still names the one before."""
     w = arm(engine, kind, creator='user'); engine.tick(); old = prompt(engine)
-    engine.compression_tip = lambda sid: 'tip' if sid == 'sid' else sid; new(engine, 'tip', 'new')
+    engine.compression_tip = lambda sid: 'tip' if sid == 'sid' else sid; admit(engine, mid='n', text='/new'); engine.clock.advance(1); new(engine, 'tip', 'new')
     assert engine.store.get_wake(w.id).armed_session_id == 'new'; late(engine, old, 'interrupted', sid=starts_in); once(engine, w, kind)
 
 
@@ -111,14 +111,14 @@ def test_new_right_after_a_resume_finds_a_reminder_that_names_the_other_conversa
     w = arm(engine, creator='user', next_due_at=engine.clock.now() + 60); new(engine); engine.clock.advance(5)
     if restarted: engine.intake.bindings.clear()
     admit(engine, mid='r', text='/resume'); assert again(engine) == 1; old = prompt(engine)
-    admit(engine, mid='n', text='/new'); new(engine, 'sid', 'newer'); late(engine, old, 'interrupted', sid='sid')
+    admit(engine, mid='n', text='/new'); engine.clock.advance(1); new(engine, 'sid', 'newer'); late(engine, old, 'interrupted', sid='sid')
     assert engine.store.get_session(KEY).current_session_id == 'newer'; once(engine, w, sid='newer')
 
 
 def test_a_reset_reported_after_the_owner_wrote_changes_nothing(engine):
     w = arm(engine, creator='user', next_due_at=engine.clock.now() + 60); owner(engine, 'sid'); owner(engine)
     assert again(engine) == 1; engine.intake.pre_llm_call(session_id='new', turn_id='wake', user_message=prompt(engine), platform='telegram')
-    new(engine); assert engine.store.list_occurrences(w.id)[0].state == 'started' and engine.store.get_wake(w.id).armed_session_id == 'new'
+    admit(engine, mid='n', text='/new'); new(engine); assert engine.store.list_occurrences(w.id)[0].state == 'started' and engine.store.get_wake(w.id).armed_session_id == 'new'
 
 
 def test_a_restart_before_the_old_turn_starts(engine):

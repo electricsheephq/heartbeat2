@@ -262,6 +262,7 @@ def owner_text(content):
 MERGE_SEPARATOR = '\n\n'  # agent/agent_runtime_helpers.py _merge_consecutive_users
 COMPACTION_MARKERS = ('--- END OF CONTEXT SUMMARY', '[STILL IN PROGRESS — this is the active request')
 STEER_COMMAND = re.compile(r'^/(steer|s)(@\S+)?(\s|$)',re.I)
+NEW_COMMAND = re.compile(r'^/(new|reset)(@\S+)?(\s|$)',re.I)
 
 
 def origin_records(history):
@@ -404,6 +405,7 @@ class Intake:
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.owner_stops,self.new_stops={},{}  # chat → when Hermes last said that /stop, or /new, stopped a turn there
+        self.new_sent={}  # chat → when its owner sent a /new that Hermes hasn't carried out yet
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
         self.inbound_ids=vars(state).setdefault('inbound_ids', {})  # Chat -> the id of the message in `inbounds`.
         self.owner_messages=vars(state).setdefault('owner_messages', {})  # Session -> the owner message its turn rests on (#364).
@@ -667,7 +669,17 @@ class Intake:
         """When the reminders of this chat left that conversation, or another part of its compression line; None if they didn't."""
         tip=self.engine.compression_tip
         left=json.loads(self.engine.store.get_meta('left:'+key) or '{}')
-        return next((at for old,at in left.items() if session_id==old or (end:=tip(old)) and end==tip(session_id)),None)
+        return max((at for old,at in left.items() if session_id==old or (end:=tip(old)) and end==tip(session_id)),default=None)
+
+    def _new_sent_in(self,old):
+        """The chat whose /new this reset carries out, once; None if its message wasn't seen. The hook itself names no chat (#417)."""
+        e=self.engine
+        found=[key for key,at in list(self.new_sent.items()) if e.clock.now()-at<=120]
+        if len(found)>1:  # Sent in two topics at nearly the same time: the one that is in this conversation.
+            chats=[c for c in map(e.store.get_session,found) if c]
+            found=[c.session_key for c in chats if old in {c.current_session_id,e.compression_tip(c.current_session_id)}]
+        if found: self.new_sent.pop(found[0],None)
+        return found[0] if found else None
 
     def _late(self,chat,session_id,parsed):
         """Whether this turn belongs to a conversation its reminders have left, and began too late to take them back (#417).
@@ -766,6 +778,7 @@ class Intake:
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
         if key: self.inbounds.add(key); self.inbound_ids[key]=mid
+        if key and NEW_COMMAND.match(text): self.new_sent[key]=self.engine.clock.now()
         if not mid and getattr(source,'message_id',None): return None
         # A leftover ORIGIN steer always becomes a turn; B owns its count.
         if text.startswith(ORIGIN): return None
@@ -1630,6 +1643,7 @@ class Intake:
         # (a viewer leaving) is not one. If the conversation did move, the next turn's session-switch check catches it.
         old=old_session_id
         if not old or not new_session_id or old==new_session_id: return None
+        chat=self._new_sent_in(old)
         self.anchors.pop(old,None)
         with s.atomic():
             self.turns.pop(old,None)
@@ -1644,7 +1658,7 @@ class Intake:
                     s.cas_session(session.session_key,{'last_cache_touch_at':session.last_cache_touch_at},
                                   last_cache_touch_at=None,last_prompt_tokens=0,last_route='')
             keys={}  # chat → whether a wake was orphaned there
-            for w in s.list_wakes():
+            for w in s.list_wakes(chat):  # Another chat that is in the same conversation, after a /resume, stays there.
                 if (w.role or w.trigger_json.get('builtin')) and w.armed_session_id==old:
                     self._rebind_recurring(w,new_session_id,'session_reset')
                     session=s.get_session(w.session_key)
@@ -1652,8 +1666,7 @@ class Intake:
                     continue
                 if w.armed_session_id==old: self._stopped_by_new(w); w=s.get_wake(w.id)
                 # Before a first turn there after a compression or /resume, a reminder still names another conversation of its chat.
-                if self._moves(w) and (w.armed_session_id==old or w.armed_session_id!=new_session_id and (self.bindings.get(old)==w.session_key
-                        or e.compression_tip(w.armed_session_id)==old or self._left_at(w.session_key,old) is not None)):
+                if self._moves(w) and (w.armed_session_id==old or chat and w.armed_session_id!=new_session_id):
                     self._move(w,new_session_id,'session_reset',old=old)
                     keys.setdefault(w.session_key,False)
                 elif w.armed_session_id==old and w.status in {'active','paused','proposed'}:
@@ -1666,7 +1679,7 @@ class Intake:
                 if session: s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=new_session_id,busy_since=None,busy_epoch=None)
                 if orphaned: e.notice(key,'Wakes from the old conversation were orphaned after /new.')
             for f in self.flights.values():
-                if f.session_id==old: f.invalid=True
+                if f.session_id==old and chat in {None,f.session_key}: f.invalid=True
         return None
 
     @fail_open
