@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, is_promise, sleeps
-from .schedule import time_due, local_day, local_neighbours, parse_duration, next_every, zone
+from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call)
 from . import delivery, fallback, governor, serving, tui_probe
@@ -1702,6 +1702,39 @@ class Poller:
             return 'daily_cost_cap'
         return ''
 
+    def owner_first(self,s,soon):
+        """Whether a wake of the owner's in this chat can run now, or is due by `soon`: work that can't speak lets it go first.
+        One that is held itself doesn't count, nor does the next check of a watcher."""
+        for w in self.store.owner_wakes(s.session_key):
+            due=w.deadline_at if is_watcher(w) else w.next_due_at
+            if due is not None and due<=soon: return True
+            for o in self.store.list_occurrences(w.id,state='pending'):
+                reason=self.gate(w,o,s)[0]
+                if reason!='quiet_hours' and not reason.startswith('held_'): return True
+        return False
+
+    def owner_turns(self,s):
+        """The turns that the owner's recurring reminders in this chat can still need today, up to the day's limit."""
+        n,tz,cap=0,self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
+        today=local_day(self.clock.now(),tz)
+        for w in self.store.owner_wakes(s.session_key):
+            if w.kind not in RECURRING_KINDS: continue
+            n+=len(self.store.list_occurrences(w.id,state='pending'))
+            at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
+            while at is not None and n<cap and local_day(at,tz)<=today:
+                n+=1
+                at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
+        return n
+
+    def last_turn(self,s,owner):
+        """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
+        that couldn't speak: without it they would have come on time."""
+        at,before=json.loads(self.store.get_meta('silent_turn:'+s.session_key) or '[null,null]') if owner else (None,None)
+        return before if at is not None and at==s.last_wake_turn_at else s.last_wake_turn_at
+
+    def note_silent_turn(self,w,o,s,at):
+        if is_promise(w) and o.force_silent: self.store.set_meta('silent_turn:'+s.session_key,json.dumps([at,self.last_turn(s,True)]))
+
     def gate(self,w,o,s):
         span_id=span_id_from_key(o.dedupe_key)
         span=self.store.span_get(span_id) if span_id else None
@@ -1780,13 +1813,19 @@ class Poller:
             if is_watcher(w) or is_promise(w) or w.trigger_json.get('report_back'):
                 return 'held_daily_cap',True,None
             return cap,False,None
+        silent=message_held and is_promise(w)
+        # One that can't speak leaves half of the day's turns, and all that the owner's reminders still need today, to the rest.
+        if silent and (totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2)
+                       or totals['model_turns']+self.owner_turns(s)>=self.policy.max_model_wakes_per_day): return 'held_daily_cap',True,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
         if now<float(self.store.get_meta('not_before:'+o.id) or 0):
             return ('app_closed' if o.error=='app_closed' else 'not_before'),True,None
         if o.error=='app_closed' and now<self._app_closed_until.get(o.id,0): return 'app_closed',True,None
         if s.busy_since is not None: return 'busy',True,None
-        if s.last_wake_turn_at is not None and now-s.last_wake_turn_at<self.policy.wake_spacing_minutes*60: return 'wake_spacing',True,None
+        spacing=self.policy.wake_spacing_minutes*60
+        last=self.last_turn(s,owner_class(w))
+        if last is not None and now-last<spacing or silent and self.owner_first(s,now+spacing): return 'wake_spacing',True,None
         if span is not None:
             # A pending slot may have been queued before a settings change raised the gap.
             due=span_next_due(span,self.store.span_occurrences(span_id)[:-1])
@@ -1991,7 +2030,9 @@ class Poller:
                 except Exception as exc: self.log.warning('heartbeat2 live-thread count skipped: %s',type(exc).__name__)
             # A silent ping isn't a wake turn: it must not push the chat's real wakes back by wake spacing.
             if not s.backend and not is_keep_warm(w):
-                s.cas_session(session.session_key,{'last_wake_turn_at':session.last_wake_turn_at},last_wake_turn_at=self.clock.now())
+                at=self.clock.now()
+                self.note_silent_turn(w,o,session,at)
+                s.cas_session(session.session_key,{'last_wake_turn_at':session.last_wake_turn_at},last_wake_turn_at=at)
         else:
             if health.get('trial')==o.id:
                 health.pop('trial',None); s.set_meta('provider_health',json.dumps(health))

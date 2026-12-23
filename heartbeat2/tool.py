@@ -701,8 +701,8 @@ class Tool:
         if point is None or w.expires_at is None: return w
         nominal=point
         session=e.store.get_session(w.session_key)
-        if p.wake_spacing_minutes>0 and session and session.last_wake_turn_at is not None:
-            point=max(point,session.last_wake_turn_at+p.wake_spacing_minutes*60)
+        if p.wake_spacing_minutes>0 and session and (last:=e.last_turn(session,owner_class(w))) is not None:
+            point=max(point,last+p.wake_spacing_minutes*60)
         if w.kind in {'at','owner_silent'} or watcher:
             point=max(point,e.clock.now())
             # Message-holding watchers can still do their work during quiet hours.
@@ -768,8 +768,8 @@ class Tool:
                 skip=w.kind in RECURRING_KINDS  # Poller.gate drops a recurring tick in quiet hours before spacing
                 release=quiet_until(e,w.session_key,urgent=w.urgent,now=due) if skip and not holds_messages(w) else None
                 if release and release!=QUIET_ALL_DAY and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
-                if p.wake_spacing_minutes>0 and s.last_wake_turn_at is not None and not (release and skip and due==release):
-                    spacing=s.last_wake_turn_at+p.wake_spacing_minutes*60
+                if p.wake_spacing_minutes>0 and (last:=e.last_turn(s,owner_class(w))) is not None and not (release and skip and due==release):
+                    spacing=last+p.wake_spacing_minutes*60
                     if spacing>due: parts.append(f'Wake spacing holds it until {local(spacing)}.')
                     due=max(due,spacing)
                 release=wake_quiet_until(e,w,e.due_at(w),now=due)

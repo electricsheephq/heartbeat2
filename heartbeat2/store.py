@@ -569,6 +569,14 @@ class Store:
             return [_record(Wake, row) for row in self.connection.execute(
                 "SELECT * FROM wakes WHERE " + " AND ".join(clauses) + " ORDER BY created_at,id", values)]
 
+    def owner_wakes(self, session_key):
+        """The active wakes of this chat that the owner made or asked for."""
+        from .policy import owner_class
+        with self._lock:
+            rows = self.connection.execute(f"SELECT * FROM wakes WHERE session_key=? AND status='active' AND (creator='user' OR owner_requested=1) "
+                                           f"AND {self._host_filter('wakes.session_key')}", (session_key,)).fetchall()
+        return [w for w in (_record(Wake, row) for row in rows) if owner_class(w)]
+
     def active_wake_counts(self, session_key, exclude_id=None):
         """Count slots across the profile while keeping wake records private to their host."""
         local, total = 0, 0
@@ -1322,7 +1330,7 @@ class Store:
             self.connection.execute("DELETE FROM meta WHERE key=?", (name,))
         prefixes = ('human_context:', 'switched_notice:', 'notice:', 'stop_hint_chat:', 'quiet:',
                     'own_time_off:', 'own_time_on:', 'stall_notice:', 'stall_pending:', 'stall_shown:', 'pending_human:key:',
-                    'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
+                    'silent_turn:', 'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
         self.connection.executemany("DELETE FROM meta WHERE key=?", ((prefix+key,) for prefix in prefixes))
         nonhuman = 'nonhuman:'+key+':'
         self.connection.execute("""DELETE FROM meta WHERE key>=? AND key<? AND NOT EXISTS (

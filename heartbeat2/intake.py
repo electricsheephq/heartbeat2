@@ -1074,6 +1074,7 @@ class Intake:
                     return None if owner_folded else {'context':VOID_TURN}  # The owner's own words come first.
                 if o.state=='claimed' and s.start(wid,dedupe,attempt=attempt):
                     e.note_provider_attempt(w)
+                    e.note_silent_turn(w,o,s.get_session(key),now)
                     # A backend transport can accept without ever starting a wake turn.
                     if s.backend and not is_keep_warm(w):
                         from .notifier import end_episode

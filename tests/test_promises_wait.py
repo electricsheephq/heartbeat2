@@ -140,16 +140,126 @@ def test_no_message_and_no_turn_beyond_the_limits(engine):
     e = engine; limit(e, max_messages_per_day=6, max_model_wakes_per_day=4, max_unanswered=2)
     made = [arm(e, note=f'Promise {n}.', next_due_at=e.clock.now() + 60 * n) for n in range(12)]
     spoken, days = 0, {}
-    for _ in range(3 * 24 * 6):
+    for _ in range(6 * 24 * 6):
         n = len(e.ctx.calls); e.tick(); assert len(e.ctx.calls) - n <= 1
         if len(e.ctx.calls) > n:
             spoken += turn(e, summary=f'Result {n}.') is None
             day = int(e.clock.now() // DAY); days[day] = days.get(day, 0) + 1
         e.clock.advance(600)
     assert spoken == 2 and e.store.get_session(KEY).unanswered_count == 2  # Two went out, and then the mute held the rest.
-    assert list(days.values()) == [4, 4, 4] and all(status(e, w) == 'done' for w in made)
+    # Was 4 a day: those that can't speak leave half of the day's turns to the owner's reminders, roles and watchers.
+    assert list(days.values()) == [2] * 6 and all(status(e, w) == 'done' for w in made)
     assert len({c[0].split('Your note: ')[1].split('\n')[0] for c in e.ctx.calls}) == 12  # Each ran once.
     assert len(e.store.held_reports(KEY)) == 10
+
+
+# --- the owner's own reminders come first ----------------------------------------------------------------------------
+
+def play(e, hours, step=60, answer=lambda e, wid: respond(e)):
+    """Tick on, each turn answered at once: (minutes since the start, wake id) of every turn."""
+    began, turns = e.clock.now(), []
+    for _ in range(int(hours * 3600 / step)):
+        n = len(e.ctx.calls); e.tick(); assert len(e.ctx.calls) - n <= 1
+        if len(e.ctx.calls) > n:
+            start(e); wid = e.intake.flights['sid'].wake_id; answer(e, wid); close(e)
+            turns.append(((e.clock.now() - began) / 60, wid))
+        e.clock.advance(step)
+    return turns
+
+
+def owners(e, kind='at', after=0, every=DAY, **changes):
+    more = {} if kind == 'at' else dict(base_interval_s=every, eff_interval_s=every)
+    return arm(e, kind, note="The owner's.", creator='user', next_due_at=e.clock.now() + after, **more, **changes)
+
+
+def test_a_promise_that_moves_itself_every_turn_leaves_the_owner_their_daily_reminder(engine):
+    e = engine; mute(e); w = arm(e); daily = owners(e, 'every', after=10 * 3600)
+    def again(e, wid):
+        if wid == w.id: assert e.tool.handle({'action': 'update', 'id': wid, 'trigger': {'kind': 'at', 'at': 'in 15m'}}, session_id='sid')['ok']
+        respond(e, outcome='progress', notify=False)
+    turns = play(e, 5 * 24, 300, again)
+    assert [at for at, wid in turns if wid == daily.id] == [(10 + 24 * n) * 60 for n in range(5)]
+    days = [int((12 * 60 + at) // 1440) for at, wid in turns if wid == w.id]
+    assert [days.count(day) for day in range(5)] == [12] * 5
+
+
+@pytest.mark.parametrize('cap, kind, changes, fires', [
+    (24, 'every', dict(every=3600), 15), (1, 'every', dict(after=9 * 3600), 1), (4, 'cron', dict(after=6 * 3600, every=900, trigger_json={'cron': '0 18-20 * * *'}), 3)])
+def test_the_owners_recurring_reminders_never_lack_a_turn(engine, cap, kind, changes, fires):
+    """Half of the turns is not enough for all of these: what they still need today is theirs."""
+    e = engine; e.clock.advance(-3 * 3600); limit(e, max_model_wakes_per_day=cap); mute(e)  # 09:00
+    for n in range(30): arm(e, note=f'Promise {n}.', next_due_at=e.clock.now() + 60)
+    w = owners(e, kind, **changes)
+    turns = play(e, 15, 300, lambda e, wid: respond(e, outcome='progress', notify=False))
+    assert sum(wid == w.id for _, wid in turns) == fires and not e.store.list_occurrences(w.id, state='skipped')
+    assert len(turns) == min(cap, fires + cap // 2) == len({wid for _, wid in turns} - {w.id}) + fires
+
+
+def test_one_that_can_speak_keeps_the_whole_turn_limit(engine):
+    e = engine; limit(e, max_model_wakes_per_day=4, max_unanswered=99)
+    for n in range(6): arm(e, note=f'Promise {n}.')
+    assert len(play(e, 11, 600)) == 4
+
+
+@pytest.mark.parametrize('held', ['mute', 'message limit'])
+def test_at_half_of_the_turn_limit_one_that_cannot_speak_waits_for_the_next_day(engine, held):
+    e = engine; limit(e, max_model_wakes_per_day=5)
+    mute(e) if held == 'mute' else limit(e, max_messages_per_day=0)
+    made = [arm(e, note=f'Promise {n}.') for n in range(3)]
+    assert len(play(e, 2, 600)) == 2
+    waits, = [w for w in made if status(e, w) == 'active']
+    assert row(e, waits).error == 'held_daily_cap'
+    assert len(play(e, 24, 600)) == 1 and status(e, waits) == 'done'
+
+
+@pytest.mark.parametrize('kind', ['at', 'every'])
+@pytest.mark.parametrize('n', [1, 5, 20])
+def test_the_owners_reminder_comes_on_time_behind_silent_promises(engine, n, kind):
+    e = engine; mute(e); made = [arm(e, note=f'Promise {i}.') for i in range(n)]; w = owners(e, kind, after=300)
+    turns = play(e, 6)
+    assert [at for at, wid in turns if wid == w.id] == [5]
+    assert len(turns) == 1 + min(n, 11) and turns[1][0] == 15  # They follow it, up to their share of the turns.
+    assert all(status(e, x) in ('done', 'active') for x in made)
+
+
+def test_the_owners_reminder_made_as_a_silent_promise_runs_comes_on_time(engine):
+    """Due a minute after the promise began, when it was too late to let it go first."""
+    e = engine; mute(e); arm(e); e.tick(); turn(e)
+    w = owners(e, after=60); other = arm(e, note='Another.', next_due_at=e.clock.now() + 60)
+    assert 'spacing holds' not in e.tool.receipt(w, e.store.get_session(KEY))
+    turns = play(e, 1)
+    assert turns == [(1, w.id), (11, other.id)]  # The spacing still counts for everything else.
+
+
+def test_the_owners_reminder_still_keeps_its_distance_from_a_turn_that_can_speak(engine):
+    e = engine; arm(e); e.tick(); assert turn(e) is None
+    e.clock.advance(60); mute(e); arm(e, note='Silent.'); w = owners(e)
+    assert play(e, 1)[0] == (9, w.id)
+
+
+@pytest.mark.parametrize('kind, changes', [('file', dict(trigger_json={'path': 'x', 'check_every': 60})), ('subagent_done', dict(next_due_at=None))])
+def test_an_owners_watcher_goes_first_only_when_it_has_something_to_say(engine, kind, changes):
+    e = engine; mute(e); e.probe_runner = lambda w: {}
+    w = arm(e, kind, creator='user', **changes); p = arm(e)
+    e.tick(); assert turn(e) == '[SILENT]' and status(e, p) == 'done'  # Its next check, a minute away, is not a turn.
+    e.clock.advance(1200); p = arm(e, note='Second.'); e.store.add_occurrence(w.id, 'e:1'); e.tick()
+    start(e); assert e.intake.flights['sid'].wake_id == w.id
+
+
+def test_an_owners_wake_that_is_itself_held_does_not_hold_promises(engine):
+    e = engine; limit(e, max_messages_per_day=0); w = arm(e, 'subagent_done', creator='user', next_due_at=None)
+    e.store.add_occurrence(w.id, 'e:1'); p = arm(e)
+    e.tick(); assert row(e, w).error == 'held_daily_cap' and turn(e) == '[SILENT]' and status(e, p) == 'done'
+
+
+def test_an_owner_who_wants_something_every_5_minutes_holds_promises_visibly(engine):
+    e = engine; mute(e); limit(e, max_model_wakes_per_day=1000)
+    p = arm(e, expires_at=e.clock.now() + DAY); w = owners(e, 'every', every=300, expires_at=e.clock.now() + 2 * DAY)
+    limit(e, min_interval_minutes=5)
+    busy = lambda e, wid: respond(e, outcome='progress', notify=False)
+    turns = play(e, 23, 300, busy)
+    assert {wid for _, wid in turns} == {w.id} and (status(e, p), row(e, p).state, row(e, p).error) == ('active', 'pending', 'wake_spacing')
+    play(e, 2, 300, busy); assert status(e, p) == 'expired' and owner_writes(e).count(p.id) == 1
 
 
 # --- quiet hours -----------------------------------------------------------------------------------------------------
