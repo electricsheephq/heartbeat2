@@ -627,7 +627,7 @@ class Store:
         if unanswered_for is not None:  # Delivered longer ago than this, and not yet counted as engaged or ignored.
             clauses.append("o.delivered AND ?-o.ended_at>? AND NOT EXISTS (SELECT 1 FROM meta WHERE value<>'' AND key IN "
                            "('engaged:'||o.wake_id||'/'||o.dedupe_key,'ignored:'||o.wake_id||'/'||o.dedupe_key))")
-            values.extend((self.clock.now(), unanswered_for))
+            values.extend((self.clock.now(), float(unanswered_for)))  # A huge setting doesn't fit SQLite's integers.
         with self._lock:
             return [_record(Occurrence, row) for row in self.connection.execute(
                 "SELECT o.* FROM occurrences o JOIN wakes w ON w.id=o.wake_id WHERE " +

@@ -198,23 +198,23 @@ def test_slow_probe_preparation_names_probes(engine, write_clock, caplog, monkey
 
 
 def test_tick_transactions_have_distinct_labels(engine, write_clock, caplog, monkeypatch):
-    events, silence = engine.events, engine.silence
-
     def slow(fn):
-        def run():
+        def run(*args):
             write_clock.advance(0.5)
-            return fn()
+            return fn(*args)
         return run
 
-    monkeypatch.setattr(engine, 'events', slow(events))
-    monkeypatch.setattr(engine, 'silence', slow(silence))
+    arm(engine, 'every', next_due_at=engine.clock.now() + 60)
+    monkeypatch.setattr(engine, 'events', slow(engine.events))
+    monkeypatch.setattr(engine.intake, 'reap_postcards', slow(engine.intake.reap_postcards))
+    monkeypatch.setattr(engine, '_time', slow(engine._time))
     with caplog.at_level(logging.INFO, logger='heartbeat2'):
         engine.tick()
 
     labels = slow_writes(caplog)
-    assert len(labels) == 2
-    assert [names[-1] for names, _, _ in labels] == ['Poller.tick', 'Poller.tick']
+    assert [names[-1] for names, _, _ in labels] == ['Poller.tick', 'Poller.tick', 'Poller.step']
     assert labels[0][1][-1] < labels[1][1][-1]
+    assert labels[2][0] == ['Poller.times', 'Poller.step_wakes', 'Poller.step']  # A slow housekeeping step names its round.
 
 
 @pytest.mark.parametrize('code', [sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED, sqlite3.SQLITE_BUSY_SNAPSHOT],
@@ -369,7 +369,7 @@ def test_slow_config_read_inside_dispatch_is_named(engine, write_clock, caplog, 
     assert ['Poller.tick', 'Poller.dispatch_pending', 'Poller.evaluate'] in names
 
 
-def test_slow_estop_inside_tick_is_named(engine, write_clock, caplog):
+def test_slow_estop_is_read_before_the_ticks_lock(engine, write_clock, caplog):
     from heartbeat2.poller import Poller
 
     def slow_paused():
@@ -380,14 +380,14 @@ def test_slow_estop_inside_tick_is_named(engine, write_clock, caplog):
                         jitter=lambda: 0, compression_tip=lambda sid: sid)) as poller:
         with caplog.at_level(logging.INFO, logger='heartbeat2'):
             poller.tick()
+            assert hermes_lines(caplog) == slow_writes(caplog) == []  # Nobody waits for it (#424).
+            with engine.store.atomic(): poller.paused()
 
     lines = hermes_lines(caplog)
     assert [message for _, message in lines] == ['heartbeat2 slow hermes estop 0.500s']
     write = slow_write_index(caplog)
     assert lines[0][0] < write
-    names, _, seconds = slow_writes(caplog)[0]
-    assert names[-1] == 'Poller.tick'
-    assert seconds == '0.500'
+    assert slow_writes(caplog)[0][2] == '0.500'
 
 
 def test_hermes_timing_needs_a_write_and_a_slow_call(engine, write_clock, caplog, monkeypatch):
