@@ -6,7 +6,9 @@ A gateway that does not serve the profile (Hermes loads every profile's plugins
 at boot) opens nothing, holds no lock and delivers nothing for it.
 """
 from contextlib import contextmanager
+from functools import lru_cache
 from pathlib import Path
+import importlib.util
 import inspect
 import logging
 import json
@@ -51,10 +53,22 @@ _GUARD=threading.RLock()
 HOOKS=('pre_gateway_dispatch','gateway_platform_event','pre_llm_call',
        'pre_api_request','post_api_request','transform_llm_output','on_session_end','agent_loop_stopped',
        'on_session_reset','kanban_task_completed','kanban_task_blocked',
-       'on_kanban_worker_exited','subagent_start','subagent_stop','api_request_error')
+       'on_kanban_worker_exited','subagent_start','subagent_stop','api_request_error','pre_tool_call')
 EVENTS={'kanban_task_completed':'kanban_completed','kanban_task_blocked':'kanban_blocked',
         'on_kanban_worker_exited':'kanban_worker_exited','subagent_stop':'subagent_done',
         'api_request_error':'api_error'}
+
+
+JOB_CHANGE_REFUSED=('Nothing was changed. In a turn you started yourself, Hermes would show the owner a card for this and hold the chat '
+                    'until they tap it. If the change matters, say in your message what you would change and why, and ask. '
+                    'Change the job when the owner answers.')
+
+
+@lru_cache(maxsize=1)
+def job_cards():
+    """Hermes asks the owner on a card before a model changes a scheduled job (v1.1.0 and later)."""
+    try: return importlib.util.find_spec('tools.cronjob_consent') is not None
+    except (ImportError,ValueError): return False
 
 
 @contextmanager
@@ -257,8 +271,23 @@ class Runtime:
         platforms={platform,session_env('HERMES_SESSION_PLATFORM')}-{''}
         return any(p not in LOCAL_SURFACES|{'cli','local','subagent'} for p in platforms)
 
+    def _refuse_job_card(self,tool_name='',args=None,session_id='',**_):
+        """Refuse a job change in a turn HeartBeat started: its card would hold the chat for the whole approvals.timeout.
+
+        Hermes runs this before every tool call and blocks all tools for a while if it hangs, so it only reads memory:
+        no engine is opened, no lock taken, no database touched."""
+        if tool_name!='cronjob_manage' or not isinstance(args,dict) or not job_cards(): return None
+        if str(args.get('action') or '').strip().lower() not in ('update','resume'): return None
+        for engine in (self._engine,self._other_engine):
+            if engine is None: continue
+            flight=engine.intake.flights.get(session_id) or engine.intake.children.get(session_id)
+            # An owner who wrote into the turn is there to answer the card.
+            if flight is not None and not flight.owner_replied: return {'action':'block','message':JOB_CHANGE_REFUSED}
+        return None
+
     def hook(self,name,**kwargs):
         try:
+            if name=='pre_tool_call': return self._refuse_job_card(**kwargs)
             if self.inactive(): return None
             if name=='pre_gateway_dispatch':
                 from .grants import capture_invocation
