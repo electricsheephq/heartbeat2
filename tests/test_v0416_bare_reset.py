@@ -1,8 +1,8 @@
-"""#198: only a real /new (both ids, different) orphans one-shot wakes.
+"""#198: only a real /new (both ids, different) moves a chat's wakes to a new conversation (#417).
 
 Hermes fires ``on_session_reset`` with a bare ``session_id`` each time an app or Desktop opens or rebuilds an
 existing session (tui_gateway), and with ``new_session_id=None`` when a viewer leaves. Neither rotates the
-owner's conversation, so neither may orphan its wakes.
+owner's conversation, so neither may move its wakes.
 """
 import json
 
@@ -46,7 +46,7 @@ def test_reset_that_is_not_a_rotation_changes_nothing(engine, shape, with_role):
     assert NOTICE not in notices(e)
 
 
-def test_real_new_still_orphans_one_shots_and_rebinds_roles(engine):
+def test_real_new_carries_one_shots_and_roles_over(engine):
     e = engine
     one_shot = arm(e, next_due_at=e.clock.now()+3600)
     role = arm(e, 'self', role=True, next_due_at=e.clock.now()+3600)
@@ -54,10 +54,10 @@ def test_real_new_still_orphans_one_shots_and_rebinds_roles(engine):
     e.intake.on_session_reset(session_id='sid-new', reason='new_session', platform='telegram',
                               old_session_id='sid', new_session_id='sid-new')
     w = e.store.get_wake(one_shot.id)
-    assert (w.status, w.status_reason) == ('orphaned', 'session_reset')
+    assert (w.status, w.armed_session_id) == ('active', 'sid-new')
     assert e.store.get_wake(role.id).armed_session_id == 'sid-new'
     assert e.store.get_session(KEY).current_session_id == 'sid-new'
-    assert NOTICE in notices(e)
+    assert NOTICE not in notices(e)
 
 
 def test_ignored_reset_then_a_real_conversation_change_is_still_caught(engine):
@@ -68,4 +68,4 @@ def test_ignored_reset_then_a_real_conversation_change_is_still_caught(engine):
     # The owner's next turn arrives in a different conversation that is not a compression continuation.
     start(e, sid='sid-2', message='hello')
     w = e.store.get_wake(one_shot.id)
-    assert (w.status, w.status_reason) == ('orphaned', 'session_switched')
+    assert (w.status, w.armed_session_id) == ('active', 'sid-2')

@@ -41,8 +41,8 @@ SCENARIOS.update(governor_pause_off=['ignored-ladder'], caps_off=['caps-owner-by
                  mute_class_regress=['mute-classes'], dm_only_off=['dm-only'])
 CONTROL_SCENARIOS = sorted({scenario for mutant in MUTANTS for scenario in SCENARIOS[mutant]})
 GATE_ORDER_MUTANT=[('heartbeat2/poller.py',
-    '        from .commands import quiet_until\n        quiet=quiet_until(self,s.session_key,urgent=w.urgent)',
-    '        mute=self.policy.unanswered_gate(w,s.unanswered_count)\n        if mute: return mute,False,None\n        from .commands import quiet_until\n        quiet=quiet_until(self,s.session_key,urgent=w.urgent)')]
+    '        from .commands import wake_quiet_until\n        quiet=wake_quiet_until(self,w,self.due_at(w,o))',
+    '        mute=self.policy.unanswered_gate(w,s.unanswered_count)\n        if mute: return mute,False,None\n        from .commands import wake_quiet_until\n        quiet=wake_quiet_until(self,w,self.due_at(w,o))')]
 GATE_ORDER_DRIVER='''import json,tempfile
 from bench.sim.gateway import FakeGateway
 scenario={'settings':{},'arms':[],'model_policy':{},'timeline':[]}

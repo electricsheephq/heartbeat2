@@ -37,14 +37,14 @@ def test_interrupted_model_turn_consumes_daily_cap(engine):
     assert e.store.get_wake(e.store.list_occurrences()[0].wake_id).tokens_in==100
 
 
-def test_new_after_human_compaction_orphans_unfired_wake(engine):
+def test_new_after_human_compaction_carries_an_unfired_wake_over(engine):
     e=engine
     w=arm(e,next_due_at=e.clock.now()+7200)
     e.compression_tip=lambda sid:'compressed'
     e.intake.pre_llm_call(session_id='compressed',user_message='human')
     e.intake.on_session_end(session_id='compressed',completed=True)
     e.intake.on_session_reset(old_session_id='compressed',new_session_id='new')
-    assert e.store.get_wake(w.id).status=='orphaned'
+    assert (e.store.get_wake(w.id).status,e.store.get_wake(w.id).armed_session_id)==('active','new')
 
 
 def test_invalid_respond_does_not_stage_scratch(engine):

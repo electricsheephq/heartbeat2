@@ -40,7 +40,7 @@ EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 # An owner's one-time wake whose turn never answered comes back this soon, and this often.
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
-CUT_OFF = {'restart': 'A restart', 'failed': 'An error'}  # a turn's end that nobody chose
+CUT_OFF = {'restart': 'A restart', 'failed': 'An error', 'session_reset': 'A new conversation', 'session_switched': 'A new conversation'}  # a turn's end that nobody chose
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -845,8 +845,8 @@ class Poller:
         """
         if (self.store.backend or o.state!='claimed' or o.force_silent
                 or self.store.get_meta(LONG_WAIT_PREFIX+o.id)!=str(o.claimed_at)): return False
-        from .commands import quiet_until
-        if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is None: return False
+        from .commands import wake_quiet_until
+        if wake_quiet_until(self,w,self.due_at(w,o),now=now) is None: return False
         if holds_messages(w):
             self.store.update_occurrence(o.wake_id,o.dedupe_key,'claimed',attempt=o.attempt,force_silent=True,
                                          held_reason='message_held:quiet_hours')
@@ -1259,6 +1259,14 @@ class Poller:
         if due is None: return False
         bounds=[w.created_at+self.policy.max_life_s(w),w.created_at+self.policy.due_bound_s(w)]+([w.expires_at] if w.expires_at is not None else [])
         return due<=min(bounds)
+
+    def due_at(self,w,o=None):
+        """When a wake is due. A queued turn carries that time in its key: the wake itself then has no next time."""
+        if o is None:
+            if w.next_due_at is not None: return w.next_due_at
+            o=next((x for x in reversed(self.store.list_occurrences(w.id)) if x.state in {'pending','claimed','started'}),None)
+        try: return float(o.dedupe_key[2:]) if o is not None and o.dedupe_key.startswith('t:') else self.clock.now()
+        except ValueError: return self.clock.now()
 
     def _time(self,w):
         s,now=self.store,self.clock.now()
@@ -1739,8 +1747,8 @@ class Poller:
         # Message gates silence agent recurring work and watchers; spend and dispatch gates
         # still apply. Other wakes retain the existing hold/drop ordering.
         message_held=self.message_hold_reason(w,s)
-        from .commands import quiet_until
-        quiet=quiet_until(self,s.session_key,urgent=w.urgent)
+        from .commands import wake_quiet_until
+        quiet=wake_quiet_until(self,w,self.due_at(w,o))
         if quiet is not None and not message_held:
             return 'quiet_hours',w.kind not in RECURRING_KINDS,quiet if math.isfinite(quiet) else None
         mute=self.policy.unanswered_gate(w,s.unanswered_count)
@@ -2072,7 +2080,7 @@ class Poller:
              max_messages=self.policy.max_messages_per_day,governor_hint=governor.hint(self,w),late_by_s=late,
              after_restart=not backend_reinject and bool(s.get_meta('recovered:'+o.id)),held_by=held_by,message_held=message_held,
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
-             backend_reinject=backend_reinject,
+             backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
              put_off=put_off,unanswered=self.times_unanswered(w),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
@@ -2098,12 +2106,14 @@ class Poller:
                 return
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
-            if ended and o.state=='interrupted' and o.error in CUT_OFF and not self._nothing_done(o) and not o.delivered and owner_class(w) and not self.store.backend:
+            # At /new the agent hears of its own cut-off wake too, since it used to hear of every wake that stopped there (#417).
+            told=not self._nothing_done(o) if owner_class(w) else o.error in {'session_reset','session_switched'}
+            if ended and o.state=='interrupted' and o.error in CUT_OFF and told and not o.delivered and not self.store.backend:
                 if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
                     from .wake_text import escape_text
-                    self.notice(w.session_key,f'{CUT_OFF[o.error]} cut off a one-time wake ({w.id}) the owner asked for: '
+                    self.notice(w.session_key,f'{CUT_OFF[o.error]} cut off a one-time wake ({w.id}){" the owner asked for" if owner_class(w) else ""}: '
                                 f'"{escape_text(" ".join(w.note.split())[:120])}". Its reply may not have been sent, and it will not '
-                                'run again: check what is already done, and tell the owner.')
+                                'run again: check what is already done, and tell the owner'+('.' if owner_class(w) else ' if it still matters.'))
             if (ended and self.store.backend and (owner_class(w) or w.urgent)
                     and (o.state=='dead' or o.state=='interrupted' and o.error!='app_invalidation')):
                 data={'id':'failed:'+o.id,'attempts':0}
@@ -2207,9 +2217,9 @@ class Poller:
 
     def comes_back(self,w,seconds):
         """When a wake put off by this long really runs, and whether quiet hours are what holds it. None: it would be too late by then."""
-        from .commands import QUIET_ALL_DAY, quiet_until
+        from .commands import QUIET_ALL_DAY, wake_quiet_until
         due=self.clock.now()+max(seconds,self.policy.wake_spacing_minutes*60)
-        release=quiet_until(self,w.session_key,urgent=w.urgent,now=due)
+        release=wake_quiet_until(self,w,due,now=due)
         quiet=bool(release) and (release==QUIET_ALL_DAY or release>due)
         due=None if quiet and release==QUIET_ALL_DAY else release if quiet else due
         end=min(w.created_at+self.policy.due_bound_s(w)+1,w.expires_at if w.expires_at is not None else math.inf)
