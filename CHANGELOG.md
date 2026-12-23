@@ -8,6 +8,17 @@
 - **A reminder cut off by a gateway restart or an error isn't lost silently.** In messaging chats, a one-time wake the owner asked for comes back after 10 minutes, up to three times, if a restart or an error cut its turn off before the model answered. Provider failures (quota, sign-in, outage) keep their own handling: one try, then a notice once the provider is back. If the turn may have begun its work, or its model provider runs its own tools (the Codex app server, ACP agents), it isn't run again, because the work could happen twice; the agent gets a notice at the owner's next message. One gap is left: an ordinary stop during a Codex app server turn still ends the wake without a notice. (#408)
 - **An earlier `next_check` on an `every` wake says it is ignored.** Before, the tool answered ok and nothing changed. (#407)
 
+## 0.6.9 — 2026-12-24
+
+- **Only the process that runs the scheduler reports or restarts a stall.** A process that no longer serves the profile, or that waits for another process's scheduler lock, looked stalled after 3 minutes. It could restart its idle scheduler and tell the owner about a stall that wasn't there. Now it does neither; a scheduler stuck in its own process still shows as stalled. The restart also runs after the hook's database transaction instead of inside it, and two turns at once can't both restart. (PR #402)
+- **A silent wake stays silent when a planned stop interrupts its model call on Hermes 0.21.** Hermes writes a failed-turn notice after the wake's prompt and then resumes the chat. HeartBeat didn't recognise the resumed turn as the wake's, so its reply was shown and the extra model call went uncounted. It now does, if the stored prompt is exactly the one it sent; for that it keeps a SHA-256 of each gateway wake's prompt, not the text. Hermes 0.23.1 and later don't replay the turn. (PR #398)
+- Known limits:
+  - On Hermes 0.21, the resumed reply still shows when the wake was stopped after a tool call (#399), stopped twice (#400), or stopped while its reply was streaming (#401), and in shared threads, forum topics and groups (#403).
+  - On Desktop and the TUI, a replacement scheduler can hide that its predecessor is stuck (#388).
+  - The limits listed for 0.6.8 under #383, #390, #391, #392 and #395 still apply.
+- CI now also loads the plugin and runs the gateway E2E suite against Hermes v1.0.8. (PR #404)
+- Rolling back to 0.6.8 needs no database step.
+
 ## 0.6.8 — 2026-12-23
 
 - **Bot messages are recognised in more places.** A bot's message is recorded as a bot's whatever its text says, under both message ids Hermes gives (plain, and hashed as redacted ORIGIN headers use). A bot's message that reaches a busy chat skips the dispatch hook; on Hermes 0.23.2 and later its `from_bot` ORIGIN header now marks it. A bot's steer folded into a running wake no longer counts as the owner replying or as owner activity. (PR #389)
