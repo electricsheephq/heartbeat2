@@ -51,7 +51,7 @@ def test_nothing_is_said_about_it_when_the_turn_is_silent_or_a_day_has_passed(en
     w = arm(engine, 'every'); run(engine); engine.clock.advance(3600)
     result, said = run(engine, notify=False); assert not said and 'not_sent' not in result
     first = next(o for o in engine.store.list_occurrences(w.id) if o.delivered)
-    engine.store.connection.execute('UPDATE occurrences SET ended_at=? WHERE wake_id=? AND dedupe_key=?', (engine.clock.now() - 86401, w.id, first.dedupe_key))
+    with engine.store.atomic(): engine.store.connection.execute('UPDATE occurrences SET ended_at=? WHERE wake_id=? AND dedupe_key=?', (engine.clock.now() - 86401, w.id, first.dedupe_key))
     engine.clock.advance(3600)
     result, said = run(engine); assert said and 'not_sent' not in result
 
