@@ -39,6 +39,18 @@ def test_R7_L5_dispatch_skip_terminal_one_shot(runtime, reason):
     assert current.status_reason in commands.handle('why ' + w.id, runtime)
 
 
+@pytest.mark.parametrize('reason', ['dm_only', 'destination_changed'])
+def test_R7_L5_a_chat_it_cannot_reach_still_ends_a_promise(runtime, reason):
+    e = runtime.get_engine()
+    session(e, chat_type='group', thread_id='')
+    w = arm(e, creator='agent', thread_id='', chat_type='group', **({'chat_id': 'elsewhere'} if reason == 'destination_changed' else {}))
+    e.tick()
+    o, = e.store.list_occurrences(w.id)
+    assert (o.state, o.error) == ('skipped', reason) and not e.ctx.calls
+    current = e.store.get_wake(w.id)
+    assert (current.status, current.status_reason, current.next_due_at) == ('failed', 'skipped:' + reason, None)
+
+
 def test_R7_L5_builtin_checkin_stays_muted(engine):
     e = engine
     e.policy = replace(e.policy, owner_silent_checkin=True)

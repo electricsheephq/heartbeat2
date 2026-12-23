@@ -7,6 +7,7 @@ import pytest
 
 from conftest import clock, clear_gateway_turn_registry
 from heartbeat2 import commands
+from heartbeat2.model import Session
 from heartbeat2.poller import Poller
 from heartbeat2.store import Store
 from test_engine import admit, engine, session, arm, start, end, fold, KEY
@@ -197,6 +198,28 @@ def test_the_owners_recurring_reminders_never_lack_a_turn(engine, cap, kind, cha
     assert len(turns) == min(cap, fires + cap // 2) == len({wid for _, wid in turns} - {w.id}) + fires
 
 
+def test_one_that_could_speak_and_does_not_leaves_the_owners_reminder_its_turn(engine):
+    """No mute here: the limit on what can't speak doesn't count, and what the owner's reminder still needs does."""
+    e = engine; w = arm(e); daily = owners(e, 'every', after=10 * 3600)
+    def again(e, wid):
+        if wid == w.id: assert e.tool.handle({'action': 'update', 'id': wid, 'trigger': {'kind': 'at', 'at': 'in 15m'}}, session_id='sid')['ok']
+        respond(e, outcome='progress', notify=False)
+    turns = play(e, 3 * 24, 300, again)
+    assert [at for at, wid in turns if wid == daily.id] == [(10 + 24 * n) * 60 for n in range(3)]
+    assert not e.store.list_occurrences(daily.id, state='skipped')
+    assert sum(wid == w.id and 720 <= at < 720 + 1440 for at, wid in turns) == 23  # All the others of a whole day are its own.
+
+
+def test_what_the_owner_still_needs_today_is_counted_once_a_tick(engine, monkeypatch):
+    e = engine; mute(e); limit(e, max_model_wakes_per_day=1); w = owners(e, 'every', after=3600)
+    made = [arm(e, note=f'Promise {n}.') for n in range(5)]
+    asked, read = [], e.store.owner_wakes
+    monkeypatch.setattr(e.store, 'owner_wakes', lambda key: asked.append(key) or read(key))
+    e.tick(); assert asked == [KEY] and {row(e, p).error for p in made} == {'held_daily_cap'}
+    e.store.cas_wake(w.id, 'active', status='cancelled'); e.tick(); assert len(e.ctx.calls) == 1  # The next tick counts anew.
+    asked.clear(); e.owner_turns(e.store.get_session(KEY)); e.owner_turns(e.store.get_session(KEY)); assert len(asked) == 2  # Outside a tick too.
+
+
 def test_one_that_can_speak_keeps_the_whole_turn_limit(engine):
     e = engine; limit(e, max_model_wakes_per_day=4, max_unanswered=99)
     for n in range(6): arm(e, note=f'Promise {n}.')
@@ -303,11 +326,11 @@ def test_one_that_expires_while_it_waits_is_named_once(engine, between, why):
 @pytest.mark.parametrize('n', [10, 11, 50])
 def test_however_many_expire_all_are_accounted_for(engine, between, n):
     e = engine; limit(e, max_model_wakes_per_day=0); e.notice(KEY, 'Something else to know.')
-    made = [arm(e, note=f'Promise {i}.', expires_at=e.clock.now() + 3600 + i // 25) for i in range(n)]
+    made = [arm(e, note=f'Promise {i}.', expires_at=e.clock.now() + 3600 + i // 25, **(EDITED if i % 3 else {})) for i in range(n)]
     e.tick(); e.clock.advance(3600); e.tick(); e = between(e); e.clock.advance(60); e.tick()
     told = owner_writes(e)
     assert sum(w.id in told for w in made) == 10 and 'Something else to know.' in told
-    assert [line for line in told.split('\n') if 'more one-time' in line] == ([f'{n - 10} more one-time wake(s) of yours expired while they waited, and will not run; pulse list shows them.'] if n > 10 else [])
+    assert [line for line in told.split('\n') if 'more one-time' in line] == ([f'{n - 10} more one-time wake(s) expired while they waited, and will not run; pulse list shows them.'] if n > 10 else [])
     assert 'expired' not in owner_writes(e)
 
 
@@ -410,6 +433,54 @@ def test_a_finished_result_survives_a_turn_that_ends_badly(engine, how, held):
     e = restarted(e); assert 'parcel' not in owner_writes(e)
     for _ in range(5): e.clock.advance(3600); e.tick()
     assert len(e.ctx.calls) == 1
+
+
+def in_a_group(e):
+    session(e, chat_type='group', thread_id=''); limit(e, dm_only=False)
+    w = arm(e, chat_type='group', thread_id=''); e.tick(); start(e); return w
+
+
+def leaves(e, w, how):
+    if how == '/new': e.intake.on_session_reset(old_session_id='sid', new_session_id='sid2')
+    else: e.intake._session_switch(e.store.get_wake(w.id), 'sid2'); session(e, current_session_id='sid2')
+
+
+def writes_in(e, sid, n):
+    e.intake.human(KEY, 'telegram')
+    told = e.intake.pre_llm_call(session_id=sid, turn_id=f'g{n}', user_message='Hi', platform='telegram')
+    e.intake.on_session_end(session_id=sid, turn_id=f'g{n}', completed=True, failed=False, interrupted=False)
+    return (told or {}).get('context', '')
+
+
+@pytest.mark.parametrize('how', ['/new', 'switch'])
+@pytest.mark.parametrize('held', ['mute', 'message limit'])
+def test_in_a_group_a_finished_result_survives_a_new_conversation(engine, how, held):
+    e = engine; mute(e) if held == 'mute' else limit(e, max_messages_per_day=0)
+    other = 'agent:telegram:group:other'; e.store.upsert_session(Session(other, 'telegram', 'group', 'other', 'sid9', e.clock.now(), e.clock.now(), 'ep9'))
+    w = in_a_group(e); respond(e); leaves(e, w, how)
+    assert (status(e, w), row(e, w).state) == ('done', 'done') and 'orphaned' not in (e.store.get_meta('notice:' + KEY) or '')
+    assert close(e) == '[SILENT]'  # Its late end changes nothing.
+    e.tool.handle({'action': 'resume', 'id': 'orphaned'}); e.clock.advance(1200); e.tick(); assert len(e.ctx.calls) == 1  # Its work is done: never again.
+    assert e.store.held_reports(other) == [] and len(e.store.held_reports(KEY)) == 1
+    assert writes_in(e, 'sid2', 1).count('The parcel is at the depot.') == 1 and 'parcel' not in writes_in(e, 'sid2', 2)
+
+
+def test_in_a_group_the_message_that_opens_another_conversation_has_the_result(engine):
+    e = engine; mute(e); w = in_a_group(e); respond(e)
+    assert writes_in(e, 'sid2', 1).count('The parcel is at the depot.') == 1 and status(e, w) == 'done'
+    assert 'parcel' not in writes_in(e, 'sid2', 2)
+
+
+@pytest.mark.parametrize('how', ['/new', 'switch'])
+@pytest.mark.parametrize('case', ['no answer', 'moved'])
+def test_in_a_group_the_rest_still_stops_with_its_conversation(engine, how, case):
+    e = engine; mute(e); w = in_a_group(e)
+    if case == 'moved':  # Its result is kept, and its next time goes with the old conversation.
+        assert e.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': 'in 3h'}}, session_id='sid')['ok']; respond(e, outcome='progress')
+    leaves(e, w, how)
+    assert status(e, w) == 'orphaned' and row(e, w).state == ('done' if case == 'moved' else 'superseded')
+    assert ('parcel' in writes_in(e, 'sid2', 1)) is (case == 'moved')
+    e.clock.advance(4 * 3600); e.tick(); assert len(e.ctx.calls) == 1
 
 
 @pytest.mark.parametrize('args', [dict(notify=False), dict(summary=''), dict(outcome='no_change'), None])
