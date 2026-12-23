@@ -259,11 +259,11 @@ def read_wake_status(path, ids, *, timeout=.5):
     try:
         connection.row_factory = sqlite3.Row
         return connection.execute(
-            """SELECT w.id, w.status, w.status_reason, w.next_due_at, s.enabled, o.state, o.error, o.dedupe_key,
+            f"""SELECT w.id, w.status, w.status_reason, w.next_due_at, s.enabled, o.state, o.error, o.dedupe_key,
             EXISTS (SELECT 1 FROM meta host WHERE host.key='host:' || w.session_key AND host.value='backend') AS backend
             FROM wakes w LEFT JOIN sessions s ON s.session_key=w.session_key
             LEFT JOIN occurrences o ON o.wake_id=w.id AND o.state IN ('pending','claimed','started')
-            WHERE w.id IN (SELECT value FROM json_each(?)) ORDER BY o.rowid""", (json.dumps(ids),)).fetchall()
+            WHERE w.id IN ({','.join('?' for _ in ids)}) ORDER BY o.rowid""", ids).fetchall()
     finally:
         connection.close()
 

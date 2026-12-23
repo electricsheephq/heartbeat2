@@ -136,6 +136,16 @@ def test_a_locked_database_raises_after_about_half_a_second(rt):
     finally: holder.close()
 
 
+def test_it_opens_the_database_when_nothing_else_has(rt, clock):
+    w = arm(rt.get_engine(), next_due_at=NOON + 60)
+    rt.get_engine().store.close()
+    cold = Runtime(GatewayCtx(rt.home, cli=True, settings=dict(ZONE)), clock=clock)
+    try:
+        assert cold.wake_status([w.id])[w.id]['due'] == '2025-10-12T19:01:00+07:00'
+        assert cold._engine is None
+    finally: cold.close()
+
+
 def test_it_raises_when_it_cannot_tell(rt, tmp_path, clock):
     with pytest.raises(TypeError): rt.wake_status('w_one')  # not nine unknown ids
     with pytest.raises(TypeError): rt.wake_status([None])
