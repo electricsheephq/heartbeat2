@@ -1672,12 +1672,10 @@ class Poller:
         chats={chat.session_key:chat for chat in s.list_sessions(platforms=MESSAGING_PLATFORMS)} if self.policy.owner_silent_checkin else {}
         if self.policy.owner_silent_checkin:
             self.cancel_non_gateway_builtins()
-            def wake_id(key): return 'checkin_'+hashlib.sha1(key.encode(),usedforsecurity=False).hexdigest()[:16]
-            def check_in(key):
+            def check_in(key,wid):
                 session=s.get_session(key)
                 if session is None or not deliverable_platform(session.platform) or session.platform in LOCAL_SURFACES: return
                 if session.last_human_at is None or not session.episode_id: return
-                wid=wake_id(key)
                 w=s.get_wake(wid)
                 if w is None:
                     s.create_wake(Wake(session.session_key,'Check in gently if there is something helpful to offer. Silence is fine.',
@@ -1690,9 +1688,11 @@ class Poller:
             # Only a finished check-in, or one stopped with its chat, comes back; any other stays as it is.
             settled={w.id for w in s.list_wakes(kinds={'owner_silent'})
                      if w.status not in {'done','orphaned'} and (w.status,w.status_reason)!=('cancelled','non_gateway')}
-            for chat in chats.values():
-                if chat.last_human_at is not None and chat.episode_id and wake_id(chat.session_key) not in settled:
-                    self.step(lambda: check_in(chat.session_key))
+            for session in chats.values():
+                if session.last_human_at is None or not session.episode_id: continue
+                identity=hashlib.sha1(session.session_key.encode()).hexdigest()[:16]
+                wid='checkin_'+identity
+                if wid not in settled: self.step(lambda: check_in(session.session_key,wid))
         def recent(w):
             # The owner wrote less than the check-in time ago, so the built-in has nothing to do yet.
             chat=chats.get(w.session_key)
