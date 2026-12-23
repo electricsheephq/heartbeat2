@@ -252,6 +252,22 @@ def prompt_digest(text, attempt):
     return f'{attempt}:' + hashlib.sha256(text.strip().encode(errors='surrogatepass')).hexdigest()
 
 
+def read_wake_status(path, ids, *, timeout=.5):
+    """Rows for Runtime.wake_status, one per wake and open occurrence. A connection of its own that can only read: a write
+    under way doesn't hold it up, and a locked database raises after `timeout` seconds."""
+    connection = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=timeout)
+    try:
+        connection.row_factory = sqlite3.Row
+        return connection.execute(
+            """SELECT w.id, w.status, w.status_reason, w.next_due_at, s.enabled, o.state, o.error, o.dedupe_key,
+            EXISTS (SELECT 1 FROM meta host WHERE host.key='host:' || w.session_key AND host.value='backend') AS backend
+            FROM wakes w LEFT JOIN sessions s ON s.session_key=w.session_key
+            LEFT JOIN occurrences o ON o.wake_id=w.id AND o.state IN ('pending','claimed','started')
+            WHERE w.id IN (SELECT value FROM json_each(?)) ORDER BY o.rowid""", (json.dumps(ids),)).fetchall()
+    finally:
+        connection.close()
+
+
 class Store:
     slow_write_threshold_s = 1.0
 

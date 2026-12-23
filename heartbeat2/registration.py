@@ -292,6 +292,39 @@ class Runtime:
             LOG.warning('heartbeat2 tool adapter failed',exc_info=True)
             return json.dumps({'error':'engine_unavailable'})
 
+    def wake_status(self,ids):
+        """For other plugins: what became of these wakes, in any chat of this profile. Reads only, and raises if it can't tell.
+
+        An id nobody has is None. One that belongs to the profile's other host (gateway or app backend) is left out."""
+        from datetime import datetime
+        from .store import read_wake_status
+        ids=list(ids) if not isinstance(ids,str) else None
+        if ids is None or not all(isinstance(wid,str) for wid in ids): raise TypeError('wake_status needs a list of wake ids')
+        if self.closed: raise RuntimeError('heartbeat2 runtime unloaded')
+        if self.inactive(): return {}
+        rows=read_wake_status(self.home/'plugin-data/heartbeat2/pulse.db',ids)
+        backend=serving.state(self.ctx._manager)==serving.BACKEND
+        with home_scope(self.home):
+            policy=self._last_good or self.policy()
+            tz=policy.resolved_timezone()
+        out=dict.fromkeys(ids)
+        for row in rows:
+            wid,status,reason,due=row['id'],row['status'],row['status_reason'],row['next_due_at']
+            if bool(row['backend'])!=backend:
+                out.pop(wid,None)
+                continue
+            if status=='active':
+                if row['state']=='pending' and row['error']: reason=row['error']
+                if not policy.enabled: status,reason='paused','setting_off'
+                elif row['enabled']==0: status,reason='paused','session_off'
+            if due is None and (row['dedupe_key'] or '').startswith('t:'):
+                # Its turn is queued, held or running: only that row still has the time.
+                try: due=float(row['dedupe_key'][2:])
+                except ValueError: pass
+            out[wid]={'status':status,'due':datetime.fromtimestamp(due,tz).isoformat() if due is not None else None,'reason':reason or None,
+                      'running':row['state'] in {'claimed','started'} or bool((out[wid] or {}).get('running'))}
+        return out
+
     def command(self,raw_args,*,source=None):
         from .grants import PRIVATE_ACTIONS, PRIVATE_LOCAL_UNSUPPORTED, requested_action
         action=requested_action(raw_args)
@@ -448,6 +481,8 @@ def _register_surfaces(ctx,runtime):
     # RecordingContext audits registration without ever invoking these adapters.
     def tool(args,**kwargs):
         return runtime.tool(args,**kwargs) if runtime else json.dumps({'error':'engine_unavailable'})
+    # Reached by other plugins of the profile: registry.get_entry('pulse').handler.wake_status(ids)
+    tool.wake_status=lambda ids: runtime.wake_status(ids) if runtime else {}
     ctx.register_tool(name='pulse',toolset='heartbeat2',schema=SCHEMA,handler=tool,description=DESCRIPTION)
     for name in HOOKS:
         def callback(_name=name,**kwargs):
