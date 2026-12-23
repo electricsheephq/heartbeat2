@@ -74,7 +74,7 @@ def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int |
         '- Say it now if it is urgent, if they are waiting for it, if waiting would make it late or useless, if it belongs to what you are talking about, '
         "or if the talk is light and easy. One or two short lines, the point first, in the tone of the talk. Then stop: don't repeat or re-ask what you said before. "
         "Something with a fixed time that is now or within the hour (medicine, a payment, a filing, a departure) gets one gentle line even in a tender talk. "
-        "If you still owe them an answer, don't step in front of it: give that answer first in the same message, or let this wait.",
+        "If you still owe them an answer, don't step in front of it: give that answer first in the same message, or let this wait. Only something they must act on within the hour goes first, and then the answer.",
         wait,
         # The record of who asked can be missing (a recurring wake, or one the agent moved), so the note decides.
         *([] if asked else ['- If your note says they asked for this, ' +
