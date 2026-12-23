@@ -1362,7 +1362,8 @@ class Intake:
                      o.force_silent or not o.notify) or (
                 o.outcome is None and response_text.strip().casefold() in BARE_SILENCE)
             # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
-            if o.notify and o.summary.strip() and o.summary_hash and not s.get_wake(o.wake_id).trigger_json.get('report_back'):
+            # A one-time wake speaks twice only if it was moved, so the second time is wanted (#408).
+            if o.notify and o.summary.strip() and o.summary_hash and w.kind!='at' and not w.trigger_json.get('report_back'):
                 silence=silence or any(x.delivered and x.summary.strip() and x.summary_hash==o.summary_hash and x.ended_at is not None and
                     0<=e.clock.now()-x.ended_at<=86400 for x in s.list_occurrences(o.wake_id,state='done'))
             if silence:

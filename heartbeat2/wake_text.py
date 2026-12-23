@@ -57,8 +57,9 @@ def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int |
     elif puts_left:
         wait = ("- Otherwise let it wait and send nothing, not even a question about when. " + moments +
                 'To let it wait, end the turn with outcome="progress", notify=false and next_check: this same wake then comes back by itself. '
-                'Work out the time from when they need it, and leave them room to act: 10m if it is needed within the hour, a few hours if '
-                'any time today will do. If no later time would still be of use, say it now. Keep what you found in scratch.')
+                'Work out the time from when they need it, and leave them room to act: 10m to 20m if they asked for it at this time, are waiting for '
+                'the result or need it within the hour; a few hours only if any time today will do. If no later time would still be of use, say it '
+                'now. Keep what you found in scratch.')
     elif puts_left == 0:
         wait = "- You can't put this off: say it now in one line, or end it (outcome=\"done\", notify=false) if it no longer matters."
     elif asked:

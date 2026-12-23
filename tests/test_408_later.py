@@ -222,3 +222,53 @@ def test_a_silent_end_of_an_owners_reminder_is_pointed_out(engine):
     assert 'the owner has not been told' in respond(engine)['ends']
     assert 'ends' not in respond(engine, next_check='30m') and 'ends' not in respond(engine, outcome='done')
     own = arm(engine, id='w_own_task'); assert not own.owner_requested
+
+
+def test_a_reminder_whose_turn_ends_without_an_answer_comes_back_and_finally_says_so(engine):
+    w = arm(engine, owner_requested=True, max_fires=1)
+    for n in range(LATER_MAX + 1):
+        assert engine.store.get_wake(w.id).status == 'active'
+        engine.tick(); assert len(engine.ctx.calls) == n + 1
+        start(engine); assert close(engine, 'The tool is blocked, but: call the pharmacy.') == '[SILENT]'
+        engine.clock.advance(601)
+    assert engine.store.get_wake(w.id).status == 'done'
+    engine.tick(); assert len(engine.ctx.calls) == LATER_MAX + 1
+    engine.intake.human(KEY, 'telegram')
+    told = engine.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message='hi', platform='telegram')
+    assert 'ended without an answer after several tries: "Check the task."' in told['context']
+
+
+def test_a_move_that_comes_due_while_its_turn_still_runs_is_not_lost(engine):
+    w = arm(engine); engine.tick(); start(engine); move(engine, w, 'in 5m')
+    engine.clock.advance(301); engine.tick(); assert [o.state for o in engine.store.list_occurrences(w.id)] == ['started']
+    respond(engine); close(engine); assert engine.store.get_wake(w.id).status == 'active'
+    engine.clock.advance(601); engine.tick(); assert len(engine.ctx.calls) == 2
+
+
+@pytest.mark.parametrize('how', [dict(failed=True), dict(interrupted=True), 'restart'])
+def test_a_put_off_holds_when_the_turn_is_cut_off_afterwards(engine, how):
+    w = arm(engine, owner_requested=True, max_fires=1); engine.tick(); start(engine); assert 'later' in respond(engine, next_check='45m')
+    if how == 'restart': engine.interrupt(engine.store.list_occurrences(w.id)[0], 'restart'); how = {}
+    engine.intake.on_session_end(session_id='sid', turn_id='turn', **{'completed': False, 'failed': False, 'interrupted': False, **how})
+    got = engine.store.get_wake(w.id); assert got.status == 'active' and got.next_due_at == engine.clock.now() + 45*60 and got.owner_requested
+    engine.clock.advance(45*60 + 1); engine.tick(); assert len(engine.ctx.calls) == 2 and 'you put it off 1×' in engine.ctx.calls[-1][0]
+
+
+def test_a_moved_reminder_may_say_the_same_thing_again(engine):
+    w = arm(engine); engine.tick(); start(engine); move(engine, w, 'in 1h'); respond(engine, notify=True, summary='Take the pills.'); assert close(engine) is None
+    engine.clock.advance(3601); engine.tick(); start(engine); respond(engine, notify=True, outcome='done', summary='Take the pills.'); assert close(engine) is None
+
+
+def test_moving_a_queued_reminder_to_the_time_it_already_had_still_fires_once(engine):
+    from datetime import datetime, timezone
+    w = arm(engine); engine.tick(); text = engine.ctx.calls[-1][0]
+    move(engine, w, datetime.fromtimestamp(engine.clock.now(), timezone.utc).isoformat())
+    engine.intake.pre_llm_call(session_id='sid', turn_id='turn', user_message=text, platform='telegram')
+    engine.intake.on_session_end(session_id='sid', turn_id='turn', completed=True, failed=False, interrupted=False)
+    engine.clock.advance(601); engine.tick()
+    assert len(engine.ctx.calls) == 2; start(engine); respond(engine, outcome='done', notify=True); close(engine)
+    assert engine.store.get_wake(w.id).status == 'done'
+
+
+def test_the_agents_own_wake_without_an_answer_is_not_repeated(engine):
+    w = arm(engine); engine.tick(); start(engine); close(engine); assert engine.store.get_wake(w.id).status == 'done'

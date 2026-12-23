@@ -6,7 +6,7 @@ all value and pause decisions here use structured occurrence fields.
 from dataclasses import replace
 import logging
 from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
-from .policy import cap_counts, is_keep_warm
+from .policy import cap_counts, is_keep_warm, owner_class
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration
 
 VALUABLE = {'progress','done','needs_attention'}
@@ -205,6 +205,9 @@ def pause_rule(engine,w,*,ignore_idle=False):
             'ratio' if len(history)>=12 and sum(value(engine,o) for o in history)/len(history)<.1 else None)
 
 
+UNANSWERED_RETRY_S = 10*60
+
+
 def finish(engine,wake,occurrence):
     s=engine.store
     with s.atomic():
@@ -231,11 +234,17 @@ def finish(engine,wake,occurrence):
         w=s.get_wake(w.id)
         if w.kind=='at' and w.status in {'active','paused'}:
             # A one-time wake given a new time during this turn comes back: moved with `update`, or put off from its own silent turn.
-            # This fire isn't a spent one, or a wake capped at one would never come back. A cancelled wake stays ended.
+            # The owner's own one whose turn ended with no answer at all (another plugin can block `pulse`) comes back soon, and says so
+            # when it gives up. The agent's own work isn't repeated: it may be done already.
+            # A cancelled wake stays ended.
             silent=not occurrence.delivered and not occurrence.notify and occurrence.outcome!='done'
             back=w.next_due_at if w.next_due_at is not None else engine.clock.now()+occurrence.next_check_s if occurrence.next_check_s and silent else None
+            if back is None and occurrence.outcome=='unreported' and not occurrence.delivered and owner_class(w):
+                left=engine.put_offs_left(w,settled=1)
+                if left: back=engine.clock.now()+UNANSWERED_RETRY_S
+                elif left==0: engine.notice(w.session_key,f'A one-time wake ended without an answer after several tries: "{w.note[:120]}". Tell the owner if it still matters.')
             if back is not None:
-                s.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=back,fires=max(0,w.fires-1))
+                s.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=back)
                 return
         if engine.end_max_fires(w): return
         apply(engine,w,next_check=occurrence.next_check_s,fire=occurrence)

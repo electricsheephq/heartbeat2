@@ -70,7 +70,7 @@ def test_watchdog(reminder, case, reason):
     assert (len(e.ctx.calls), w.fires) == (1 + resent, 1)
     if case in {'W1','W2','W3','W5'}: assert w.error_streak == int(case in {'W3','W5'})
     if case=='W4': assert w.status == ('failed' if tui else 'cancelled')
-    if case in {'W1','W2'}: assert w.status == 'done'
+    if case in {'W1','W2'}: assert w.status == 'active' and w.next_due_at > e.clock.now()  # No `respond`: it comes back (#408).
     notified=case in {'W3','W5','W8-owner','W8-urgent','watchdog-provider'}
     if notified: assert w.status == 'failed'
     expected = ("Reminder may not have finished; say 'again' in its Desktop chat to run it again"

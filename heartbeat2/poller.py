@@ -1287,6 +1287,7 @@ class Poller:
                     w=s.get_wake(w.id)
             if w.kind in TIME_KINDS:
                 if w.trigger_json.get('own_time') and s.span_list(wake_id=w.id, open_only=True): return
+                if one_shot(w) and s.list_occurrences(w.id,state='started'): return  # Its own turn may have just moved it (#408).
                 tz=self.policy.resolved_timezone()
                 w=self.follow_zone(w,tz,now)
                 # A report-back is due now by design and waits on holds, so the timer catch-up cutoff never misses it (#137).
@@ -1296,6 +1297,10 @@ class Poller:
                 due=time_due(w,now=now,catch_up_s=10**9 if w.trigger_json.get('report_back') or owner_reminder else self.policy.catch_up_hours*3600,
                              timezone=tz,jitter_unit=self.jitter(),**self.timing(w))
                 if due:
+                    if one_shot(w) and due.state=='pending':
+                        # Moved back to a time it already had: that row is spent, so this one needs its own key (#408).
+                        while (spent:=s.get_occurrence(w.id,due.dedupe_key)) and spent.state!='pending':
+                            due=replace(due,dedupe_key=f't:{float(due.dedupe_key[2:])+.001:.3f}')
                     pending_rows=s.list_occurrences(w.id,state='pending') if w.kind in RECURRING_KINDS and due.state=='pending' else []
                     # Pending rows absorb the tick unless all are unheld manual runs that spent an ack attempt.
                     if all(o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.attempt>=1 and o.held_since is None
@@ -1701,7 +1706,7 @@ class Poller:
         held_paused=o.state=='pending' and w.status=='paused' and (o.held_since is not None or is_watcher(w))
         if w.status!='active' and not held_paused: return 'expired' if w.status=='expired' else 'wake_inactive',False,None
         if w.expires_at is not None and now>=w.expires_at and not self.owner_turn_owed(w,now): return 'expired',False,None
-        if w.max_fires is not None and w.fires>=w.max_fires: return 'max_fires',False,None
+        if w.max_fires is not None and not one_shot(w) and w.fires>=w.max_fires: return 'max_fires',False,None
         if held_paused: return 'held_paused',True,None
         if w.cancel_on_reply and s and s.last_human_at is not None and s.last_human_at>w.created_at: return 'cancel_on_reply',False,None
         if s is None: return 'missing_session',False,None
@@ -2076,6 +2081,11 @@ class Poller:
         occurrences=[o for o in self.store.list_occurrences(w.id) if o.state!='superseded']
         if not occurrences or any(o.state in {'pending','claimed','started'} for o in occurrences): return
         o=occurrences[-1]
+        if (o.state=='interrupted' and o.next_check_s and not o.notify and o.error not in {'cancel_on_reply','session_off'}
+                and not (self.store.backend and o.error=='owner_interrupted')):
+            # The agent was told it comes back, and then the turn failed, was stopped or was cut off by a restart (#408).
+            self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=self.clock.now()+o.next_check_s)
+            return
         if o.state in {'interrupted','dead','missed'} or o.state=='skipped' and o.error in FINAL_SKIP_REASONS:
             # The owner ended these on purpose (a reply, or /pulse off), so they read as cancelled, not failed.
             if o.error in {'cancel_on_reply','session_off'} or self.store.backend and o.error=='owner_interrupted':
@@ -2188,17 +2198,20 @@ class Poller:
         if not release or release!=QUIET_ALL_DAY and release<=due: return due,False
         return (None,True) if release==QUIET_ALL_DAY or w.expires_at is not None and release>=w.expires_at else (release,True)
 
-    def put_offs_left(self,w):
-        """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this."""
+    def put_offs_left(self,w,*,settled=0):
+        """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this.
+
+        settled: 1 once the current turn is already counted."""
         if w.kind!='at' or w.trigger_json.get('builtin') or w.trigger_json.get('report_back'): return None
-        return max(0,LATER_MAX-self.times_put_off(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
+        return max(0,LATER_MAX+settled-self.times_put_off(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
 
     def times_put_off(self,w):
-        return sum(o.state=='done' and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) or o.state=='done' and o.outcome=='unreported'
+                   for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
 
     def end_max_fires(self,w):
-        """Retire a spent cap once the last running turn has settled."""
-        if w.max_fires is None or w.fires<w.max_fires: return False
+        """Retire a spent cap once the last running turn has settled. A one-time wake ends by itself, so a cap says nothing more."""
+        if w.max_fires is None or one_shot(w) or w.fires<w.max_fires: return False
         if w.status in {'active','paused'} and not any(o.state in {'claimed','started'} for o in self.store.list_occurrences(w.id)):
             if self.store.cas_wake(w.id,w.status,expected_version=w.version,status='done',status_reason='max_fires'):
                 self.cancel_occurrences(w.id,'max_fires')
