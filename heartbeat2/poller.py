@@ -37,8 +37,9 @@ PROBES_PER_TICK = 16
 MAX_PENDING_GATE_EVENTS = 10
 EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 # How far, and how often, an agent may put a one-time wake off from its own turn.
-LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 3
-UNANSWERED_RETRY_S = 10*60
+LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
+# An owner's one-time wake whose turn never answered comes back this soon, and this often.
+UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -2205,12 +2206,10 @@ class Poller:
         due=None if quiet and release==QUIET_ALL_DAY else release if quiet else due
         return (None if due is None or w.expires_at is not None and due>=w.expires_at else due),quiet
 
-    def put_offs_left(self,w,*,settled=0):
-        """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this.
-
-        settled: 1 once the current turn is already counted."""
+    def put_offs_left(self,w):
+        """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this."""
         if w.kind!='at' or w.trigger_json.get('builtin') or w.trigger_json.get('report_back'): return None
-        return max(0,LATER_MAX+settled-self.times_put_off(w)-self.times_unanswered(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
+        return max(0,LATER_MAX-self.times_put_off(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
 
     def times_put_off(self,w):
         return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
@@ -2223,9 +2222,10 @@ class Poller:
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
 
         The agent's own work isn't repeated: it may be done already. In an app the owner has seen what the turn wrote."""
-        left=self.put_offs_left(w,settled=1) if owner_class(w) and not self.store.backend else None
-        if left: return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
-        if left==0: self.notice(w.session_key,f'A one-time wake ended without an answer and will not be tried again: "{w.note[:120]}". Tell the owner if it still matters.')
+        if self.store.backend or not owner_class(w) or self.put_offs_left(w) is None: return False
+        if self.times_unanswered(w)<=UNANSWERED_MAX and self._latest_put_off(w)>=LATER_MIN_S:
+            return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
+        self.notice(w.session_key,f'A one-time wake ended without an answer and will not be tried again: "{w.note[:120]}". Tell the owner if it still matters.')
         return False
 
     def end_max_fires(self,w):

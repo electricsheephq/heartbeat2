@@ -1,7 +1,7 @@
 """A one-time wake the agent puts off from its own silent turn comes back as the same wake (#408, #407)."""
 from dataclasses import replace
 import pytest
-from heartbeat2.poller import LATER_MAX
+from heartbeat2.poller import LATER_MAX, UNANSWERED_MAX
 from test_engine import engine, session, arm, start, KEY
 from conftest import clock
 
@@ -227,7 +227,7 @@ def test_a_silent_end_of_an_owners_reminder_is_pointed_out(engine):
 
 def test_a_reminder_whose_turn_ends_without_an_answer_comes_back_and_finally_says_so(engine):
     w = arm(engine, owner_requested=True, max_fires=1)
-    for n in range(LATER_MAX + 1):
+    for n in range(UNANSWERED_MAX + 1):
         assert engine.store.get_wake(w.id).status == 'active'
         engine.tick(); assert len(engine.ctx.calls) == n + 1
         assert (f'ended without an answer ({n}×)' in engine.ctx.calls[-1][0]) == bool(n) and 'you put it off' not in engine.ctx.calls[-1][0]
@@ -235,7 +235,7 @@ def test_a_reminder_whose_turn_ends_without_an_answer_comes_back_and_finally_say
         assert close(engine, 'The tool is blocked, but: call the pharmacy.') == '[SILENT]'
         engine.clock.advance(601)
     assert engine.store.get_wake(w.id).status == 'done'
-    engine.tick(); assert len(engine.ctx.calls) == LATER_MAX + 1
+    engine.tick(); assert len(engine.ctx.calls) == UNANSWERED_MAX + 1
     engine.intake.human(KEY, 'telegram')
     told = engine.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message='hi', platform='telegram')
     assert 'ended without an answer and will not be tried again: "Check the task."' in told['context']
@@ -311,3 +311,11 @@ def test_a_put_off_that_would_come_back_after_the_wake_expires_is_refused(engine
     w = arm(engine, expires_at=engine.clock.now() + 605); engine.policy = replace(engine.policy, wake_spacing_minutes=11)
     engine.tick(); start(engine); result = respond(engine, next_check='5m')
     assert 'later' not in result and 'NOT put off' in result['clamped']['next_check'] and 'expires' in result['clamped']['next_check']
+
+
+def test_put_offs_and_unanswered_turns_have_their_own_limits(engine):
+    w = arm(engine, owner_requested=True)
+    for _ in range(UNANSWERED_MAX):
+        engine.tick(); start(engine); close(engine); engine.clock.advance(601)
+    engine.tick(); start(engine); assert 'later' in respond(engine, next_check='10m'); close(engine)
+    assert engine.put_offs_left(engine.store.get_wake(w.id)) == LATER_MAX - 1
