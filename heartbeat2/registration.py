@@ -59,9 +59,9 @@ EVENTS={'kanban_task_completed':'kanban_completed','kanban_task_blocked':'kanban
         'api_request_error':'api_error'}
 
 
-JOB_CHANGE_REFUSED=('Nothing was changed. In a turn you started yourself, Hermes would show the owner a card for this and hold the chat '
-                    'until they tap it. If the change matters, say in your message what you would change and why, and ask. '
-                    'Change the job when the owner answers.')
+JOB_CHANGE_REFUSED=('Nothing was saved. In a turn you started yourself, Hermes would show the owner a card for this and hold the chat '
+                    'until they tap it. Do not retry, and do not remove a job to replace it. If this matters, ask the owner in your '
+                    'reply (respond with notify=true) and do it when they answer.')
 
 
 @lru_cache(maxsize=1)
@@ -271,18 +271,20 @@ class Runtime:
         platforms={platform,session_env('HERMES_SESSION_PLATFORM')}-{''}
         return any(p not in LOCAL_SURFACES|{'cli','local','subagent'} for p in platforms)
 
-    def _refuse_job_card(self,tool_name='',args=None,session_id='',**_):
-        """Refuse a job change in a turn HeartBeat started: its card would hold the chat for the whole approvals.timeout.
+    def _refuse_job_card(self,tool_name='',args=None,session_id='',turn_id='',**_):
+        """Refuse a new or changed job in a turn HeartBeat started: its card would hold the chat for the whole approvals.timeout.
 
         Hermes runs this before every tool call and blocks all tools for a while if it hangs, so it only reads memory:
         no engine is opened, no lock taken, no database touched."""
         if tool_name!='cronjob_manage' or not isinstance(args,dict) or not job_cards(): return None
-        if str(args.get('action') or '').strip().lower() not in ('update','resume'): return None
+        if str(args.get('action') or '').strip().lower() not in ('create','update','resume'): return None
         for engine in (self._engine,self._other_engine):
             if engine is None: continue
-            flight=engine.intake.flights.get(session_id) or engine.intake.children.get(session_id)
+            flight=engine.intake.flights.get(session_id)
+            # A locked database can leave an ended wake's flight behind; the owner's next turn has another id.
+            if flight is None or flight.turn_id and turn_id and flight.turn_id!=turn_id: continue
             # An owner who wrote into the turn is there to answer the card.
-            if flight is not None and not flight.owner_replied: return {'action':'block','message':JOB_CHANGE_REFUSED}
+            if not flight.owner_replied: return {'action':'block','message':JOB_CHANGE_REFUSED}
         return None
 
     def hook(self,name,**kwargs):
@@ -484,6 +486,8 @@ def _register_surfaces(ctx,runtime):
         return runtime.tool(args,**kwargs) if runtime else json.dumps({'error':'engine_unavailable'})
     ctx.register_tool(name='pulse',toolset='heartbeat2',schema=SCHEMA,handler=tool,description=DESCRIPTION)
     for name in HOOKS:
+        # Hermes blocks a tool when this hook is slow, so a version without the card doesn't get it at all.
+        if name=='pre_tool_call' and not job_cards(): continue
         def callback(_name=name,**kwargs):
             return runtime.hook(_name,**kwargs) if runtime else None
         ctx.register_hook(name,callback)

@@ -643,14 +643,18 @@ def seed_job(rig):
     return found[1]
 
 
+def jobs_file(rig):
+    return rig.gateway.hermes_home / "cron/jobs.json"
+
+
 def job_minutes(rig, job):
-    data = json.loads((rig.gateway.hermes_home / "cron/jobs.json").read_text())
+    data = json.loads(jobs_file(rig).read_text())
     rows = data["jobs"] if isinstance(data, dict) else data
     return next(r for r in rows if r["id"] == job)["schedule"]["minutes"]
 
 
 def test_a_job_change_in_a_wake_never_waits_on_a_card(make_rig):
-    # From v1.1.0 Hermes asks the owner on a card before a model changes a job. In a wake nobody may be there, and the
+    # From v1.1.0 Hermes asks the owner on a card before a model changes a job or adds one that can act. In a wake nobody may be there, and the
     # chat would wait for the whole approvals.timeout.
     from tests.fakes.fake_llm_provider import Text, ToolCall
 
@@ -666,14 +670,17 @@ def test_a_job_change_in_a_wake_never_waits_on_a_card(make_rig):
 
     wid = rig.arm()
     before = rig.visible_ids()
-    rig.director.wake_script.actions = [change("every 3h"), rig.director.respond()]
+    acting = ToolCall("cronjob_manage", {"action": "create", "name": "greeting-2", "prompt": "Tidy up", "schedule": "every 5h",
+                                         "enabled_toolsets": ["terminal"]})
+    rig.director.wake_script.actions = [acting, change("every 3h"), rig.director.respond()]
     row = rig.settled(wid)
     rig.director.wake_script.raise_errors("job change")
     assert row["state"] == "done" and row["delivered"] == 1, (row, results())
     shown = rig.new_visible(before)
     assert not any("greeting" in t for t in shown), shown
     if cards:
-        assert any("Nothing was changed" in r and "ask" in r for r in results()), results()
+        refused = [r for r in results() if "Nothing was saved" in r and "ask the owner" in r]
+        assert len(set(refused)) == 1 and "greeting-2" not in jobs_file(rig).read_text(), results()
         assert job_minutes(rig, job) == 120
     else:
         assert job_minutes(rig, job) == 180
