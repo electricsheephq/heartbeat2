@@ -64,7 +64,8 @@ def test_asleep_from_exactly_n_days_and_awake_without_a_record(engine):
 
 
 @pytest.mark.parametrize('changes,expected', [
-    (dict(kind='at'), ('asleep', False)),
+    (dict(kind='at'), ('held_asleep', True)),
+    (dict(kind='at', creator='user', agent_edited=True), ('asleep', False)),
     (dict(kind='every'), ('asleep', False)),
     (dict(kind='subagent_done'), ('held_asleep', True)),
     (dict(kind='at', creator='user'), ('', None)),
@@ -80,13 +81,13 @@ def test_the_gate_while_asleep(engine, changes, expected):
     if reason: assert defer is expected[1]
 
 
-def test_an_agent_one_shot_is_dropped_and_ended(engine):
+def test_an_agent_one_shot_waits_for_the_owner(engine):
     w = arm(engine, 'at')
     away(engine)
     engine.tick()
     w = engine.store.get_wake(w.id)
-    assert w.status != 'active' and not engine.ctx.calls
-    assert [o.error for o in engine.store.list_occurrences(w.id)] == ['asleep']
+    assert w.status == 'active' and not engine.ctx.calls
+    assert [(o.state, o.error) for o in engine.store.list_occurrences(w.id)] == [('pending', 'held_asleep')]
 
 
 def test_days_of_sleep_leave_recurring_work_and_roles_untouched(engine):

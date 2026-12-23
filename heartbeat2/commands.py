@@ -481,7 +481,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
         'in_flight':'another wake is running','provider_unavailable':'provider unavailable','dm_only':'DMs only',
         'plugin_off':'HeartBeat 2.0 is off in settings','paused_all':'HeartBeat 2.0 is paused',
         'not_before':'waiting to retry a failed delivery' if retry else 'waiting out an earlier hold',
-        'app_closed':'the app window is closed',
+        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_asleep':'chat asleep until you write',
         AWAITING_OWNER:AWAITING_OWNER_TEXT,
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}

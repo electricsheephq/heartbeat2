@@ -136,20 +136,20 @@ def test_asleep_it_waits_for_the_owner(engine, between):
 
 
 def test_no_message_and_no_turn_beyond_the_limits(engine):
-    """A busy day: 40 promises, 6 messages and 10 turns allowed, and an owner who never answers."""
-    e = engine; limit(e, max_messages_per_day=6, max_model_wakes_per_day=10, max_unanswered=2)
-    made = [arm(e, note=f'Promise {n}.', next_due_at=e.clock.now() + 60 * n) for n in range(40)]
+    """A dozen promises at once, 6 messages and 4 turns a day allowed, and an owner who never answers."""
+    e = engine; limit(e, max_messages_per_day=6, max_model_wakes_per_day=4, max_unanswered=2)
+    made = [arm(e, note=f'Promise {n}.', next_due_at=e.clock.now() + 60 * n) for n in range(12)]
     spoken, days = 0, {}
-    for _ in range(3 * 24 * 12):
+    for _ in range(3 * 24 * 6):
         n = len(e.ctx.calls); e.tick(); assert len(e.ctx.calls) - n <= 1
         if len(e.ctx.calls) > n:
             spoken += turn(e, summary=f'Result {n}.') is None
             day = int(e.clock.now() // DAY); days[day] = days.get(day, 0) + 1
-        e.clock.advance(300)
+        e.clock.advance(600)
     assert spoken == 2 and e.store.get_session(KEY).unanswered_count == 2  # Two went out, and then the mute held the rest.
-    assert set(days.values()) == {10} and len(e.ctx.calls) == 40 and all(status(e, w) == 'done' for w in made)
-    assert len({c[0].split('Your note: ')[1].split('\n')[0] for c in e.ctx.calls}) == 40  # Each ran once.
-    assert len(e.store.held_reports(KEY)) == 38
+    assert list(days.values()) == [4, 4, 4] and all(status(e, w) == 'done' for w in made)
+    assert len({c[0].split('Your note: ')[1].split('\n')[0] for c in e.ctx.calls}) == 12  # Each ran once.
+    assert len(e.store.held_reports(KEY)) == 10
 
 
 # --- quiet hours -----------------------------------------------------------------------------------------------------
@@ -299,7 +299,7 @@ def test_a_put_off_while_messages_are_held_does_not_say_they_are_told_now(engine
 def test_the_receipt_is_true(engine):
     e = engine; mute(e)
     receipt = e.tool.handle({'action': 'create', 'note': 'n', 'trigger': {'kind': 'at', 'at': 'in 2h'}})['receipt']
-    assert 'dropped' not in receipt and "Muted: unless you reply first, it works silently and you hear of it after your next message." in receipt
+    assert 'dropped' not in receipt and "Muted: it runs silently; the result waits for your reply." in receipt
     assert len(receipt) <= 240
 
 

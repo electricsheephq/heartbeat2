@@ -6,7 +6,7 @@ import re
 
 from .clock import Clock
 from .model import Wake, Occurrence, Session, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER
-from .policy import LOCAL_SURFACES, owner_requested, agreed_watcher, owner_class
+from .policy import LOCAL_SURFACES, is_promise, owner_requested, agreed_watcher, owner_class
 from .schedule import zone
 
 HOLD_LABELS = {
@@ -189,6 +189,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         if occurrence.held_reason==AWAITING_OWNER:
             merged = f'; {occurrence.held_matches} matches merged' if occurrence.held_matches > 0 else ''
             lines.append(f'Held since {since:%H:%M}, waiting for a message in this chat{merged}.')
+        elif is_promise(wake):  # It can have waited for days, and nothing merges into it.
+            lines.append(f'Held since {since:%a %d %b %H:%M} ({reason}).')
         else:
             lines.append(f'Held since {since:%H:%M} ({reason}); {occurrence.held_matches} matches merged.')
     recent = ", ".join(list(recent_outcomes)[-3:]) or "none"
@@ -235,7 +237,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         lines.append(f'Messages are held right now ({message_labels[message_held]}). Your work still counts; '
                      "if the owner should hear about this, respond with notify=true, an outcome other than no_change, and a plain-sentence summary: nothing is sent now, but HeartBeat keeps the summary and hands it back on the owner's next message"
                      + ((", or in one report-back turn once messages can be sent" if message_held != 'unanswered' else '')
-                        if wake.kind in PROBE_KINDS | EVENT_KINDS else " or a later role or own-time turn that can send") + ". Keep it in your notes too.")
+                        if wake.kind in PROBE_KINDS | EVENT_KINDS or is_promise(wake) else " or a later role or own-time turn that can send")
+                     + (". This one-time wake ends with this turn, so put all they need in the summary." if is_promise(wake) else ". Keep it in your notes too."))
         if session.platform in LOCAL_SURFACES:
             lines.append('This app window shows anything you write, so reply with exactly [SILENT] and nothing else, '
                          'even when you respond with notify=true: HeartBeat keeps the summary, not your reply.')

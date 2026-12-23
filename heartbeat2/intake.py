@@ -1572,9 +1572,13 @@ class Intake:
             if delivered and not s.backend: self.reply_ended[key]=(o.id,e.clock.now())
             if w.trigger_json.get('own_time') and private_chat(s, session):
                 s.bridge_count_untouched(vars(f).setdefault('bridge_touches', set()))
-            from .policy import is_watcher, holds_messages
+            from .policy import is_watcher, is_promise, holds_messages
             from .store import HELD_REPORT_OUTCOMES
-            if (is_watcher(w) and holds_messages(w) and o.held_reason.startswith('message_held:')
+            # The agent's own one-time wake is reported the same way after the message limit; under the mute, and after a turn
+            # the owner joined, its result waits for their next message.
+            reported=is_watcher(w) and holds_messages(w) or (is_promise(w) and not f.owner_replied
+                and not e.policy.unanswered_gate(w,s.get_session(key).unanswered_count))
+            if (reported and o.held_reason.startswith('message_held:')
                     and o.notify and not delivered and o.summary.strip() and o.outcome in HELD_REPORT_OUTCOMES):
                 e.arm_report_back(key)
             shown=s.get_meta('report_shown:'+o.id)

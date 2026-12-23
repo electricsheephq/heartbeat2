@@ -222,7 +222,7 @@ def test_again_preserves_classification(reminder, fields):
     assert (rearmed.parent_wake_id, rearmed.depth) == (original.parent_wake_id, original.depth)
 
 
-def test_asleep_urgent_wake_skips_without_notice(reminder):
+def test_asleep_urgent_wake_waits_without_notice(reminder):
     e, wid, sends = reminder(owner=False, urgent=True, start_turn=False)
     e.policy = replace(e.policy, sleep_after_days=1)
     chat = e.store.get_session(CHAT)
@@ -231,7 +231,7 @@ def test_asleep_urgent_wake_skips_without_notice(reminder):
     e.tick()
     assert e.notifications.idle.wait(2)
     o, = e.store.list_occurrences(wid)
-    assert (o.state, o.error) == ('skipped', 'asleep')
+    assert (o.state, o.error) == ('pending', 'held_asleep')
     assert sends == []
 
 
