@@ -61,3 +61,21 @@ the simulator has no loopback URL stub, and B1 adds no network. The command
 fixture is an allowlisted read-only status-file reader. New observation and
 stored-wake bars are hard gates alongside delivery counts and required windows.
 No-op, ignored and error ladders must pause and expose exactly one owner card.
+
+## Random sequences
+
+`python -m bench.sequences.run --reminders 1000 --jobs 2 --out DIR` plays random sequences of ordinary life and
+trouble against the real poller, store, tool, commands and hooks, and checks every one-time reminder set by or for
+the owner. `bench/sequences/oracle.py` holds the rules, written from the README and the usage skill; it never looks
+at the engine. A reminder must not be lost, sent twice for one due time, or silently late; stopped means silent; and
+once trouble ends, whatever is due runs or is visibly parked.
+
+A failing sequence is cut down to its shortest form and written to `DIR/seed-N.json` with its trace. A seed always
+gives the same sequence. Faults that are open and known are counted by name and don't fail the run; each has one
+example in `known-N.json`. The **Random sequences** workflow plays the many; `tests/test_random_sequences.py` keeps
+a few fixed seeds in the normal suite.
+
+What it does not show: Hermes itself is a stand-in (its queue, busy handling, restarts and delivery record are
+modelled), so are the model and the platforms. It plays Telegram one-to-one chats only: no groups, topics, Desktop
+or TUI chats, no keep-warm, own time or private chats. The database lives in memory (`--on-disk` uses a file), and
+idle ticks are skipped.
