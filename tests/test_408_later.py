@@ -211,8 +211,8 @@ def test_quiet_hours_past_the_expiry_or_all_day_refuse_the_put_off(engine):
 
 def test_the_return_never_passes_the_wakes_own_time_limit(engine):
     bound = engine.policy.max_reminder_days*86400
-    w = arm(engine, owner_requested=True, expires_at=None, created_at=engine.clock.now() - bound + 1800)
-    assert engine.policy.due_bound_s(w) == bound
+    w = arm(engine, owner_requested=True, expires_at=None, next_due_at=engine.clock.now() + bound - 1800)
+    assert engine.policy.due_bound_s(w) == bound; engine.clock.advance(bound - 1800); engine.intake.human(KEY, 'telegram')
     got, result, _ = fire(engine, w, next_check='6h')
     assert got.next_due_at < got.created_at + bound and 'before it expires' in result['clamped']['next_check']
 
