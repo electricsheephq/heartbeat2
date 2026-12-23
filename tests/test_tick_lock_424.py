@@ -49,15 +49,15 @@ def busy_settings(e):
 
 def longest_transaction(e):
     """The most statements of one tick inside one write transaction."""
-    c, held = e.store.connection, []
+    c, held, outside = e.store.connection, [], []
     def count(sql):
         if sql.startswith('BEGIN'): held.append(0)
         if c.in_transaction or sql.startswith('BEGIN'): held[-1] += 1
-        else: assert not sql.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE')), f'a write outside a transaction: {sql}'
+        elif sql.lstrip().upper().startswith(('INSERT', 'UPDATE', 'DELETE')): outside.append(sql)  # SQLite swallows an assert here
     e.clock.advance(5); c.set_trace_callback(count)
     try: e.tick()
     finally: c.set_trace_callback(None)
-    assert e.store.get_meta('last_error') == ''
+    assert e.store.get_meta('last_error') == '' and outside == []
     return max(held)
 
 

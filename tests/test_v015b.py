@@ -18,7 +18,7 @@ NUMERIC_FIELDS = tuple(f.name for f in fields(Policy)
                        if type(getattr(Policy(), f.name)) in (int, float))
 # The widest value per field runs by default; HEARTBEAT2_FUZZ_FULL=1 adds the rest.
 FUZZ_VALUES = (10**6, 10**9, 10**12, 10**18) if os.environ.get('HEARTBEAT2_FUZZ_FULL') else (10**18,)
-BOUNDS = {'ledger_days': 36500, 'min_interval_minutes': 525600, 'agent_ungated_floor_minutes': 525600, 'noop_backoff_factor': 100, 'noop_max_backoff_hours': 8760, 'probe_floor_seconds': 604800, 'max_lifetime_days': 3650, 'checkin_after_hours': 8760}
+BOUNDS = {'ledger_days': 36500, 'min_interval_minutes': 525600, 'agent_ungated_floor_minutes': 525600, 'noop_backoff_factor': 100, 'noop_max_backoff_hours': 8760, 'probe_floor_seconds': 604800, 'max_lifetime_days': 3650, 'checkin_after_hours': 8760, 'engagement_window_hours': 8760}
 
 
 def arm_kind(e, kind):
