@@ -2215,11 +2215,11 @@ class Poller:
         return (None if due is None or w.expires_at is not None and due>=w.expires_at else due),quiet
 
     def put_off_until(self,w,o):
-        """When a put-off wake is due again. The rest of the turn, or a restart, may have used up the time before it expires.
+        """When a put-off wake is due again: at the time the agent was told, even if the turn or a restart has used it up.
 
-        Due before the expiry even if that has passed: an owner's own reminder is then still owed its turn."""
-        due=self.clock.now()+o.next_check_s
-        return due if w.expires_at is None else min(due,w.expires_at-60)
+        Then it runs at the next tick; that time was before the expiry, so an owner's own reminder is still owed its turn."""
+        promised=self.store.get_meta('back_at:'+o.id)
+        return float(promised) if promised else self.clock.now()+o.next_check_s
 
     def put_offs_left(self,w):
         """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this."""
@@ -2250,7 +2250,9 @@ class Poller:
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
 
         The agent's own work isn't repeated: it may be done already. In an app the owner has seen what the turn wrote."""
-        if self.store.backend or not owner_class(w) or self.put_offs_left(w) is None: return False
+        chat=self.store.get_session(w.session_key)
+        if self.store.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS: return False
+        if not owner_class(w) or self.put_offs_left(w) is None: return False
         if self.times_unanswered(w)<=UNANSWERED_MAX and self._latest_put_off(w)>=LATER_MIN_S:
             return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
         from .wake_text import escape_text

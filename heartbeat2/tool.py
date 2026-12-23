@@ -631,6 +631,9 @@ class Tool:
                     updated=e.store.get_wake(w.id)
                     if action=='update' and (w.kind!=updated.kind or w.trigger_json!=updated.trigger_json or w.next_due_at!=updated.next_due_at):
                         e.recheck_pending(w,updated)
+                        if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
+                            for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
+                                if own.state=='started' and own.next_check_s: e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])
@@ -1060,6 +1063,7 @@ class Tool:
         result={'ok':True,'clamped':clamps}
         if w.kind=='at' and changes['next_check_s']:
             due,quiet=e.comes_back(w,changes['next_check_s'])
+            e.store.set_meta('back_at:'+o.id,str(due))  # What the agent is told is what happens, however long the turn still runs.
             back=f"{datetime.fromtimestamp(due,zone(e.policy.resolved_timezone())):%a %H:%M}"
             result['later']=(f'Put off, but quiet hours hold it until {back}. If that is too late, respond again with notify=true and say it now.' if quiet else
                              f'Put off: this same wake comes back about {back}. Nothing is sent now.')
