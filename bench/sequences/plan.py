@@ -10,9 +10,9 @@ ZONES = ('UTC', 'Europe/Paris', 'America/New_York', 'Asia/Kolkata', 'Australia/L
 QUIET = ('22:00-08:00', '22:00-08:00', '', '23:30-06:15', '01:00-03:00')
 CLOCK_CHANGES = ('2026-10-25', '2026-11-01', '2027-03-14', '2027-03-28', '2027-04-04')  # Europe, New York, New York, Europe, Lord Howe
 TROUBLE = {'inject': 12, 'die': 8, 'kill': 4, 'restart': 4, 'reload': 2, 'second': 2, 'sleep': 3, 'jump': 3, 'lock': 2, 'provider': 3,
-           'estop': 1, 'stop': 3, 'switch': 2, 'bad turn': 6}
+           'estop': 1, 'stop': 3, 'switch': 3, 'return': 2, 'bad turn': 6}
 LIFE = {'write': 10, 'burst': 2, 'move': 4, 'cancel': 3, 'pause': 2, 'resume': 2, 'cmd off': 1, 'cmd pause all': 1, 'quiet': 1, 'zone': 1,
-        'new': 1, 'compact': 2, 'why': 1}
+        'new': 5, 'compact': 2, 'why': 1}
 
 
 def pick(rng, weights): return rng.choices(list(weights), list(weights.values()))[0]
@@ -82,6 +82,17 @@ def make(seed):
         t = rng.random() * days * 86400 if rng.random() < spare else due + rng.choice((-1, 1, 1)) * spread(rng, 1, 1200)
         return max(1, t), name, chat
 
+    def as_it_starts():
+        """Just when a reminder has gone to Hermes, and Hermes is slow to begin with it."""
+        due, name, chat = rng.choice(dues)
+        slow = spread(rng, 5, 3000)
+        at(max(1, due - 600), 'inject', mode='late', s=slow)
+        return max(1, due + spread(rng, 1, slow)), chat
+
+    def goes_on(t, chat):
+        """The owner opened that conversation to talk in it."""
+        for _ in range(rng.choice((0, 0, 1, 3, 10))): t += spread(rng, 20, 900); at(t, 'write', chat=chat, dur=spread(rng, 5, 300))
+
     for _ in range(rng.randint(0, 12)):
         t, name, chat = near(); what = pick(rng, LIFE); dur = spread(rng, 5, 900)
         if what in ('write', 'burst'):
@@ -98,8 +109,18 @@ def make(seed):
         elif what == 'zone': at(t, 'setting', **({'zone': rng.choice(ZONES)} if rng.random() < .6 else {'quiet': rng.choice(QUIET)}))
         elif what == 'why': at(t, 'cmd', chat=chat, text='status')
         else:
-            at(t, what, chat=chat)
-            if what == 'new' and rng.random() < .5: at(t + spread(rng, 60, 90000), 'cmd', chat=chat, text='resume orphaned')
+            if what == 'new':
+                roll = rng.random()
+                if roll < .3: t, chat = as_it_starts()
+                elif roll < .5: due, _, chat = rng.choice(dues); t = max(1, due + spread(rng, 1, 30))  # Its turn runs.
+                if rng.random() < .2: at(max(1, t - spread(rng, 1, 60)), 'stop', chat=chat)
+                more = {**({'hang': spread(rng, 2, 120)} if rng.random() < .2 else {}), **({'begun': 'old'} if rng.random() < .4 else {})}
+                if 'begun' in more and rng.random() < .5: more['compact'] = rng.choice(('before', 'after'))
+                at(t, 'new', chat=chat, **more)
+                goes_on(t, chat)
+                if rng.random() < .2: at(t + spread(rng, 1, 1200), 'new', chat=chat)
+                if rng.random() < .1: at(t + spread(rng, 60, 90000), 'return', chat=chat)
+            else: at(t, what, chat=chat)
     if rng.random() < .3:
         for _ in range(rng.randint(1, 3)):
             trigger = rng.choice(({'kind': 'every', 'every': '1h'}, {'kind': 'self'}, {'kind': 'subagent_done'}))
@@ -119,7 +140,10 @@ def make(seed):
         elif what == 'jump': at(t, what, s=rng.choice((-1, 1)) * spread(rng, 5, 90000))
         elif what in ('lock', 'estop'): at(t, what, s=spread(rng, 5, 600))
         elif what == 'provider': at(t, what, s=spread(rng, 60, 30000), kind=rng.choice(('rate_limit', 'quota', 'overloaded')))
-        elif what in ('stop', 'switch'): at(t, what, chat=chat)
+        elif what in ('stop', 'switch', 'return'):
+            if what == 'return' and rng.random() < .5: t, chat = as_it_starts()
+            at(t, what, chat=chat)
+            if what == 'return': goes_on(t, chat)
 
     steps, now = [], 0
     for t, _, step in sorted(events, key=lambda e: e[:2]):

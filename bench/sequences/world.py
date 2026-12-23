@@ -39,6 +39,12 @@ class Chat:
         self.turn, self.queue, self.told, self.log = None, [], [], []
         self.off, self.quiet, self.wakes, self.hermes_until = False, ('default', ''), [], 0.0  # wakes: when each one began, by the wall clock
         self.claimed = 0.0   # until then, ten quiet minutes, HeartBeat takes a wake whose start it never saw for still on its way
+        self.moving = set()  # the wakes that go along to the new conversation, until it is told
+        self.lost = self.left = False  # Hermes lost a prompt; the chat went to another conversation, and HeartBeat has not seen it yet
+        self.hushed = False  # HeartBeat was off here meanwhile: the new conversation may hear of the moves later, or never
+        self.home = self.sid # the conversation HeartBeat knows this chat to be in
+        self.visited = False # a reminder's turn has run elsewhere since, and only that reminder went along
+        self.past = [f'before-{name}']  # earlier conversations
         self.stirs = []      # (when by the wall clock, the wake or '') for every message of the owner and every wake
         self.untold = False  # a turn's start hook had taken the waiting notices when the process died in it
         self.deaf = None  # (the process that ran its last turn, why HeartBeat does not know that this turn has ended)
@@ -55,6 +61,8 @@ class Turn:
         self.answer, self.trying, self.put_off, self.summary, self.ends, self.folded = None, None, None, '', 0.0, False
         self.began, self.ended, self.since = 0.0, float('inf'), 0.0  # wall time, and seconds passed
         self.paused = False   # its own reminder was paused in it
+        self.stale = False   # /new came before its end: Hermes throws its reply away
+        self.broken_off = 0.0  # when /new did that
         self.outran = self.slow = self.known = False  # known: its start hook has come back
         self.waiting = False  # for the first answer of the model
         self.worked = False   # it may have begun its work
@@ -137,11 +145,14 @@ class World:
     def inside(self, process, chat=None, sid=''):
         """Run engine code in one process, for one chat; the process may die in it."""
         process.enter()
+        before = dict(ENV)
         if chat: ENV.update(HERMES_SESSION_KEY=chat.key, HERMES_SESSION_PLATFORM='telegram', HERMES_SESSION_CHAT_TYPE='dm',
                             HERMES_SESSION_CHAT_ID=chat.name, HERMES_SESSION_ID=sid or chat.sid)
         try: yield process.engine
         except Died: self.died(process)
-        finally: ENV.clear()
+        finally:
+            ENV.clear()
+            ENV.update(before)
 
     def died(self, process):
         how = self.after_death
@@ -262,7 +273,7 @@ class World:
             return False
         self.injections.append(self.now); chat.wakes.append(self.now)
         item = {'text': text, 'ready': self.clock.passed + mode.get('s', 0), 'process': Process.current, 'wake': True}
-        if kind == 'lose': chat.hermes_until = self.now + 4260
+        if kind == 'lose': chat.hermes_until, chat.lost = self.now + 4260, True
         else: chat.queue.append(item)
         if kind == 'twice': chat.queue.append(dict(item))
         if kind == 'die':
@@ -272,6 +283,7 @@ class World:
 
     def begin(self, chat, item):
         process = item['process'] or self.front
+        chat.sid = self.tip(chat.sid)  # A turn that was cut off after it compacted left the chat on the old id.
         text, reminder, script = item['text'], None, item.get('script') or {}
         wake = item.get('wake', False)
         if wake:
@@ -280,20 +292,34 @@ class World:
             else: script = {'answer': [{'outcome': 'progress', 'notify': False}]}
         self.turns += 1
         self.oracle.stirred(chat, self.now)
+        moved = [] if wake else [self.still_moving(chat)]
+        if self.down: return chat.queue.insert(0, {**item, 'process': None})  # It died in that list.
         turn = chat.turn = Turn(self.turns, chat, process, script, reminder=reminder, wake=wake)
+        if 'sid' in item: turn.sid, turn.stale = item['sid'], True
+        elif chat.left:
+            chat.left = False
+            if chat.lost: chat.hermes_until, chat.lost = min(chat.hermes_until, self.now + 660), False  # What was lost with the old conversation comes again in ten minutes.
         turn.due = reminder and reminder.due
         turn.outran = item['process'] is None and not process.ticked  # Hermes kept the prompt over a restart and was quicker than the scheduler.
         turn.began, turn.since, turn.ends = self.now, self.clock.passed, self.clock.passed + script.get('dur', 20)
         row = turn.row = {'role': 'user', 'content': text, **({'display_kind': 'internal_notification'} if wake else {'platform_message_id': item['mid']})}
-        with self.inside(process, chat) as engine:
+        with self.inside(process, chat, turn.sid) as engine:
             turn.unseen = self.locked_out
             if reminder and turn.unseen: turn.due.unstarted = True
             if wake and not turn.unseen: chat.claimed = 0.0
-            result = engine.intake.pre_llm_call(session_id=chat.sid, turn_id=turn.id, user_message=text, platform='telegram', conversation_history=[row])
+            result = engine.intake.pre_llm_call(session_id=turn.sid, turn_id=turn.id, user_message=text, platform='telegram', conversation_history=[row])
             turn.known, context = True, (result or {}).get('context', '')
             turn.void = context == VOID_TURN
             if wake and not turn.void: chat.wakes.append(self.now)
             if not wake and context: chat.told.append(context)
+            if not turn.unseen and not turn.stale:
+                if wake: chat.visited = chat.visited or turn.sid != chat.home
+                else: chat.home, chat.visited = turn.sid, False
+            if not wake and not turn.unseen and not turn.stale and not self.estop:
+                chat.hushed = chat.hushed or chat.off
+                if not chat.hushed: self.oracle.told_of_moves(chat, context, [n for n, _ in moved] + [self.still_moving(chat)[0]], moved[0][1])
+                if not chat.off and 'moved to this one' in context: chat.hushed = False
+                chat.moving = set()
             self.log('begin', chat=chat.name, turn=turn.id, wake=marker(text)[0] if wake else '', ref=reminder.ref if reminder else '', void=turn.void)
             if reminder: self.oracle.started(reminder, turn, text, self.now)
             if self.provider:
@@ -343,6 +369,7 @@ class World:
                 text = f'Reply of {turn.id}.'
                 out = engine.intake.transform_llm_output(response_text=text, session_id=turn.sid, turn_id=turn.id, platform='telegram')
                 posted = (text if out is None else out) != '[SILENT]'
+                posted = posted and not turn.stale
                 if posted and script.get('refused'): posted = self.refuse(chat, turn)
                 elif posted: chat.log.append((self.now, turn.id))
                 self.log('end', turn=turn.id, posted=posted, ref=reminder.ref if reminder else '')
@@ -356,14 +383,16 @@ class World:
             else:
                 self.log('end', turn=turn.id, how=end)
                 if reminder: self.oracle.cut_off(reminder, turn, self.now, end)
-                why = {'fail': '', 'limit': '', 'stop': 'interrupted_by_user', 'restart': 'interrupted_during_api_call(gateway_shutdown)' if turn.waiting or not script.get('early')
+                why = {'fail': '', 'limit': '', 'stop': 'interrupted_by_user', 'new': 'interrupted_by_user', 'restart': 'interrupted_during_api_call(gateway_shutdown)' if turn.waiting or not script.get('early')
                        else 'interrupted_by_system(gateway_shutdown)'}[end]  # What Hermes says during a model call, and between two.
                 engine.intake.on_session_end(session_id=turn.sid, turn_id=turn.id, completed=False, failed=end in ('fail', 'limit'), interrupted=end not in ('fail', 'limit'),
                                              turn_exit_reason=why, platform='telegram')
         chat.deaf = (turn.process, LOCKED) if self.locked_out else chat.deaf if turn.unseen else None  # The end of a turn it does not know tells it nothing.
         if reminder and chat.deaf: turn.due.deaf = chat.deaf[1]
         if turn.wake and turn.unseen or chat.claimed > turn.since: chat.claimed = self.clock.passed + 700
-        if chat.turn is turn: chat.turn = None
+        if chat.turn is turn:
+            chat.turn = None
+            if not turn.stale and end not in ('stop', 'restart', 'new'): chat.sid = turn.sid
         self.soon()
 
     def refuse(self, chat, turn):
@@ -380,9 +409,11 @@ class World:
         return False
 
     def compact(self, chat):
-        old, chat.sid = chat.sid, f'{chat.sid}+'
-        if chat.turn: chat.turn.sid = chat.sid
-        self.tips[old] = chat.sid
+        """In a turn the new id is the turn's own at first; the chat gets it when the turn has ended."""
+        old = chat.turn.sid if chat.turn else chat.sid
+        self.tips[old] = f'{old}+'
+        if chat.turn: chat.turn.sid = self.tips[old]
+        else: chat.sid = self.tips[old]
 
     # The agent's tool
     def ask(self, chat, turn, ask, steered=False):
@@ -399,7 +430,8 @@ class World:
         elif r is None or r.chat is not chat: return
         elif what == 'move':
             args = {'action': 'update', 'id': r.wid, 'trigger': {'kind': 'at', 'at': f'in {ask["in"]}s'}, 'owner_asked': steered or not turn.wake}
-        elif what == 'pause': args = {'action': 'pause', 'id': r.wid, **({'pause_for': f'{ask["for"]}s'} if ask.get('for') else {})}
+        elif what == 'pause': args = {'action': 'pause', 'id': r.wid, 'owner_asked': True, **({'pause_for': f'{ask["for"]}s'} if ask.get('for') else {})}
+        elif what == 'resume': args = {'action': 'resume', 'id': r.wid, 'owner_asked': True}
         else: args = {'action': what, 'id': r.wid}
         self.asking = (chat, what, ask.get('ref'), r)
         result = turn.process.engine.tool.handle(args, session_id=turn.sid)
@@ -410,10 +442,11 @@ class World:
             if not result['armed'] or not result['wake']['owner_requested']: return
             self.oracle.armed(ask['ref'], result['wake']['id'], chat, self.now, self.now + ask['in'], on_reply=ask.get('on_reply', False),
                               expires=result['wake']['expires_at'], scripts=[dict(s) for s in ask.get('turns', ())])
-        elif what == 'move': self.oracle.moved(r, self.now + ask['in'], turn if turn.reminder is r else None, steered); turn.put_off = None; self.soon()
+            self.oracle.receipt(self.oracle.reminders[ask['ref']], result.get('receipt', ''))
+        elif what == 'move': self.oracle.moved(r, self.now + ask['in'], turn if turn.reminder is r else None, steered); turn.put_off = None; self.oracle.receipt(r, result.get('receipt', '')); self.soon()
         elif what == 'cancel': self.oracle.stop(r, 'cancel', turn)
         elif what == 'pause': turn.paused = turn.reminder is r; r.due.soft = r.due.soft or r.due.retry; r.paused, r.pause_end = True, self.now + ask['for'] if ask.get('for') else None
-        elif what == 'resume' and result['armed']: r.paused, r.pause_end, r.due.freed = False, None, None; self.oracle.resumed(r); self.back(chat, self.listed(chat))
+        elif what == 'resume' and result['armed']: r.paused, r.pause_end, r.due.freed = False, None, None; self.oracle.resumed(r, steered)
 
     # Steps
     def play(self, steps):
@@ -437,16 +470,33 @@ class World:
                 turn.folded = True
                 for ask in asks: self.ask(chat, turn, ask, steered=True)
             return
-        with self.inside(self.front, chat) as engine:
-            source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), chat_type='dm', chat_id=chat.name, message_id=mid, is_bot=False)
-            engine.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=mid, text=text))
+        self.hear(chat, mid, text)
         chat.queue.append({'text': text, 'ready': self.clock.passed, 'process': None, 'mid': mid, 'script': {'first': list(asks), 'dur': dur}})
         self.soon()
 
+    def hear(self, chat, mid, text):
+        """Hermes shows HeartBeat every message of the owner before anything else, /stop and /new too."""
+        with self.inside(self.front, chat) as engine:
+            source = SimpleNamespace(platform=SimpleNamespace(value='telegram'), chat_type='dm', chat_id=chat.name, message_id=mid, is_bot=False)
+            engine.intake.pre_gateway_dispatch(event=SimpleNamespace(internal=False, source=source, message_id=mid, text=text))
+
+    def command(self, chat, text):
+        """/stop or /new: a message of the owner, and then the end of the turn that runs. True: it ran, and Hermes still does."""
+        self.turns += 1
+        self.oracle.owner_wrote(chat, self.now)
+        self.hear(chat, f'm{self.turns}', text)
+        turn = chat.turn
+        if turn:
+            turn.script = {**turn.script, 'end': text[1:]}
+            with self.inside(turn.process, chat, turn.sid) as engine:
+                engine.intake.agent_loop_stopped(session_key=chat.key, platform='telegram', reason='', invalidation_reason=f'{text[1:]}_command')
+        return bool(turn and chat.turn)
+
     def do_stop(self, chat='c0'):
         """The owner stops the turn that is running."""
-        turn = self.chats[chat].turn
-        if turn: turn.script = {**turn.script, 'end': 'stop'}; turn.ends = self.clock.passed; self.run(0)
+        chat = self.chats[chat]
+        if self.down: return
+        if self.command(chat, '/stop'): chat.turn.ends = self.clock.passed; self.run(0)
 
     def do_cmd(self, text, chat='c0', ref=None):
         """A /pulse command. Hermes drops it while a turn runs."""
@@ -463,14 +513,14 @@ class World:
         now = self.now
         if word in ('off', 'on'):
             chat.off = word == 'off'
+            chat.hushed = chat.hushed or chat.off and bool(chat.moving)
             for x in self.of(chat): x.was_off = True
         elif word == 'quiet':
             chat.quiet = ('default', '') if rest == 'default' else ('until', now + float(rest[4:-1])) if rest.startswith('for ') else ('range', '' if rest == 'off' else rest)
         elif word == 'status': self.compare()
         else:
-            if word == 'resume': self.back(chat, self.listed(chat))
             for x in [r] if r else () if rest == 'orphaned' else self.of(chat):
-                if x.stopped or x.due.closed: continue
+                if x.stopped or x.due.closed and not (x.due.closed == 'cut off' and f'{x.wid} cancelled' in out): continue  # They may still cancel what a lock kept from ending.
                 if word == 'cancel': self.oracle.stop(x, 'cancel')
                 elif word == 'pause': x.due.soft = x.due.soft or x.due.retry; x.paused, x.pause_end = True, now + float(rest.split(' for ')[1][:-1]) if ' for ' in rest else None
                 elif word == 'resume' and f'{x.wid}: skipped (this chat is off' not in out: x.paused, x.pause_end, x.due.freed = False, None, None
@@ -487,7 +537,8 @@ class World:
         self.soon()
         if out.startswith('Error'): return self.oracle.refused('/pulse add', out)
         wid = next(word for word in out.replace('(', ' ').split() if word.startswith('w_'))
-        self.oracle.armed(ref, wid, chat, self.now, self.now + s, scripts=[dict(x) for x in turns], added=True)
+        self.oracle.armed(ref, wid, chat, self.now, self.now + s, scripts=[dict(x) for x in turns])
+        self.oracle.receipt(self.oracle.reminders[ref], out)
 
     def do_inject(self, mode, s=0): self.modes.append({'mode': mode, 's': s})
 
@@ -569,34 +620,77 @@ class World:
             if process: process.engine.policy = Policy.from_settings(self.settings, clock=self.clock)
         self.soon()
 
-    def do_new(self, chat='c0'):
-        """/new: a clean break the owner asked for."""
+    def do_new(self, chat='c0', hang=0, begun='', compact=''):
+        """/new. Hermes stops the turn that runs, drops what waits in its queue, and only then reports the new conversation.
+        hang: the turn takes that long to end. begun: Hermes had already begun with the first prompt of the queue, in the
+        old conversation; HeartBeat sees that turn after the reset, and before or after it the old conversation was compacted."""
         chat = self.chats[chat]
         if self.down: return
-        self.do_stop(chat.name)
+        self.oracle.leaves(chat, '/new')
+        if self.command(chat, '/new'):
+            chat.turn.stale, chat.turn.broken_off = True, self.now
+            if hang: chat.turn.ends = self.clock.passed + hang
+            else: self.finish(chat)
         if self.down: return  # It died as the turn stopped.
-        old, chat.sid = chat.sid, f'{chat.name}-{len(self.trace)}'
-        self.asking = (chat, 'new', None, None)
+        first = next((i for i in chat.queue if i.get('wake')), None) if begun else None
+        if any(i.get('wake') and i is not first for i in chat.queue): chat.lost = True
+        if compact == 'before' and first and not chat.turn: self.compact(chat)
+        old = chat.sid
+        if first:
+            if compact == 'after': self.tips[old] = f'{old}+'
+            first['sid'], chat.lost = self.tip(old), True
+        self.drop(chat, first)
+        self.leave_for(chat, f'{chat.name}-{len(self.trace)}')
         with self.inside(self.front, chat) as engine: engine.intake.on_session_reset(old_session_id=old, new_session_id=chat.sid)
-        self.asking = None
-        for r in self.of(chat):
-            if not r.due.closed: self.oracle.stop(r, 'new')
+        if not self.locked_out and not self.down: chat.home = chat.sid
+        if chat.lost and not self.locked_out and not self.down: chat.hermes_until, chat.lost, chat.left = self.now + 660, False, False
         self.log('new', chat=chat.name); self.soon()
 
+    def drop(self, chat, but=None):
+        for item in chat.queue:
+            r = self.oracle.by_wid(marker(item['text'])[0]) if item.get('wake') else None
+            if r and item is not but: r.due.dropped = True
+        chat.queue = [but] if but else []
+
+    def still_moving(self, chat):
+        """How many open reminders moved with the chat, and how many were set later."""
+        wids = self.open(chat)
+        return len(wids & chat.moving), len(wids - chat.moving)
+
+    def open(self, chat):
+        return {wid for wid, w in (self.listed(chat) or {}).items() if w['status'] in ('active', 'paused', 'proposed') and w['kind'] in ('at', 'every', 'cron') and not w['role']}
+
+    def leave_for(self, chat, sid):
+        """Reminders go along to the conversation the chat moves to."""
+        chat.moving |= self.open(chat)
+        chat.hushed = chat.hushed or self.locked  # The list can't say what there is to move.
+        chat.past.append(chat.sid)
+        chat.sid, chat.left = sid, True
+        if self.tip(sid) == self.tip(chat.home): chat.moving, chat.left, chat.hushed = set(), False, chat.hushed or chat.visited  # Back before HeartBeat could notice.
+
     def do_switch(self, chat='c0'):
-        """Hermes starts a new conversation by itself, and tells nobody."""
+        """Hermes starts a new conversation by itself, and tells nobody; what waits in its queue goes along."""
         chat = self.chats[chat]
-        if not chat.turn: chat.sid = f'{chat.name}-{len(self.trace)}'; self.log('switch', chat=chat.name)
+        if chat.turn or self.down: return
+        self.oracle.leaves(chat, 'a new conversation')
+        self.leave_for(chat, f'{chat.name}-{len(self.trace)}'); self.log('switch', chat=chat.name)
+
+    def do_return(self, chat='c0'):
+        """/resume: the owner goes back to an earlier conversation. Hermes leaves the queue behind, and does not report it."""
+        chat = self.chats[chat]
+        if chat.turn or self.down or not chat.past: return
+        self.oracle.leaves(chat, '/resume')
+        self.turns += 1
+        self.oracle.owner_wrote(chat, self.now)
+        self.hear(chat, f'm{self.turns}', '/resume')
+        if any(i.get('wake') for i in chat.queue): chat.hermes_until, chat.lost = self.now + 4260, True
+        self.drop(chat)
+        if self.down: return
+        self.leave_for(chat, chat.past.pop(0)); self.log('return', chat=chat.name); self.soon()
 
     def do_compact(self, chat='c0'):
         chat = self.chats[chat]
         if not chat.turn: self.compact(chat); self.log('compact', chat=chat.name)
-
-    def back(self, chat, shown):
-        """A resume can bring back what /new stopped."""
-        if shown is None: return self.uncertain.append((chat, 'back', None, None))
-        for r in self.of(chat):
-            if r.stopped == 'new' and shown.get(r.wid, {}).get('status') == 'active': r.stopped, r.due.freed = '', None
 
     def of(self, chat): return [r for r in self.oracle.reminders.values() if r.chat is chat]
 
@@ -626,9 +720,8 @@ class World:
                 w = wakes.get(x.wid)
                 if w is None: continue
                 if what == 'move' and w['next_due_at'] and abs(w['next_due_at'] - x.due.at) > 1: self.oracle.moved(x, w['next_due_at'])
-                if what in ('cancel', 'off', 'new') and w['status'] in ('cancelled', 'orphaned'): self.oracle.stop(x, what)
+                if what in ('cancel', 'off') and w['status'] in ('cancelled', 'orphaned'): self.oracle.stop(x, what)
                 if what in ('pause', 'resume'): x.paused = w['status'] == 'paused'
-            if what in ('resume', 'back'): self.back(chat, wakes)
             if what in ('off', 'on'): chat.off = 'on' not in self.pulse(chat, 'status').split('·')[0]
 
     # The end

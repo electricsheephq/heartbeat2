@@ -1,5 +1,6 @@
 """A few fixed random sequences on every run; .github/workflows/random-sequences.yml plays the many."""
 from dataclasses import replace
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -15,6 +16,7 @@ from heartbeat2.model import Wake
 from heartbeat2.policy import Policy
 from heartbeat2.poller import Poller
 
+TONIGHT = [['cmd', {'text': 'quiet 11:00-14:00'}]]  # The tests begin at 12:00.
 ARM = {'do': 'arm', 'ref': 'r1', 'in': 600}
 
 
@@ -68,6 +70,22 @@ def forgets_the_time(self, args, handle=tool.Tool.handle, **more):
     return out
 
 
+def tells(change):
+    """The list of reminders that moved, as the next turn finds it, changed."""
+    def wrong(self, *args, hook=Intake.pre_llm_call, **kwargs):
+        key = 'moved_notice:agent:telegram:dm:c0'
+        ids = json.loads(self.engine.store.get_meta(key) or '[]')
+        if ids: self.engine.store.set_meta(key, json.dumps(change(ids, [w.id for w in self.engine.store.list_wakes()])))
+        return hook(self, *args, **kwargs)
+    return wrong
+
+
+def leaves_a_dropped_prompt(self, o, error, method=Poller.refund_claimed): return error != 'session_reset' and method(self, o, error)
+
+
+def takes_a_stop_for_a_restart(self, o, reason, method=Poller.interrupt, **more): return method(self, o, 'restart' if reason == 'owner_interrupted' else reason, **more)
+
+
 def with_turn(**turn): return [['write', {'asks': [{**ARM, 'turns': [turn]}]}], ['wait', {'s': 2000}]]
 
 
@@ -75,6 +93,7 @@ PUT_OFF = {'answer': [{'outcome': 'progress', 'notify': False, 'next_check': 720
 MOVE = {'first': [{'do': 'move', 'ref': 'self', 'in': 7200}]}
 SILENT_NOTICE = (Poller, 'notice', lambda self, key, text: None)
 LATE = 'after nothing held it any more, and does not say it is late'
+GONE_ON = [['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['new', {}], ['write', {}]]
 # Every line of the oracle that can report something, and a fault that makes it. A rule nobody has seen at work proves nothing.
 FAULTS = {
     'put off without end': ('limit', 'put off 7 times', [['write', {'asks': [{**ARM, 'turns': [PUT_OFF] * 8}]}]], [(poller, 'LATER_MAX', 99)]),
@@ -93,6 +112,14 @@ FAULTS = {
     'a cancelled reminder speaks': ('stopped', 'spoke after it was stopped (', with_turn()[:1] + [['wait', {'s': 60}], ['cmd', {'text': 'cancel $', 'ref': 'r1'}]], [(store.Store, 'cas_wake', never_cancels)]),
     'a put-off comes at once': ('early', 'before its due time', with_turn(**PUT_OFF), [(Poller, 'put_off_until', later(Poller.put_off_until, -7000))]),
     'its start is missed': ('twice', '2 messages for one due time', with_turn(), [(Intake, 'pre_llm_call', misses_the_start)]),
+    'quiet hours hold what was asked for in them': ('late', 'and the answer says they hold it', TONIGHT + with_turn(), [(commands, 'asked_in_quiet_hours', lambda *a: False)]),
+    'the answer keeps the quiet hours to itself': ('late', 'and the answer does not say so', [['cmd', {'text': 'quiet 12:05-14:00'}]] + with_turn(), [(tool.Tool, 'receipt', lambda *a: 'Fires once.')]),
+    'quiet hours hold nothing': ('early', 'sent in quiet hours that hold it', [['cmd', {'text': 'quiet 12:05-14:00'}]] + with_turn(), [(commands, 'asked_in_quiet_hours', lambda *a: True)]),
+    'a stopped turn comes again': ('stopped', 'came again after the owner had stopped its turn', with_turn(end='stop', slow=True), [(Poller, 'interrupt', takes_a_stop_for_a_restart)]),
+    'a dropped prompt is waited for': ('late', 'its prompt went with the old conversation', [['inject', {'mode': 'late', 's': 60}]] + with_turn()[:1] + [['wait', {'s': 610}], ['new', {}], ['wait', {'s': 6000}]], [(poller, 'ACK_TIMEOUT_S', 2400), (Poller, 'refund_claimed', leaves_a_dropped_prompt)]),
+    'nobody hears of the move': ('told', 'reminders moved to a new conversation, and it is not told', GONE_ON, [(Intake, 'pre_llm_call', tells(lambda ids, every: []))]),
+    'the number is wrong': ('told', 'reminders moved, and it was 1', GONE_ON, [(Intake, 'pre_llm_call', tells(lambda ids, every: ids * 2))]),
+    'a later one is counted too': ('told', 'and that counts some set after it began', GONE_ON[:-1] + [['add', {'ref': 'r2', 's': 900}]] + GONE_ON[-1:], [(Intake, 'pre_llm_call', tells(lambda ids, every: every))]),
     'a lost prompt is waited for': ('wedge', 'still active', [['inject', {'mode': 'lose'}]] + with_turn(), [(Poller, '_queued_behind_turns', lambda self, *a: True)]),
 }
 
@@ -112,11 +139,11 @@ def test_no_line_of_the_oracle_is_left_out():
     for rule, text in plain:
         parts = [part.strip(" '\"") for part in text.split('\0')]
         assert any(rule == r and any(len(part) > 6 and (part in t or t in part) for part in parts) for r, t, *_ in FAULTS.values()), (rule, text)
-    assert len(plain) == 14
+    assert len(plain) == 22
 
 
 def test_quiet_hours_changed_in_the_settings_while_they_hold_a_reminder_is_counted_by_name(tmp_path):
-    night = {'start': 1793570400.0, 'quiet': '22:00-08:00'}  # 22:00 UTC
+    night = {'start': 1793569800.0, 'quiet': '22:00-08:00'}  # 21:50 UTC: asked for before they begin
     steps = lambda change: [['write', {'asks': [ARM]}], ['wait', {'s': 1200}], change]
     assert broken(steps(['cmd', {'text': 'quiet off'}]), tmp_path / 'command', **night) == []
     (rule, known), = broken(steps(['setting', {'quiet': ''}]), tmp_path / 'settings', **night)
@@ -160,16 +187,18 @@ def test_a_lock_at_the_end_of_a_turn_is_counted_by_name_only_if_it_outlasts_the_
     assert rule == 'lost' and 'nothing recorded that the chat refused' in known
 
 
-def test_a_reminder_the_agent_resumed_or_moved_for_the_owner_is_counted_by_name(tmp_path):
+def test_a_reminder_the_agent_resumes_or_moves_for_the_owner_stays_the_owners(tmp_path):
+    """So its failure is told. A move while another reminder's turn runs doesn't count as the owner's, and has a name."""
     failed = {**ARM, 'turns': [{'end': 'fail'}]}
     resumed = lambda *asks: [['write', {'asks': [failed]}], ['wait', {'s': 60}], *[['write', {'asks': [{'do': ask, 'ref': 'r1'}]}] for ask in asks], ['wait', {'s': 2000}]]
     moved = lambda steer: [['write', {'asks': [failed, {**ARM, 'ref': 'r2', 'in': 100}]}], ['wait', {'s': 110}],
                            ['write', {'asks': [{'do': 'move', 'ref': 'r1', 'in': 7200}], 'steer': steer}], ['wait', {'s': 8000}]]
-    assert broken(resumed(), tmp_path / 'a') == broken(moved(False), tmp_path / 'b') == []
-    (rule, known), = broken(resumed('pause', 'resume'), tmp_path / 'c')
-    assert rule == 'lost' and known.startswith('paused and resumed')
+    added = [['add', {'ref': 'r1', 's': 600, 'turns': [{'end': 'fail'}]}], ['write', {'asks': [{'do': 'move', 'ref': 'r1', 'in': 900}]}], ['wait', {'s': 2000}]]
+    for n, steps in enumerate((resumed(), moved(False), resumed('pause', 'resume'), added)):
+        world = play({'steps': steps}, tmp_path / str(n))
+        assert world.oracle.broken == [] and world.oracle.counts['cut off, and the owner is told'] == 1
     (rule, known), = broken(moved(True), tmp_path / 'd')
-    assert rule == 'lost' and known.startswith('moved for the owner while')
+    assert rule == 'lost' and known.startswith('changed for the owner while')
 
 
 HELD = [['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['cmd', {'text': 'pause $ for 60s', 'ref': 'r1'}], ['cmd', {'text': 'pause all'}],
@@ -207,15 +236,6 @@ def test_a_second_try_that_fails_at_the_provider_is_counted_by_name(tmp_path):
     assert rule == 'lost' and 'leaves that second try out' in known
 
 
-def test_a_queued_reminder_does_not_speak_after_new(tmp_path):
-    """Hermes starts its turn as /new stops the turn before it; that turn keeps the old conversation, and HeartBeat silences it."""
-    steps = [['write', {'asks': [ARM]}], ['wait', {'s': 586}], ['lock', {'s': 9}], ['write', {}], ['wait', {'s': 15}], ['new', {}]]  # The lock hides that the chat is busy.
-    world = play({'steps': steps}, tmp_path)
-    new = next(x['t'] for x in world.trace if x['event'] == 'new')
-    begun, ended = (next(x for x in world.trace if x['event'] == what and x.get('ref') == 'r1') for what in ('begin', 'end'))
-    assert begun['t'] == new < ended['t'] and not begun['void'] and not ended['posted'] and world.oracle.broken == []
-
-
 def test_what_is_parked_after_a_cut_off_is_not_lost(tmp_path, monkeypatch):
     cut = [['write', {'asks': [ARM]}], ['wait', {'s': 610}], ['kill', {}]]
     for n, then in enumerate(([['switch', {}]], [['write', {'asks': [{'do': 'pause', 'ref': 'r1'}]}]])): assert broken(cut + then, tmp_path / str(n)) == []
@@ -241,13 +261,58 @@ def test_a_list_that_died_shows_nothing(tmp_path, monkeypatch):
     assert seen(steps(3)[:2], tmp_path / 'bad', monkeypatch, tool.Tool, 'handle', forgets_the_time) == {'lost'}
 
 
-def test_what_a_resume_brought_back_may_speak_even_if_hermes_died_right_after(tmp_path, monkeypatch):
-    steps = lambda commits, *then: [['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['new', {}], ['die', {'commits': commits}], ['cmd', {'text': 'resume orphaned'}], ['wait', {'s': 60}], *then, ['wait', {'s': 2000}]]
-    worlds = [play({'steps': steps(n)}, tmp_path / str(n)) for n in range(1, 10)]
-    assert all(world.oracle.broken == [] for world in worlds)
-    back = {tuple(x['event'] for x in world.trace if x['event'] in ('cmd', 'died', 'recheck')): n for n, world in enumerate(worlds, 1) if world.oracle.reminders['r1'].due.said}
-    assert ('died', 'recheck') in back and ('cmd', 'died', 'recheck') in back  # In the command, and in the list after it.
-    assert seen(steps(back['cmd', 'died', 'recheck'], ['cmd', {'text': 'cancel $', 'ref': 'r1'}]), tmp_path / 'bad', monkeypatch, store.Store, 'cas_wake', never_cancels) == {'stopped'}
+NEW = {  # How a reminder stands when the owner types /new, and how long after its time it may come in the new conversation.
+    'waits': ([['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['new', {}]], 0),
+    'waits, and it happens twice': ([['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['new', {}], ['wait', {'s': 5}], ['new', {}]], 0),
+    'waits in the queue': ([['inject', {'mode': 'late', 's': 60}], ['write', {'asks': [ARM]}], ['wait', {'s': 610}], ['new', {}]], 660),
+    'is held by a pause': ([['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['cmd', {'text': 'pause $ for 900s', 'ref': 'r1'}], ['new', {}]], 370),
+    'is held by quiet hours': ([['cmd', {'text': 'quiet 12:05-12:20'}], ['write', {'asks': [ARM]}], ['wait', {'s': 700}], ['new', {}]], 600),
+    'was put off': (with_turn(**PUT_OFF, early=True, dur=60)[:1] + [['wait', {'s': 620}], ['new', {}]], 7210),
+    'moves itself': (with_turn(**MOVE, dur=60)[:1] + [['wait', {'s': 620}], ['new', {}]], 7210),
+    'runs': (with_turn(slow=True, dur=60)[:1] + [['wait', {'s': 620}], ['new', {}]], 660),
+    'runs, and ends late': (with_turn(slow=True, dur=60)[:1] + [['wait', {'s': 620}], ['new', {'hang': 30}]], 660),
+}
+
+
+@pytest.mark.parametrize('name', NEW)
+def test_a_reminder_comes_once_in_the_new_conversation(tmp_path, monkeypatch, name):
+    steps, late = NEW[name]
+    steps = steps + [['write', {}], ['wait', {'s': 9000}]]
+    world = play({'steps': steps}, tmp_path / 'good')
+    begun = [x for x in world.trace if x['event'] == 'begin' and x.get('ref') == 'r1']
+    ended = [x for x in world.trace if x['event'] == 'end' and x.get('posted') and x.get('ref') == 'r1']
+    assert world.oracle.broken == [] and len(ended) == 1 and 0 <= begun[-1]['t'] - 660 <= late + 30
+    assert world.oracle.counts['told how many moved'] == 1
+    assert seen(steps, tmp_path / 'bad', monkeypatch, Intake, '_moves', lambda self, w: False)
+
+
+def test_a_reminder_moves_along_when_hermes_changes_the_conversation(tmp_path):
+    for how in ('switch', 'return'):
+        world = play({'steps': [['write', {'asks': [ARM]}], ['wait', {'s': 60}], [how, {}], ['write', {}], ['wait', {'s': 2000}]]}, tmp_path / how)
+        assert world.oracle.broken == [] and world.oracle.counts['told how many moved'] == 1 and world.oracle.reminders['r1'].due.said == 1
+
+
+def test_new_ends_what_a_reply_cancels(tmp_path, monkeypatch):
+    for on_reply in (True, False):
+        world = play({'steps': [['write', {'asks': [{**ARM, 'on_reply': on_reply}]}], ['wait', {'s': 60}], ['new', {}], ['wait', {'s': 2000}]]}, tmp_path / str(on_reply))
+        assert world.oracle.broken == [] and world.oracle.reminders['r1'].due.said == (not on_reply)
+    monkeypatch.setattr(Intake, 'pre_gateway_dispatch', lambda self, event=None, *args, hook=Intake.pre_gateway_dispatch, **kwargs: None if event.text == '/new' else hook(self, event, *args, **kwargs))
+    assert [rule for rule, _ in broken([['write', {'asks': [{**ARM, 'on_reply': True}]}], ['wait', {'s': 60}], ['new', {}], ['wait', {'s': 2000}]], tmp_path / 'bad')] == ['stopped']
+
+
+def test_a_turn_the_owner_stopped_just_before_new_stays_stopped(tmp_path, monkeypatch):
+    steps = with_turn(slow=True, dur=60)[:1] + [['wait', {'s': 620}], ['stop', {}], ['wait', {'s': 5}], ['new', {}], ['wait', {'s': 2000}]]
+    assert broken(steps, tmp_path / 'good') == []
+    assert seen(steps, tmp_path / 'bad', monkeypatch, Poller, 'interrupt', takes_a_stop_for_a_restart) == {'stopped'}
+
+
+def test_quiet_hours_hold_only_what_was_not_asked_for_in_them(tmp_path):
+    put_off = {**ARM, 'turns': [{'answer': [{'outcome': 'progress', 'notify': False, 'next_check': 1800}]}]}
+    for name, quiet, ask, at in (('tonight', '11:00-14:00', ARM, 660), ('put off', '11:00-14:00', put_off, 2480), ('before', '12:05-14:00', ARM, 7200),
+                                 ('for the next night', '11:00-14:00', {**ARM, 'in': 86400}, 93600)):
+        world = play({'steps': [['cmd', {'text': f'quiet {quiet}'}], ['write', {'asks': [ask]}], ['wait', {'s': 100000}]]}, tmp_path / name)
+        begun = [x['t'] for x in world.trace if x['event'] == 'begin' and x.get('ref') == 'r1']
+        assert world.oracle.broken == [] and at <= begun[-1] <= at + 15, (name, begun)
 
 
 def test_a_put_off_stands_when_its_prompt_comes_twice_over_a_restart(tmp_path, monkeypatch):
@@ -296,6 +361,27 @@ def test_a_refused_reply_under_a_long_lock_ends_as_failed_and_is_counted_by_name
     assert broken(steps(4), tmp_path / 'short') == []
     found = broken(steps(30), tmp_path / 'long')
     assert len(found) == 2 and any('neither the answer nor the refusal' in known for _, known in found) and all(known for _, known in found)
+
+
+def test_a_second_process_finds_a_turn_a_restart_cut_off_under_a_lock(tmp_path, monkeypatch):
+    steps = with_turn(slow=True, dur=600)[:1] + [['wait', {'s': 900}], ['second', {'s': 60}], ['lock', {'s': 8}], ['restart', {'down': 300}], ['wait', {'s': 2000}]]
+    assert broken(steps, tmp_path / 'two') == broken(steps[:2] + steps[3:], tmp_path / 'one') == []
+    assert seen(steps, tmp_path / 'bad', monkeypatch, poller, 'UNANSWERED_RETRY_S', 420) == {'early'}
+
+
+def test_a_cancel_ends_a_reminder_whose_failure_a_lock_kept_from_being_recorded(tmp_path):
+    steps = with_turn(end='fail')[:1] + [['wait', {'s': 605}], ['lock', {'s': 30}], ['wait', {'s': 60}], ['cmd', {'text': 'cancel $', 'ref': 'r1'}], ['wait', {'s': 40000}]]
+    assert broken(steps, tmp_path / 'cancelled') == []
+    assert broken(steps[:4] + steps[5:], tmp_path / 'not') == [('lost', '')]
+
+
+def test_new_throws_away_what_a_turn_of_the_old_conversation_still_writes(tmp_path):
+    """A turn that compacts gives its new id to the chat only when it has ended, and never after /new."""
+    steps = lambda *new: with_turn(compact='new', early=True, dur=60)[:1] + [['wait', {'s': 620}], *new, ['wait', {'s': 2000}]]
+    for name, new, posted in (('without', (), 1), ('new', (['new', {'hang': 30}],), 0)):
+        world = play({'steps': steps(*new)}, tmp_path / name)
+        assert world.oracle.broken == [] and world.oracle.reminders['r1'].dues[0].said == posted
+        assert world.chats['c0'].sid.endswith('+') == bool(posted)
 
 
 @pytest.mark.parametrize('name', CRASHES)
