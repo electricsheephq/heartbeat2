@@ -2186,6 +2186,12 @@ class Poller:
                 if self.store.get_meta(HEADS_UP_PREFIX+o.id): data['after_heads_up']=True
                 self.store.set_meta(FAILURE_NOTICE_PREFIX+o.id,json.dumps(data))
 
+    def keep_result(self,w,cause):
+        """Before its conversation ends: a promise whose running turn has given its held answer is done, not stopped."""
+        for o in self.store.list_occurrences(w.id,state='started'):
+            if is_promise(w) and is_held_report(o): self.interrupt(o,cause,count_error=False)
+        return self.store.get_wake(w.id)
+
     def interrupt(self,o,cause,*,count_error=True):
         """One fenced settlement, shared by hooks, TTL and restart recovery."""
         s=self.store

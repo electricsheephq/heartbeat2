@@ -740,11 +740,13 @@ class Intake:
             self._move(w,session_id,'session_switched')
             return False
         if w.status not in {'active','paused','proposed'}: return False
+        w=e.keep_result(w,'session_switched')
+        self._fence(w.id)
+        if w.status=='done': return False
         if not s.cas_wake(w.id,w.status,expected_version=w.version,status='orphaned',status_reason='session_switched'): return False
         # What a resume brings back, and since when (tool.orphan_record); later writes move updated_at.
         s.set_meta('orphaned_from:'+w.id,json.dumps({'status':w.status,'at':e.clock.now()}))
         e.cancel_occurrences(w.id,'session_switched')
-        self._fence(w.id)
         count=int(s.get_meta('switched_notice:'+w.session_key) or 0)+1
         s.set_meta('switched_notice:'+w.session_key,str(count))
         return True
@@ -1687,6 +1689,9 @@ class Intake:
                     self._move(w,new_session_id,'session_reset',old=old)
                     keys.setdefault(w.session_key,False)
                 elif w.armed_session_id==old and w.status in {'active','paused','proposed'}:
+                    w=e.keep_result(w,'session_reset')
+                    keys.setdefault(w.session_key,False)
+                    if w.status=='done': continue
                     if s.cas_wake(w.id,w.status,status='orphaned',status_reason='session_reset'):
                         s.set_meta('orphaned_from:'+w.id,json.dumps({'status':w.status,'at':e.clock.now()}))
                     e.cancel_occurrences(w.id,'session_reset')
