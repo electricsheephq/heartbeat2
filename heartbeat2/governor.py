@@ -329,7 +329,7 @@ def _late(engine,wake_id,backoff):
 def settle_ignored(engine):
     s=engine.store
     with s.atomic():
-        for o in s.list_occurrences(state='done'):
+        for o in s.list_occurrences(state='done',unanswered_for=engine.policy.engagement_window_hours*3600):
             if not o.delivered or o.ended_at is None or engine.clock.now()-o.ended_at<=engine.policy.engagement_window_hours*3600:
                 continue
             if s.get_meta('engaged:'+o.id) or s.get_meta('ignored:'+o.id): continue

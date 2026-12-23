@@ -542,10 +542,14 @@ class Store:
                 f"SELECT * FROM wakes WHERE id=? AND {self._host_filter('wakes.session_key')}", (wake_id,)).fetchone())
 
     def list_wakes(self, session_key: str | None = None, *, status: str | None = None,
-                   own_time: bool = False) -> list[Wake]:
+                   own_time: bool = False, kinds=None, where: str = '') -> list[Wake]:
         clauses, values = [self._host_filter('wakes.session_key')], []
         if own_time:
             clauses.append("json_extract(trigger_json,'$.own_time')")
+        if kinds is not None:
+            values.extend(sorted(kinds))
+            clauses.append(f"kind IN ({','.join('?' * len(kinds))})")
+        if where: clauses.append(where)
         if session_key is not None:
             clauses.append("session_key=?")
             values.append(session_key)
@@ -614,12 +618,16 @@ class Store:
                 + self._host_filter('w.session_key'), (wake_id, dedupe_key)).fetchone())
 
     def list_occurrences(self, wake_id: str | None = None, *, state: str | None = None,
-                         session_key: str | None = None) -> list[Occurrence]:
+                         session_key: str | None = None, unanswered_for: float | None = None) -> list[Occurrence]:
         clauses, values = [self._host_filter('w.session_key')], []
         for column, value in (("o.wake_id", wake_id), ("o.state", state), ("w.session_key", session_key)):
             if value is not None:
                 clauses.append(f"{column}=?")
                 values.append(value)
+        if unanswered_for is not None:  # Delivered longer ago than this, and not yet counted as engaged or ignored.
+            clauses.append("o.delivered AND ?-o.ended_at>? AND NOT EXISTS (SELECT 1 FROM meta WHERE value<>'' AND key IN "
+                           "('engaged:'||o.wake_id||'/'||o.dedupe_key,'ignored:'||o.wake_id||'/'||o.dedupe_key))")
+            values.extend((self.clock.now(), unanswered_for))
         with self._lock:
             return [_record(Occurrence, row) for row in self.connection.execute(
                 "SELECT o.* FROM occurrences o JOIN wakes w ON w.id=o.wake_id WHERE " +
