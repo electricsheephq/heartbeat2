@@ -130,7 +130,7 @@ def test_a_put_off_is_not_a_spent_fire(engine):
 def test_wake_text_and_tool_agree_on_what_can_be_put_off(engine):
     w = arm(engine, expires_at=engine.clock.now() + 500, next_due_at=engine.clock.now() + 60)
     engine.clock.advance(30); owner_writes(engine); engine.clock.advance(60); engine.tick()
-    text = engine.ctx.calls[-1][0]; assert "You can't put this off again" in text and 'next_check: this same wake' not in text
+    text = engine.ctx.calls[-1][0]; assert "You can't put this off: say it now" in text and 'next_check: this same wake' not in text
     start(engine); refused_out_loud(respond(engine, next_check='10m'))
 
 
@@ -172,3 +172,53 @@ def test_a_reminder_moved_while_queued_comes_once_at_the_new_time(engine):
     assert void and engine.store.list_occurrences(w.id)[-1].state == 'superseded' and engine.store.get_wake(w.id).status == 'active'
     engine.clock.advance(7100); engine.tick(); assert len(engine.ctx.calls) == 1
     engine.clock.advance(200); engine.tick(); assert len(engine.ctx.calls) == 2
+
+
+def test_a_reminder_moved_while_it_waits_for_a_busy_chat_comes_once_at_the_new_time(engine):
+    w = arm(engine); engine.intake.human(KEY, 'telegram')
+    engine.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message='make it two hours later', platform='telegram')
+    engine.tick(); assert not engine.ctx.calls and [o.state for o in engine.store.list_occurrences(w.id)] == ['pending']
+    move(engine, w); engine.intake.on_session_end(session_id='sid', turn_id='owner', completed=True, failed=False, interrupted=False)
+    engine.clock.advance(7100); engine.tick(); assert not engine.ctx.calls
+    engine.clock.advance(200); engine.tick(); assert len(engine.ctx.calls) == 1
+
+
+def test_changing_only_the_note_of_a_waiting_reminder_keeps_it(engine):
+    w = arm(engine); engine.tick()
+    assert engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'Check the task and the log.'}, session_id='sid')['ok']
+    start(engine); assert engine.store.list_occurrences(w.id)[0].state == 'started'
+
+
+def quiet(e, hours='22:00-08:00'):
+    from dataclasses import replace
+    e.policy = replace(e.policy, quiet_hours=hours)
+
+
+def test_quiet_hours_that_hold_the_return_are_said(engine):
+    quiet(engine); engine.clock.advance(9*3600 + 55*60)  # Sun 21:55
+    w = arm(engine, owner_requested=True)
+    got, result, _ = fire(engine, w, next_check='10m')
+    assert 'quiet hours hold it until Mon 08:00' in result['later'] and 'say it now' in result['later']
+    engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == 1
+    engine.clock.advance(9.2*3600); engine.tick(); assert len(engine.ctx.calls) == 2
+
+
+def test_quiet_hours_past_the_expiry_or_all_day_refuse_the_put_off(engine):
+    quiet(engine); engine.clock.advance(9*3600)
+    got, result, _ = fire(engine, arm(engine, expires_at=engine.clock.now() + 4*3600), next_check='2h')
+    refused_out_loud(result); assert 'quiet hours would hold it' in result['clamped']['next_check'] and got.status == 'done'
+
+
+def test_the_return_never_passes_the_wakes_own_time_limit(engine):
+    bound = engine.policy.max_reminder_days*86400
+    w = arm(engine, owner_requested=True, expires_at=None, created_at=engine.clock.now() - bound + 1800)
+    assert engine.policy.due_bound_s(w) == bound
+    got, result, _ = fire(engine, w, next_check='6h')
+    assert got.next_due_at < got.created_at + bound and 'before it expires' in result['clamped']['next_check']
+
+
+def test_a_silent_end_of_an_owners_reminder_is_pointed_out(engine):
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine)
+    assert 'the owner has not been told' in respond(engine)['ends']
+    assert 'ends' not in respond(engine, next_check='30m') and 'ends' not in respond(engine, outcome='done')
+    own = arm(engine, id='w_own_task'); assert not own.owner_requested

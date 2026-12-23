@@ -62,7 +62,7 @@ def test_owner_timed_work_is_done_quietly_and_then_said_or_kept_for_later(clock)
 def test_a_wake_that_cannot_be_put_off_again_is_said_or_ended(clock):
     setup(clock)
     text = render(clock, at_wake(clock, creator='agent', owner_requested=True), Session('s', last_human_at=clock.now() - 300), puts_left=0, put_off=3)
-    assert "You can't put this off again: say it now in one line" in text and 'comes back by itself' not in text
+    assert "You can't put this off: say it now in one line" in text and 'comes back by itself' not in text
     assert 'fire 4 of 4 · you put it off 3×' in text
     own = render(clock, at_wake(clock, creator='agent'), Session('s', last_human_at=clock.now() - 300), puts_left=0, put_off=3)
     assert 'when in doubt, end it.' in own and 'let it wait' not in own
@@ -133,8 +133,8 @@ def test_owner_asked_watcher_reports_in_the_flow(clock):
                    created_at=clock.now() - 3600)
     text = render(clock, watcher, Session('s', last_human_at=clock.now() - 300))
     assert "Don't take that thread over" not in text
-    assert 'does this have to be said at this moment?' in text and 'arm a one-time "at" wake for a better moment' in text
-    assert 'when in doubt, let it wait' not in text and 'this same wake' not in text
+    assert 'does this have to be said at this moment?' in text and 'say it now in one short line, kindly placed' in text
+    assert 'let it wait' not in text and 'this same wake' not in text and 'not waiting for this' not in text
 
 
 def test_only_an_accepted_first_attempt_is_counted(engine):
@@ -180,3 +180,17 @@ def test_a_broken_count_never_undoes_an_accepted_turn(engine):
     assert type(live) is int and live in (0, 1) and total == 1
     e.count_live_thread(False)
     assert json.loads(e.store.get_meta(LIVE_THREAD_COUNTS))[day] == [live, 2]
+
+
+def test_a_late_reminder_is_not_told_to_wait_any_longer(clock):
+    setup(clock)
+    text = render(clock, at_wake(clock, creator='agent', owner_requested=True), Session('s', last_human_at=clock.now() - 300), puts_left=3,
+                  late_by_s=1800, late_window_s=3600, downtime_s=1800)
+    assert 'deliver it now and say it is late' in text and "don't let it wait any longer" in text and 'comes back by itself' not in text
+
+
+def test_the_agents_own_watcher_waits_with_a_new_wake_and_says_it_if_refused(clock):
+    setup(clock)
+    own = Wake('s', 'Look at the build.', 'every', id='w_every001', creator='agent', created_at=clock.now() - 3600)
+    text = render(clock, own, Session('s', last_human_at=clock.now() - 300))
+    assert 'They are not waiting for this wake.' in text and 'If it is refused or only proposed, say it now.' in text

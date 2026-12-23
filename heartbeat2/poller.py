@@ -561,7 +561,9 @@ class Poller:
                            for k in ('path','url','command','pattern','pid','cwd','fire_on'))
         watchers=PROBE_KINDS | EVENT_KINDS
         supersede=(old.kind!=new.kind and (old.kind in watchers or new.kind in watchers)
-                   or old.kind==new.kind and old.kind in PROBE_KINDS and target_changed)
+                   or old.kind==new.kind and old.kind in PROBE_KINDS and target_changed
+                   # A one-time wake with a new time comes then, not also at the old one (#408).
+                   or old.kind==new.kind=='at' and new.next_due_at is not None and new.next_due_at!=old.next_due_at)
         refilter=(old.kind==new.kind and new.kind in EVENT_KINDS
                   and any(old.trigger_json.get(k)!=new.trigger_json.get(k) for k in EVENT_FILTER_FIELDS))
         if new.kind in PROBE_KINDS and (old.kind!=new.kind or target_changed):
@@ -2167,14 +2169,24 @@ class Poller:
         if w.next_due_at is not None: return None,'next_check ignored: you already gave this wake a new time'
         if args['outcome']=='done': return None,'next_check ignored: outcome=done ends this wake; use progress or no_change to have it come back'
         if args['notify']: return None,'next_check ignored: you are telling the owner now; use notify=false to put it off'
-        if not left:
-            return None,('NOT put off: it was put off as often as it can be, or it expires first. Nothing is scheduled and the owner has not been told. '
-                         'Respond again: notify=true and say it now, or outcome=done if it no longer matters.')
+        refused=lambda why:(None,f'NOT put off: {why}. Nothing is scheduled and the owner has not been told. '
+                                 'Respond again: notify=true and say it now, or outcome=done if it no longer matters.')
+        if not left: return refused('it was put off as often as it can be, or it expires first')
         bounded=min(max(seconds,LATER_MIN_S),self._latest_put_off(w))
+        if self.comes_back(w,bounded)[0] is None: return refused('quiet hours would hold it until it expires')
         return bounded,('' if bounded==seconds else f'{seconds:g} → {bounded:g} (a wake is put off by 5 minutes to 24 hours, before it expires)')
 
     def _latest_put_off(self,w):
-        return LATER_MAX_S if w.expires_at is None else min(LATER_MAX_S,w.expires_at-self.clock.now()-LATER_MIN_S)
+        end=w.created_at+self.policy.due_bound_s(w)
+        return min(LATER_MAX_S,min(end,w.expires_at if w.expires_at is not None else end)-self.clock.now()-LATER_MIN_S)
+
+    def comes_back(self,w,seconds):
+        """When a wake put off by this long really runs, and whether quiet hours are what holds it: (None, True) for never."""
+        from .commands import QUIET_ALL_DAY, quiet_until
+        due=self.clock.now()+max(seconds,self.policy.wake_spacing_minutes*60)
+        release=quiet_until(self,w.session_key,urgent=w.urgent,now=due)
+        if not release or release!=QUIET_ALL_DAY and release<=due: return due,False
+        return (None,True) if release==QUIET_ALL_DAY or w.expires_at is not None and release>=w.expires_at else (release,True)
 
     def put_offs_left(self,w):
         """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this."""
