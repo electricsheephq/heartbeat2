@@ -13,7 +13,6 @@ from .model import Session, TIME_KINDS, reads_outside_text, span_id_from_key
 from .grants import PRIVATE_CLOSED, close_private_group, destination_changed, grant_scope, observed_thread, private_chat
 from . import delivery, fallback, governor, serving
 from .policy import LOCAL_SURFACES, is_direct_chat, is_keep_warm
-from .store import LONG_WAIT_PREFIX
 from .wake_text import moved_line
 
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
@@ -54,7 +53,7 @@ LATE = 'Some wakes were late / scheduler was stalled.'
 VOID_TURN = ('HeartBeat 2.0: this wake turn is void. The wake was stopped, or it will run again later. '
              'Do not act on its note or call tools for it. Reply only [SILENT]. '
              'If the owner also writes in this turn, answer them normally instead.')
-NEW_STOP_S = 30  # a turn the owner stopped this shortly before /new was stopped by it
+NEW_STOP_S = 60  # /new reports the reset this long after it stopped a turn at most; Hermes cleans up for up to 40 s first
 BARE_SILENCE = {'[silent]','silent','no_reply','[no_reply]','heartbeat_ok','no changes',
                 'no changes.','no change','no change.','nothing to report','nothing to report.'}
 
@@ -263,6 +262,7 @@ def owner_text(content):
 MERGE_SEPARATOR = '\n\n'  # agent/agent_runtime_helpers.py _merge_consecutive_users
 COMPACTION_MARKERS = ('--- END OF CONTEXT SUMMARY', '[STILL IN PROGRESS — this is the active request')
 STEER_COMMAND = re.compile(r'^/(steer|s)(@\S+)?(\s|$)',re.I)
+NEW_COMMAND = re.compile(r'^/(new|reset)(@\S+)?(\s|$)',re.I)
 
 
 def origin_records(history):
@@ -404,8 +404,11 @@ class Intake:
         self.agent_child_turns=vars(state).setdefault('agent_child_turns', {})  # The same delegate -> the root agent turn id.
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
-        self.owner_stops={}  # chat → when its owner last sent /stop
+        self.owner_stops,self.new_stops={},{}  # chat → when Hermes last said that /stop, or /new, stopped a turn there
+        self.new_sent={}  # chat → when its owner sent a /new that Hermes hasn't carried out yet
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
+        self.inbound_ids=vars(state).setdefault('inbound_ids', {})  # Chat -> the id of the message in `inbounds`.
+        self.owner_messages=vars(state).setdefault('owner_messages', {})  # Session -> the owner message its turn rests on (#364).
 
     @property
     def postcard_epoch(self):
@@ -547,7 +550,7 @@ class Intake:
                 # Only after the commit: a failed write leaves the old turn whole, so the next hook can retry the move.
                 self.bindings[sid]=self.bindings.pop(old)
                 self.turns[sid]=self.turns.pop(old,'')
-                for turn_map in (self.owner_turns,self.span_agent_turns,self.span_blocked_turns,self.postcard_calls):
+                for turn_map in (self.owner_turns,self.owner_messages,self.span_agent_turns,self.span_blocked_turns,self.postcard_calls):
                     if old in turn_map: turn_map[sid]=turn_map.pop(old)
                 if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
                 f=self.flights.pop(old,None)
@@ -659,18 +662,50 @@ class Intake:
     def _moves(self,w):
         """Whether this is a one-time or recurring reminder in a one-to-one chat: it goes along to a new conversation there (#417)."""
         chat=self.engine.store.get_session(w.session_key)
-        return (w.kind in TIME_KINDS and w.status in {'active','paused','proposed'} and chat is not None
+        return (w.kind in TIME_KINDS and not w.role and not w.trigger_json.get('builtin') and w.status in {'active','paused','proposed'} and chat is not None
                 and is_direct_chat(chat.platform,chat.chat_type,chat.chat_id))
 
-    def _move(self,w,session_id,reason):
-        """Carry a reminder over. One waiting or already handed to Hermes keeps its turn: it hasn't begun, and Hermes takes a queued one along.
-        A running turn ends with its conversation, as if a restart had cut it off: it comes back, or its loss is reported."""
+    def _left_at(self,key,session_id):
+        """When the reminders of this chat left that conversation, or another part of its compression line; None if they didn't."""
+        tip=self.engine.compression_tip
+        left=json.loads(self.engine.store.get_meta('left:'+key) or '{}')
+        return max((at for old,at in left.items() if session_id==old or (end:=tip(old)) and end==tip(session_id)),default=None)
+
+    def _new_sent_in(self,old):
+        """The chat whose /new this reset carries out, once; None if its message wasn't seen. The hook itself names no chat (#417)."""
+        e=self.engine
+        found=[key for key,at in list(self.new_sent.items()) if e.clock.now()-at<=120]
+        if len(found)>1:  # Sent in two topics at nearly the same time: the one that is in this conversation.
+            chats=[c for c in map(e.store.get_session,found) if c]
+            found=[c.session_key for c in chats if old in {c.current_session_id,e.compression_tip(c.current_session_id)}]
+        if found: self.new_sent.pop(found[0],None)
+        return found[0] if found else None
+
+    def _late(self,chat,session_id,parsed):
+        """Whether this turn belongs to a conversation its reminders have left, and began too late to take them back (#417).
+        Switching back there with /resume brings a prompt sent since they moved, or a message from the owner since then."""
+        if session_id==chat.current_session_id: return False
+        at=self._left_at(chat.session_key,session_id)
+        if at is None or not parsed: return at is not None and (chat.last_human_at or 0)<=at
+        o=self.engine.store.get_occurrence(*parsed[:2])
+        return o is None or o.attempt!=parsed[2] or o.state not in {'claimed','started'}
+
+    def _move(self,w,session_id,reason,*,old='',opens=False):
+        """Carry a reminder over. A prompt already handed to Hermes is taken back at no cost and sent again: no supported Hermes
+        carries a plugin's queued prompt over /new, and a copy that still turns up is void. Only one that `opens` the new conversation
+        itself stays. A running turn ends with its conversation, as if a restart had cut it off: it comes back, or its loss is reported."""
         e,s=self.engine,self.engine.store
         for o in s.list_occurrences(w.id,state='started'): e.interrupt(o,reason,count_error=False)
+        for o in () if opens else s.list_occurrences(w.id,state='claimed'):
+            if e.refund_claimed(o,reason): s.set_meta('accepted:'+o.id,'0')  # not one of its three tries
         self._fence(w.id)
         w=s.get_wake(w.id)
         if not self._moves(w) or not s.cas_wake(w.id,w.status,expected_version=w.version,armed_session_id=session_id): return
-        s.set_meta('moved:'+w.id,'1')
+        origin=s.get_meta('moved:'+w.id) or w.armed_session_id
+        s.set_meta('moved:'+w.id,'' if session_id==origin else origin)
+        gone=dict.fromkeys((w.armed_session_id,old or w.armed_session_id),e.clock.now())
+        left=[x for x in json.loads(s.get_meta('left:'+w.session_key) or '{}').items() if x[0]!=session_id and x[0] not in gone]
+        s.set_meta('left:'+w.session_key,json.dumps(dict([*left,*gone.items()][-9:])))
         ids=json.loads(s.get_meta('moved_notice:'+w.session_key) or '[]')
         if w.id not in ids: s.set_meta('moved_notice:'+w.session_key,json.dumps(ids+[w.id]))
 
@@ -679,8 +714,10 @@ class Intake:
         e,s=self.engine,self.engine.store
         if w.kind!='at' or w.status!='failed' or w.status_reason!='interrupted:owner_interrupted' or not self._moves(replace(w,status='active')): return
         o=s.list_occurrences(w.id)[-1]
-        if o.error!='owner_interrupted' or o.ended_at is None or e.clock.now()-o.ended_at>NEW_STOP_S: return
-        if o.started_at is None or self.owner_stops.get(w.session_key,0)>=o.started_at: return  # they did, with /stop
+        if o.error!='owner_interrupted' or o.ended_at is None or o.started_at is None: return
+        if self.owner_stops.get(w.session_key,0)>=o.started_at: return  # they did, with /stop
+        said=self.new_stops.get(w.session_key,0)  # Hermes says so right after it stops the turn, if it says so at all.
+        if said-o.ended_at>5 if said>=o.ended_at else e.clock.now()-o.ended_at>NEW_STOP_S: return
         s.connection.execute("UPDATE occurrences SET error='session_reset' WHERE wake_id=? AND dedupe_key=?",(w.id,o.dedupe_key))
         s.cas_wake(w.id,'failed',expected_version=w.version,status='active',status_reason='')
         e.terminal_one_shot(s.get_wake(w.id))
@@ -740,7 +777,8 @@ class Intake:
         if resolved and (owner := fallback.observe_owner(self.engine.store, key, platform, event, gateway)):
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
-        if key: self.inbounds.add(key)
+        if key: self.inbounds.add(key); self.inbound_ids[key]=mid
+        if key and NEW_COMMAND.match(text): self.new_sent[key]=self.engine.clock.now()
         if not mid and getattr(source,'message_id',None): return None
         # A leftover ORIGIN steer always becomes a turn; B owns its count.
         if text.startswith(ORIGIN): return None
@@ -807,8 +845,10 @@ class Intake:
             identity=s.get_session(key)
         if identity is None: return None
         key=identity.session_key
+        before=s.get_session(key)  # as it was before this turn's own message counts
         owner_seen=key in self.inbounds or self.owner_turns.get(session_id)==turn_id
         self.inbounds.discard(key)
+        said=self.inbound_ids.pop(key,None)
         self.anchors[session_id]=(turn_id,OriginState.anchor(conversation_history))
         for stamp in (f'pending_human:key:{identity.session_key}',
                       f'pending_human:{identity.platform}:{identity.chat_id}'):
@@ -819,6 +859,7 @@ class Intake:
                     owner_seen=True
                     route={'thread_id':pending['thread_id']} if 'thread_id' in pending else None
                     self.count(key,pending.get('mid'),identity.platform,route)
+                    said=said or pending.get('mid')
                 s.set_meta(stamp,'')
         # Hermes can start a turn from a message it never showed the dispatch hook, such as a skill command sent while
         # the chat is busy. Read this before anything below counts the message (#330).
@@ -886,6 +927,7 @@ class Intake:
         if owner_seen:
             with s.thread_lock:
                 self.owner_turns[session_id]=turn_id
+                self.owner_messages[session_id]=next(filter(None,ids),said)
         if previous and turn_id and previous.turn_id and previous.turn_id!=turn_id:
             # Apply the new owner row before terminal cleanup of a prior flight.
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
@@ -909,7 +951,9 @@ class Intake:
                 # Hermes' ledger can't tell this turn's reply from the wake's, so leave that wake as it is (#297).
                 s.set_meta(delivery.OBLIGATION+replied[0],'settled')
                 fallback.forget(s, replied[0])
-            s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=session_id,busy_since=now,busy_epoch=e.epoch,last_activity_at=now)
+            # Hermes may never report how a late turn ended, so it doesn't make the chat busy.
+            late=before is not None and self._late(before,session_id,parsed)
+            if not late: s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=session_id,busy_since=now,busy_epoch=e.epoch,last_activity_at=now)
             if not parsed and not owner_seen and isinstance(user_message,str) and RESUME_NOTE.fullmatch(user_message.strip()):
                 history=list(conversation_history or [])
                 internal,notes,noticed=False,0,False
@@ -991,9 +1035,11 @@ class Intake:
                         if tip is not None:
                             # A reminder can open the new conversation itself, after a reset Hermes made on its own: then this is its turn.
                             opens=o.state=='claimed' and self._moves(w)
-                            self._session_switch(w,session_id)
+                            if opens: self._move(w,session_id,'session_switched',opens=True)
+                            else: self._session_switch(w,session_id)
                             w=s.get_wake(wid)
-                            if opens and w.armed_session_id==session_id: invalid,moved=False,moved_line(w,e.policy.resolved_timezone())
+                            if opens and w.armed_session_id==session_id:
+                                invalid,moved=False,moved_line(w,e.policy.resolved_timezone()) if s.get_meta('moved:'+wid) else ''
                 if w.status!='active': invalid=True
                 if w.cancel_on_reply and session.last_human_at is not None and o.claimed_at is not None and session.last_human_at>o.claimed_at:
                     invalid=True
@@ -1039,6 +1085,7 @@ class Intake:
                             return bridge_context(e, session_key=key, first_span=span_id if first else None)
                     if moved: return {'context':moved}  # Its prompt was written before the chat moved on.
                 return None
+            if late: return None  # Its reminders, and the line about them, belong to the new conversation.
             # Compression is a lineage continuation, including when only a
             # human turn has visited the new tip before /new arrives.
             for w in s.list_wakes(key):
@@ -1448,6 +1495,7 @@ class Intake:
             # An end without an id cannot identify which owner proof to expire.
             if turn_id and self.owner_turns.get(session_id)==turn_id:
                 self.owner_turns.pop(session_id,None)
+                self.owner_messages.pop(session_id,None)
         if f is None and not self.bindings.get(session_id): return None
         with s.atomic():
             # Re-read under the lock: since this state is shared across plugin reloads (#262), a successor's
@@ -1576,12 +1624,13 @@ class Intake:
         serving.note_stop_caller()
         if self.engine.store.backend and serving.exiting(): return None
         session_key=self.engine.chat_key(session_key,kwargs.get('platform',''))
-        why=kwargs.get('invalidation_reason')
-        if why=='stop_command': self.owner_stops[session_key]=self.engine.clock.now()
+        why=str(kwargs.get('invalidation_reason') or '')
+        stop=why.startswith('stop_command')  # Hermes has five names for the owner's /stop.
+        if stop or why=='new_command': (self.owner_stops if stop else self.new_stops)[session_key]=self.engine.clock.now()
         for sid,f in list(self.flights.items()):
             if f.session_key==session_key:
                 w=self.engine.store.get_wake(f.wake_id)
-                reason=('interrupted_by_user' if why=='stop_command' else
+                reason=('interrupted_by_user' if stop else
                         'new_command' if why=='new_command' and w is not None and self._moves(w) else '')
                 self.on_session_end(session_id=sid,interrupted=True,turn_exit_reason=reason,app_invalidation=True)
         return None
@@ -1594,6 +1643,7 @@ class Intake:
         # (a viewer leaving) is not one. If the conversation did move, the next turn's session-switch check catches it.
         old=old_session_id
         if not old or not new_session_id or old==new_session_id: return None
+        chat=self._new_sent_in(old)
         self.anchors.pop(old,None)
         with s.atomic():
             self.turns.pop(old,None)
@@ -1608,17 +1658,18 @@ class Intake:
                     s.cas_session(session.session_key,{'last_cache_touch_at':session.last_cache_touch_at},
                                   last_cache_touch_at=None,last_prompt_tokens=0,last_route='')
             keys={}  # chat → whether a wake was orphaned there
-            for w in s.list_wakes():
+            # Also without a wake: one made before the first turn there belongs to the new conversation.
+            if chat and (session:=s.get_session(chat)) and session.current_session_id!=new_session_id: keys[chat]=False
+            for w in s.list_wakes(chat):  # Another chat that is in the same conversation, after a /resume, stays there.
                 if (w.role or w.trigger_json.get('builtin')) and w.armed_session_id==old:
                     self._rebind_recurring(w,new_session_id,'session_reset')
                     session=s.get_session(w.session_key)
                     if session: s.cas_session(w.session_key,{'current_session_id':session.current_session_id},current_session_id=new_session_id,busy_since=None,busy_epoch=None)
                     continue
                 if w.armed_session_id==old: self._stopped_by_new(w); w=s.get_wake(w.id)
-                if w.armed_session_id==old and self._moves(w):
-                    self._move(w,new_session_id,'session_reset')
-                    # If Hermes dropped the queued copy, it is sent again after the plain wait, however busy the chat is.
-                    for o in s.list_occurrences(w.id,state='claimed'): s.set_meta(LONG_WAIT_PREFIX+o.id,'used')
+                # Before a first turn there after a compression or /resume, a reminder still names another conversation of its chat.
+                if self._moves(w) and (w.armed_session_id==old or chat and w.armed_session_id!=new_session_id):
+                    self._move(w,new_session_id,'session_reset',old=old)
                     keys.setdefault(w.session_key,False)
                 elif w.armed_session_id==old and w.status in {'active','paused','proposed'}:
                     if s.cas_wake(w.id,w.status,status='orphaned',status_reason='session_reset'):
@@ -1630,7 +1681,7 @@ class Intake:
                 if session: s.cas_session(key,{'current_session_id':session.current_session_id},current_session_id=new_session_id,busy_since=None,busy_epoch=None)
                 if orphaned: e.notice(key,'Wakes from the old conversation were orphaned after /new.')
             for f in self.flights.values():
-                if f.session_id==old: f.invalid=True
+                if f.session_id==old and chat in {None,f.session_key}: f.invalid=True
         return None
 
     @fail_open

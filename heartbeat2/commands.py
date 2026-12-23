@@ -835,6 +835,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if not engine.store.cas_session(key, {'enabled':session.enabled}, enabled=action=='on'):
                     raise ValueError('concurrent session change')
                 if action=='off':
+                    engine.store.set_meta('moved_notice:'+key,'')  # They know how to stop them (#417).
                     for span in engine.store.span_list(key, open_only=True):
                         engine.store.span_close(span, 'session_off')
                 engine.signal()

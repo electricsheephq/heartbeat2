@@ -8,7 +8,7 @@ import logging
 import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
-from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, holds_messages, cap_counts, is_keep_warm, agreed_watcher
+from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, agreed_watcher
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
@@ -493,6 +493,8 @@ class Tool:
                         continue
                     clamps = {}
                     owner_lowered, changed = False, set()
+                    # Asked for all of them, the owner keeps what was theirs; it doesn't make the agent's own wakes theirs too.
+                    asked = args.get('owner_asked') is True and evidence and (not bulk or w.owner_requested or is_owner(w))
                     gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
@@ -573,8 +575,9 @@ class Tool:
                                 and candidate.kind in PROBE_KINDS | EVENT_KINDS and changed <= set(timing)
                                 and all(getattr(candidate,k) == getattr(w,k) for k in ('title','reason','urgent')))
                             # The owner asked for a new time, and only for that: their /pulse add reminder stays theirs (#364).
-                            moved_for_owner = (args.get('owner_asked') is True and evidence and not w.role
+                            moved_for_owner = (asked and not w.role
                                 and w.kind in TIME_KINDS and candidate.kind in TIME_KINDS and (w.kind == 'at') == (candidate.kind == 'at')
+                                and (candidate.kind != 'self' or w.kind == 'self')
                                 and changed & set(timing) and changed <= {*timing,'expires_at'})
                             if w.creator == 'user' and changed and not watch_conversion and not moved_for_owner:
                                 candidate = replace(candidate,agent_edited=True)
@@ -594,8 +597,7 @@ class Tool:
                             if w.status_reason == 'watch_requested':
                                 candidate = replace(candidate,status_reason='')
                         if w.creator == 'agent' and not w.trigger_json.get('builtin') and w.parent_wake_id is None:
-                            granted = (args.get('owner_asked') is True and evidence
-                                       and (candidate.kind == 'at' or candidate.kind in PROBE_KINDS|EVENT_KINDS))
+                            granted = (asked and (candidate.kind == 'at' or candidate.kind in PROBE_KINDS|EVENT_KINDS))
                             if granted:
                                 candidate = replace(candidate,owner_requested=True)
                             elif action == 'resume' or changed or gate_changed:
@@ -639,12 +641,12 @@ class Tool:
                         if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
                             for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
                                 if own.state=='started' and own.next_check_s and e.moved(updated,own): e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
-                    if args.get('owner_asked') is True and evidence and owner_class(updated) and (
-                            action in {'pause','resume'} or changed or not owner_class(w)):
-                        # The claim is the agent's; the turn id leads to the owner's own message, so a false one can be found (#364).
-                        e.log.info('heartbeat2 wake %s: %s in turn %s of chat %s, the agent says the owner asked (%s)', w.id, action,
+                    if asked and updates and (updated.owner_requested or is_owner(updated)):
+                        # The claim is the agent's; the owner's own message shows whether it's true (#364).
+                        mid = e.intake.owner_messages.get(session_id)
+                        e.log.info('heartbeat2 wake %s: %s in turn %s of chat %s, %s, the agent says the owner asked (%s)', w.id, action,
                                    e.intake.turns.get(session_id), hashlib.sha256(s.session_key.encode()).hexdigest()[:16],
-                                   ', '.join(sorted(changed)) if action == 'update' and changed else action)
+                                   f'turn began with message {str(mid)[:80]!r}' if mid else 'turn began without a message id', ', '.join(sorted(updates)))
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])
