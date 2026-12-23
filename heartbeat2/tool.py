@@ -66,7 +66,8 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                'that re-arms later to get around a limit. '
                'For a one-time "at" wake or a watcher the owner asks for in their current message, set owner_asked=true: '
                "a reminder then fires like the owner's own (not muted, not capped); a watcher's alerts are not held by the "
-               "unanswered mute, but daily caps still apply. Never set it for your own follow-ups.")
+               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs: "
+               "without it, moving or resuming one makes it yours. Never set it for your own follow-ups or your own changes.")
 SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 # A wake orphaned at a session boundary can come back (orphaned within ORPHAN_RESUME_DAYS); a one-shot that came due
 # meanwhile fires once, late, up to ORPHAN_LATE_LIMIT_S late. Other orphans stay ended.
@@ -491,7 +492,7 @@ class Tool:
                         results.append({'id':w.id,'error':gate.reason, **({'detail':gate.detail} if gate.detail else {})})
                         continue
                     clamps = {}
-                    owner_lowered = False
+                    owner_lowered, changed = False, set()
                     gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
@@ -571,7 +572,11 @@ class Tool:
                             watch_conversion = (w.status_reason == 'watch_requested'
                                 and candidate.kind in PROBE_KINDS | EVENT_KINDS and changed <= set(timing)
                                 and all(getattr(candidate,k) == getattr(w,k) for k in ('title','reason','urgent')))
-                            if w.creator == 'user' and changed and not watch_conversion:
+                            # The owner asked for a new time, and only for that: their /pulse add reminder stays theirs (#364).
+                            moved_for_owner = (args.get('owner_asked') is True and evidence and not w.role
+                                and w.kind in TIME_KINDS and candidate.kind in TIME_KINDS and (w.kind == 'at') == (candidate.kind == 'at')
+                                and changed & set(timing) and changed <= {*timing,'expires_at'})
+                            if w.creator == 'user' and changed and not watch_conversion and not moved_for_owner:
                                 candidate = replace(candidate,agent_edited=True)
                                 result = self.prepare(candidate,{'until':until},reschedule=fresh,reparse_deadline=fresh)
                                 # The raised floor also covers the occurrence already due at the owner's cadence.
@@ -634,6 +639,12 @@ class Tool:
                         if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
                             for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
                                 if own.state=='started' and own.next_check_s and e.moved(updated,own): e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
+                    if args.get('owner_asked') is True and evidence and owner_class(updated) and (
+                            action in {'pause','resume'} or changed or not owner_class(w)):
+                        # The claim is the agent's; the turn id leads to the owner's own message, so a false one can be found (#364).
+                        e.log.info('heartbeat2 wake %s: %s in turn %s of chat %s, the agent says the owner asked (%s)', w.id, action,
+                                   e.intake.turns.get(session_id), hashlib.sha256(s.session_key.encode()).hexdigest()[:16],
+                                   ', '.join(sorted(changed)) if action == 'update' and changed else action)
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])

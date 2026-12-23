@@ -165,6 +165,8 @@ def test_cosmetic_update_preserves(engine, edit):
 @pytest.mark.parametrize('wid', ['single', 'all'])
 @pytest.mark.parametrize('declared', [False, True])
 def test_pause_preserves_agent_resume_requires_declaration(engine, wid, declared):
+    # Decided in #364: a pause and a restart keep a reminder the owner's only when the agent says the owner asked for it.
+    # An undeclared resume is the agent's own change, so it still ends that.
     owner_turn(engine)
     w, _ = create(engine)
     target = w.id if wid == 'single' else 'all'
