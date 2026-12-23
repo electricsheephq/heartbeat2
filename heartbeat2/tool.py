@@ -646,7 +646,7 @@ class Tool:
                         mid = e.intake.owner_messages.get(session_id)
                         e.log.info('heartbeat2 wake %s: %s in turn %s of chat %s, %s, the agent says the owner asked (%s)', w.id, action,
                                    e.intake.turns.get(session_id), hashlib.sha256(s.session_key.encode()).hexdigest()[:16],
-                                   f'message {mid}' if mid else 'no message id', ', '.join(sorted(updates)))
+                                   f'turn began with message {str(mid)[:80]!r}' if mid else 'turn began without a message id', ', '.join(sorted(updates)))
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])

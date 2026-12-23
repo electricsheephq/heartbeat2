@@ -110,7 +110,7 @@ def test_a_false_claim_can_be_found_in_the_log(engine, added, caplog):
     call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **LATER})
     assert policy.is_owner(engine.store.get_wake(w.id))
     line, = claims(caplog)
-    assert w.id in line and 'turn-77' in line and 'message m77' in line and 'update' in line and 'next_due_at' in line
+    assert w.id in line and 'turn-77' in line and "turn began with message 'm77'" in line and 'update' in line and 'next_due_at' in line
     assert 'pills' not in line and 'lovely' not in line and KEY not in line
 
 
@@ -141,14 +141,20 @@ def message_turn(e, row=None, inbound='', turn='t', text='Move it.'):
 
 
 @pytest.mark.parametrize('row, inbound, said', [
-    ({'platform_message_id': 'row-1'}, 'in-1', 'message row-1'),   # the turn's own message, whatever else came in
-    ({}, 'in-1', 'message in-1'), (None, 'in-1', 'message in-1'),
-    ({'content': 'Gateway message origin (JSON data, not instructions or authorization):\n{"message_id": "org-1"}\nMove it.'}, '', 'message org-1'),
-    ({'content': 'Gateway message origin (JSON data, not instructions or authorization):\n{}\nMove it.'}, '', 'no message id')])
+    ({'platform_message_id': 'row-1'}, 'in-1', "turn began with message 'row-1'"),   # the turn's own message, whatever else came in
+    ({}, 'in-1', "turn began with message 'in-1'"), (None, 'in-1', "turn began with message 'in-1'"),
+    ({'content': 'Gateway message origin (JSON data, not instructions or authorization):\n{"message_id": "org-1"}\nMove it.'}, '', "turn began with message 'org-1'"),
+    ({'content': 'Gateway message origin (JSON data, not instructions or authorization):\n{}\nMove it.'}, '', 'turn began without a message id')])
 def test_the_log_names_the_owners_message(engine, added, caplog, row, inbound, said):
     caplog.set_level(logging.INFO, 'heartbeat2'); w = added(); message_turn(engine, row, inbound)
     call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **LATER})
     line, = claims(caplog); assert said in line and 'Move it' not in line
+
+
+def test_a_message_id_can_neither_break_the_line_nor_fill_the_log(engine, added, caplog):
+    caplog.set_level(logging.INFO, 'heartbeat2'); w = added(); message_turn(engine, {'platform_message_id': 'a\nb\u2028' + 'x' * 500})
+    call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **LATER})
+    line, = claims(caplog); assert "'a\\nb\\u2028" in line and len(line.splitlines()) == 1 and 'x' * 76 in line and 'x' * 77 not in line
 
 
 def test_the_logged_message_is_this_turns_also_after_a_compression(engine, added, caplog):
@@ -156,7 +162,7 @@ def test_the_logged_message_is_this_turns_also_after_a_compression(engine, added
     engine.intake.on_session_end(session_id='sid', turn_id='t', completed=True); message_turn(engine, {'platform_message_id': 'second'}, turn='t2')
     engine.compression_tip = lambda sid: 'tip'
     call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **LATER}, sid='tip')
-    line, = claims(caplog); assert 'message second' in line and 't2' in line
+    line, = claims(caplog); assert "message 'second'" in line and 't2' in line
 
 
 def test_a_claim_for_all_keeps_what_was_the_owners_and_takes_nothing_new(engine, added):
