@@ -463,7 +463,8 @@ def test_R10_B6_next_check_ignored_without_losing_verdict(engine, kind):
     e.tick(); start(e)
     result = e.tool.handle({'action':'respond','outcome':'progress','notify':True,'summary':'Ready','next_check':'1h'},session_id='sid')
     assert result.get('ok'), result
-    assert result['clamped']['next_check'] == 'next_check ignored: not recurring'
+    assert result['clamped']['next_check'] == ('next_check ignored: not recurring' if kind=='file' else
+                                               'next_check ignored: you are telling the owner now; use notify=false to put it off')  # #408
     o, = e.store.list_occurrences(w.id)
     assert o.outcome=='progress' and o.notify and o.next_check_s is None
 

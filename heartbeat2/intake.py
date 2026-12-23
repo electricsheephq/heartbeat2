@@ -956,6 +956,7 @@ class Intake:
                 if w.cancel_on_reply and session.last_human_at is not None and o.claimed_at is not None and session.last_human_at>o.claimed_at:
                     invalid=True
                 if not invalid and e.quiet_began_while_queued(w,o,now): invalid=True
+                if w.kind=='at' and w.next_due_at is not None and o.state=='claimed': invalid=True  # Moved while this turn was queued.
                 # A report-back relays watcher results, which come from outside text, so it is fenced like the watcher turns
                 # that wrote them; role and own-time turns only get reports without outside text (#137).
                 untrusted=reads_outside_text(o,store=s) or bool(w.trigger_json.get('report_back'))

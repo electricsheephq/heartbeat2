@@ -44,23 +44,26 @@ def test_quiet_chat_keeps_the_old_contract(clock):
     assert NORMAL in text and LIVE not in text
 
 
-def test_agent_task_mid_thread_asks_first_with_after_the_current_task_first(clock):
+def test_an_agents_own_follow_up_waits_when_in_doubt(clock):
     setup(clock)
-    text = render(clock, at_wake(clock, creator='agent'), Session('s', last_human_at=clock.now() - 300))
-    assert NORMAL not in text
-    assert f"{LIVE} (last wrote 5m ago). Don't drop that thread." in text
-    assert 'tell them in one line in the flow of the conversation ("Quick reminder: …"), then carry on where you were.' in text
-    assert 'ask whether to do it after the current task, now, or hand it to a subagent.' in text
-    assert 'park the thread' not in text
-    assert 'Then call pulse(action="respond"' in text
+    text = render(clock, at_wake(clock, creator='agent'), Session('s', last_human_at=clock.now() - 300), puts_left=3)
+    assert LIVE in text and 'does this have to be said at this moment?' in text
+    assert 'when in doubt, let it wait' in text and 'next_check: this same wake then comes back by itself' in text
 
 
-def test_owner_timed_work_parks_the_thread_then_returns(clock):
+def test_owner_timed_work_is_done_quietly_and_then_said_or_kept_for_later(clock):
     setup(clock)
     for wake in (at_wake(clock, creator='agent', owner_requested=True), at_wake(clock, creator='user')):
-        text = render(clock, wake, Session('s', last_human_at=clock.now() - 300))
-        assert 'park the thread in one line (for example "Pausing X for the 08:30 check, back in a moment"), do it, then return to the thread.' in text
-        assert 'hand it to a subagent' not in text
+        text = render(clock, wake, Session('s', last_human_at=clock.now() - 300), puts_left=3)
+        assert 'If there is work in it, do it now, quietly.' in text and 'If no later time would still be of use, say it now.' in text
+        assert 'when in doubt, let it wait' not in text
+
+
+def test_a_wake_that_cannot_be_put_off_again_is_said_or_ended(clock):
+    setup(clock)
+    text = render(clock, at_wake(clock, creator='agent', owner_requested=True), Session('s', last_human_at=clock.now() - 300), puts_left=0, put_off=3)
+    assert "You can't put this off again: say it now in one line" in text and 'comes back by itself' not in text
+    assert 'fire 4 of 4 · you put it off 3×' in text
 
 
 def test_roles_own_time_and_watchers_never_take_the_thread_over(clock):
@@ -71,7 +74,8 @@ def test_roles_own_time_and_watchers_never_take_the_thread_over(clock):
     watcher = Wake('s', 'Tell me when the build is green.', 'command', id='w_watch001', creator='agent', created_at=clock.now() - 3600)
     for wake in (role, own, watcher):
         text = render(clock, wake, session)
-        assert "Don't take that thread over: do this work quietly (notify=false) unless the owner must hear it now" in text
+        assert "Don't take that thread over: do this work quietly (notify=false). Speak only if they must hear something now" in text
+        assert 'arm a one-time "at" wake' in text and 'Routine results never need a message.' in text
         assert NORMAL not in text and 'Quick reminder' not in text
 
 
@@ -127,7 +131,8 @@ def test_owner_asked_watcher_reports_in_the_flow(clock):
                    created_at=clock.now() - 3600)
     text = render(clock, watcher, Session('s', last_human_at=clock.now() - 300))
     assert "Don't take that thread over" not in text
-    assert 'a reminder for the owner or something they asked to be told, tell them in one line' in text
+    assert 'does this have to be said at this moment?' in text and 'arm a one-time "at" wake for a better moment' in text
+    assert 'when in doubt, let it wait' not in text and 'this same wake' not in text
 
 
 def test_only_an_accepted_first_attempt_is_counted(engine):

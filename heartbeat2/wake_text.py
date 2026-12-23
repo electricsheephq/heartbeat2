@@ -47,7 +47,7 @@ def quiet_live(wake: Wake) -> bool:
                 or wake.kind in PROBE_KINDS | EVENT_KINDS and not (owner_class(wake) or agreed_watcher(wake)))
 
 def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int | None) -> list[str]:
-    """A wake lands while the owner and the agent are talking: first whether it must be said now, then how (#358).
+    """A wake lands while the owner and the agent are talking: first whether it must be said now, then how (#358, #408).
 
     puts_left: how often a one-time wake can still be put off; None for a wake that can't be."""
     if puts_left == 0:

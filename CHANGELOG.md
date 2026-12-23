@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- **A reminder can wait for a better moment.** When a wake lands in a live conversation, the agent now first decides whether it has to be said at this moment. If not, it can put a one-time wake off with `respond` (`notify=false`, `next_check`): the same wake comes back then, 5 minutes to 24 hours later and up to three times, and still counts as the owner's. If it can't be put off any more, the agent is told that nothing is scheduled and the owner hasn't been told. (#408)
+- **A reminder moved at the last moment isn't lost.** When the agent gave a one-time wake a new time from that wake's own turn, or while it was queued behind another message, the tool said armed but the wake ended with the turn. Now it comes at the new time, and a queued one isn't also sent at the old time. (#408)
+- **An earlier `next_check` on an `every` wake says it is ignored.** Before, the tool answered ok and nothing changed. (#407)
+
 ## 0.6.8 — 2026-12-23
 
 - **Bot messages are recognised in more places.** A bot's message is recorded as a bot's whatever its text says, under both message ids Hermes gives (plain, and hashed as redacted ORIGIN headers use). A bot's message that reaches a busy chat skips the dispatch hook; on Hermes 0.23.2 and later its `from_bot` ORIGIN header now marks it. A bot's steer folded into a running wake no longer counts as the owner replying or as owner activity. (PR #389)
