@@ -633,7 +633,7 @@ class Tool:
                         e.recheck_pending(w,updated)
                         if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
                             for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
-                                if own.state=='started' and own.next_check_s: e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
+                                if own.state=='started' and own.next_check_s and e.moved(updated,own): e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])
