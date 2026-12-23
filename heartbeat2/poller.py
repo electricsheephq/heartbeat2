@@ -16,6 +16,7 @@ import os
 import random
 import sqlite3
 from threading import Lock
+import time
 import uuid
 
 from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
@@ -45,6 +46,9 @@ LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake 
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
 OUTAGES_KEPT = 50
+# Neither the thread lock nor SQLite's is fair, so a long round of housekeeping steps pauses for a waiting hook after each second.
+# Another process looks every 0.1 s at most and gives up after 5 s: the pause must be longer than the one (#424).
+STEP_ROUND_S, STEP_PAUSE_S = 1.0, .12
 ACK_TIMEOUT_S = 600      # an accepted gateway wake that hasn't started after this much quiet is sent again
 ACK_QUEUED_MAX_S = 3600  # other turns in the chat can stretch that wait to this long after the claim (#327)
 KEEP_WARM_NOTICE_AFTER = 7200  # keep-warm unable to ping this long is worth one line to the owner (#234)
@@ -126,6 +130,7 @@ class Poller:
         self.epoch=serving.backend_epoch(self.epoch if store.backend else f'{serving.process_nonce()}.{self.epoch}')
         self._app_closed_until={}
         self._backend_missing={}
+        self._round_began=time.monotonic()
         self._next_delivery_check=float('-inf')
         self._delivery_cursor=0
         LOCAL_EPOCHS.add(self.epoch)
@@ -524,8 +529,8 @@ class Poller:
 
     def timing(self,w):
         from .cache import ttl_for_session
-        ttl=ttl_for_session(self.store,self.store.get_session(w.session_key))[0]
-        return {'cache_ttl':ttl if agent_authored(w) and w.kind in {'every','self'} and not w.trigger_json.get('at') else None,
+        cached=agent_authored(w) and w.kind in {'every','self'} and not w.trigger_json.get('at')
+        return {'cache_ttl':ttl_for_session(self.store,self.store.get_session(w.session_key))[0] if cached else None,
                 'minimum_s':max(self.policy.interval_floor(w),w.pacing_min_s or 0)}
 
     def daily(self,key):
@@ -637,6 +642,20 @@ class Poller:
             s.set_meta('wake_error:'+w.id,type(exc).__name__)
             s.set_meta('eval_not_before:'+w.id,str(self.clock.now()+RETRY_DELAYS[min(max(0,current.error_streak-1),4)]))
 
+    def step(self,fn):
+        """One small housekeeping step in its own write, so hooks never wait for a whole round (#424). fn reads its rows itself."""
+        if self.closed or not self.eligible(): return
+        with self.store.atomic(): fn()
+        if time.monotonic()-self._round_began>=STEP_ROUND_S:
+            time.sleep(STEP_PAUSE_S)
+            self._round_began=time.monotonic()
+
+    def step_wakes(self,wakes,fn):
+        def fresh(listed):
+            w=self.store.get_wake(listed.id)
+            if w is not None and w.status==listed.status: fn(w)
+        for listed in wakes: self.step(lambda: fresh(listed))
+
     def tick(self):
         if self.closed or not self.eligible(): return
         first_transaction=False
@@ -653,6 +672,7 @@ class Poller:
             except Exception as exc:  # Only a report about past replies: it must never cost a tick.
                 LOG.info('heartbeat2 skipped a delivery check (%s)',type(exc).__name__)
             first_transaction=True
+            stopped=self.paused()  # Once per tick, so the outage log and the gate agree (review). A Hermes call: not under the lock.
             with s.atomic():
                 previous=float(s.get_meta('last_tick_at') or now)
                 s.set_meta('last_tick_at',str(now))
@@ -666,7 +686,6 @@ class Poller:
                 self._last_tick_mono=mono
                 if now-previous>OUTAGE_GAP_S and (last_mono is None or mono-last_mono>OUTAGE_GAP_S):
                     self.record_outage(previous,now)
-                stopped=self.paused()  # read once per tick, so the outage log and the gate agree (review)
                 self.track_switched_off(now,stopped)
                 if not self.policy.enabled or stopped: return
                 governor.settle_ignored(self)
@@ -686,19 +705,22 @@ class Poller:
                 s.set_meta('last_tick_at',str(self.clock.now()))
                 s.set_meta('last_tick_monotonic',str(self.clock.monotonic()))
             if not self.eligible(): return  # Probes can block; the home may be unserved by now.
+            # Each step finds its work in the stored rows, so a crash between two leaves the rest to the next tick.
+            self._round_began=time.monotonic()
+            self.step_wakes(s.list_wakes(status='active',kinds={'at'},where='next_due_at IS NULL'),self.terminal_one_shot)
+            self.own_time()
+            self.spans()
             with s.atomic():
-                for w in s.list_wakes(): self.terminal_one_shot(w)
-                self.own_time()
-                self.spans()
                 self.intake.reap_postcards()
                 s.postcard_archive(now)
-                self.keep_warm()
-                self.times()
-                self.silence()
-                if now-float(s.get_meta('last_gc_at') or 0)>=3600:
+            self.keep_warm()
+            self.times()
+            self.silence()
+            if now-float(s.get_meta('last_gc_at') or 0)>=3600:
+                with s.atomic():
                     s.gc(ledger_days=self.policy.ledger_days,timezone=self.policy.resolved_timezone())
                     s.span_gc(now)
-                s.set_meta('last_error','')
+            if s.get_meta('last_error')!='': s.set_meta('last_error','')
             self.dispatch_pending()
             self.notifications.tick(self)
         except Exception as exc:
@@ -779,7 +801,7 @@ class Poller:
             limit=provider_limit if provider_limit is not None and s.get_meta('provider_error:'+o.id) else ttl
             if now-activity<limit: continue
             self.interrupt(o,'no_session_end')
-        for session in s.list_sessions():
+        for session in s.list_sessions(busy=True):
             # A reload retires the hook epoch, but the PID still owns its abandoned mark.
             if own_only and not self._own_backend_epoch(session.busy_epoch): continue
             if (session.busy_since is not None and now-max(session.busy_since,session.last_activity_at or 0)>=ttl
@@ -941,13 +963,12 @@ class Poller:
     def events(self):
         s=self.store
         with s.atomic():
-            for w in s.list_wakes(status='active')+s.list_wakes(status='paused'):
-                if w.kind in EVENT_KINDS and s.get_meta('gate_events:'+w.id):
+            for w in s.list_wakes(status='active',kinds=EVENT_KINDS)+s.list_wakes(status='paused',kinds=EVENT_KINDS):
+                if s.get_meta('gate_events:'+w.id):
                     self.evaluate(w,lambda w=w:self.retry_gate_events(w))
             for event in s.pending_events():
-                for w in s.list_wakes(status='active'):
-                    if w.kind==event['kind']:
-                        self.evaluate(w,lambda w=w,event=event:self._event(w,event))
+                for w in s.list_wakes(status='active',kinds={event['kind']}):
+                    self.evaluate(w,lambda w=w,event=event:self._event(w,event))
                 s.consume_event(event['seq'])
 
     def retry_gate_events(self,w):
@@ -1017,9 +1038,9 @@ class Poller:
         with s.atomic():
             # A bounded batch per tick (four waves of the four-worker pool), so many slow watchers can't hold
             # back time wakes for long; the rest stay due and run on the next tick, most overdue first.
-            for w in sorted(s.list_wakes(status='active'),key=lambda w: w.next_due_at if w.next_due_at is not None else math.inf):
+            for w in sorted(s.list_wakes(status='active',kinds=PROBE_KINDS),key=lambda w: w.next_due_at if w.next_due_at is not None else math.inf):
                 if len(due)>=PROBES_PER_TICK: break
-                if w.kind not in PROBE_KINDS or not self.family_enabled(w): continue
+                if not self.family_enabled(w): continue
                 session=s.get_session(w.session_key)
                 if session is None or not session.enabled or session.paused_until is not None and session.paused_until>now: continue
                 if self._watcher_refused(w,session): continue
@@ -1039,8 +1060,8 @@ class Poller:
             s.set_meta('probing_until',str(self.clock.now()+waves*max(COMMAND_DEADLINE_S,URL_DEADLINE_S)+10))
             with ThreadPoolExecutor(max_workers=4,thread_name_prefix='pulse-probe') as pool:
                 results=list(pool.map(self._start_probe,due))
-            with s.atomic():
-                for (original,selected_at),result in zip(due,results):
+            for (original,selected_at),result in zip(due,results):
+                with s.atomic():
                     if self._watcher_revocation(s.get_session(original.session_key),selected_at): continue
                     self.evaluate(original,lambda original=original,result=result:self._probe_result(original,result))
 
@@ -1112,8 +1133,10 @@ class Poller:
         s=self.store
         idle_roles=[w for w in s.list_wakes(status='paused')
                     if w.role and w.status_reason in {'governor:noop','governor:ratio'}]
-        for w in s.list_wakes(status='active')+idle_roles:
-            self.evaluate(w,lambda w=w:self._time(w))
+        # A check-in without a cap or an expiry has nothing to do here: silence() runs it.
+        wakes=[w for w in s.list_wakes(status='active') if not (w.kind=='owner_silent' and w.trigger_json.get('builtin')
+                                                                and w.max_fires is None and w.expires_at is None)]
+        self.step_wakes(wakes+idle_roles,lambda w:self.evaluate(w,lambda:self._time(w)))
 
     def retry_gate_work(self,w):
         """An inbox receipt survives a skipped or overlapping turn until it is consumed."""
@@ -1364,16 +1387,19 @@ class Poller:
         return self.store.get_wake(w.id)
 
     def cancel_non_gateway_builtins(self, *, own_time=False):
-        for w in self.store.list_wakes():
+        def cancel(w):
             # Only live built-ins: a paused one doesn't fire and keeps the owner's or governor's pause.
-            if (not w.trigger_json.get('builtin') or bool(w.trigger_json.get('own_time')) != own_time
-                    or w.status not in {'active','proposed'}): continue
+            if not w.trigger_json.get('builtin') or bool(w.trigger_json.get('own_time')) != own_time: return
             session = self.store.get_session(w.session_key)
             if session is not None and (not deliverable_platform(session.platform)
                     or not own_time and w.kind=='owner_silent' and session.platform in LOCAL_SURFACES):
                 if self.store.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason='non_gateway'):
                     if own_time: self.close_wake_span(w.id, 'wake_inactive')
                     self.cancel_occurrences(w.id,'non_gateway',preserve_started=True)
+        # The built-ins of a messaging chat always stay.
+        where=("json_extract(trigger_json,'$.builtin') AND session_key IN (SELECT session_key FROM sessions WHERE platform NOT IN "
+               f"({','.join(map(repr,sorted(MESSAGING_PLATFORMS)))}))")
+        for status in ('active','proposed'): self.step_wakes(self.store.list_wakes(status=status,where=where),cancel)
 
     def own_time_refusal(self,chat,key):
         """Why own time may not run in this chat (a session or wake), or '' (#177). A chat known to be one-to-one has it
@@ -1399,29 +1425,37 @@ class Poller:
     def own_time(self):
         s,now=self.store,self.clock.now()
         hours=self.policy.own_time_hours
-        for w in s.list_wakes():
-            if w.trigger_json.get('own_time') and not hours and (w.status != 'cancelled' or w.status_reason != 'settings'):
-                if s.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason='settings'):
-                    self.close_wake_span(w.id, 'own_time_off')
-                    self.cancel_occurrences(w.id,'settings',preserve_started=True)
-        if not hours: return
+        def switch_off(w):
+            if s.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason='settings'):
+                self.close_wake_span(w.id, 'own_time_off')
+                self.cancel_occurrences(w.id,'settings',preserve_started=True)
+        if not hours:
+            self.step_wakes(s.list_wakes(own_time=True,where="NOT (status='cancelled' AND status_reason='settings')"),switch_off)
+            return
         self.cancel_non_gateway_builtins(own_time=True)
-        for w in s.list_wakes():
-            # A paused wake is left paused (a governor pause outlasts off and on); dispatch refuses its turns meanwhile.
-            if not w.trigger_json.get('own_time') or w.status not in {'active','proposed'}: continue
+        chats=s.list_sessions()
+        # A direct chat always may have own time, unless it is switched off there.
+        off=set(s.session_meta_keys('own_time_off:'))
+        allowed={c.session_key for c in chats if not s.backend and c.session_key not in off
+                 and is_direct_chat(c.platform,c.chat_type,c.chat_id)}
+        def refuse(w):
             session=s.get_session(w.session_key)
             reason=self.own_time_refusal(session if session is not None else w,w.session_key)
             if reason and s.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason=reason):
                 self.close_wake_span(w.id, 'own_time_off')
                 self.cancel_occurrences(w.id,reason,preserve_started=True)
+        # A paused wake is left paused (a governor pause outlasts off and on); dispatch refuses its turns meanwhile.
+        self.step_wakes([w for w in s.list_wakes(own_time=True) if w.status in {'active','proposed'} and w.session_key not in allowed],refuse)
         floor=max(self.policy.min_interval_minutes,self.policy.agent_ungated_floor_minutes)*60
         interval=max(hours*3600,floor)
         maximum=max(2*hours*3600,floor)
         note=self.own_time_note()[:2000]  # Match the wake column limit; render the full note at dispatch.
-        for session in s.list_sessions():
-            if not deliverable_platform(session.platform) or self.own_time_refusal(session,session.session_key): continue
-            if session.last_human_at is None or not session.episode_id: continue
-            wid='owntime_'+hashlib.sha256(session.session_key.encode()).hexdigest()[:16]
+        def wake_id(key): return 'owntime_'+hashlib.sha256(key.encode()).hexdigest()[:16]
+        def arrange(key):
+            session=s.get_session(key)
+            if session is None or not deliverable_platform(session.platform) or self.own_time_refusal(session,session.session_key): return
+            if session.last_human_at is None or not session.episode_id: return
+            wid=wake_id(key)
             w=s.get_wake(wid)
             if session.platform in LOCAL_SURFACES and (w is None or w.status not in OWN_TIME_SCHEDULE_STATUSES):
                 # A folded chat can already have a live schedule under its younger wake ID.
@@ -1435,7 +1469,7 @@ class Poller:
                     armed_session_id=session.current_session_id,creator='user',title='Own time',reason='Own time.',
                     trigger_json={'builtin':True,'own_time':True,'hours':hours,'floor':floor},base_interval_s=interval,eff_interval_s=interval,
                     pacing_min_s=floor,pacing_max_s=maximum,next_due_at=now+interval))
-                continue
+                return
             updates={}
             if w.note!=note: updates['note']=note
             # Every reason own time stops on its own comes back here, once this chat may have it again ('not_dm' is 0.4.1's).
@@ -1450,6 +1484,12 @@ class Poller:
             if updates and s.cas_wake(w.id,w.status,expected_version=w.version,**updates) and reactivate:
                 # The normal own-time rearm would otherwise hide the old wake ending from spans().
                 self.close_wake_span(w.id, 'wake_inactive')
+        # A live schedule with today's note and rhythm needs nothing.
+        settled={w.id for w in s.list_wakes(own_time=True) if w.status in OWN_TIME_SCHEDULE_STATUSES and w.note==note
+                 and w.trigger_json.get('hours')==hours and w.trigger_json.get('floor',floor)==floor}
+        for chat in chats:
+            if chat.last_human_at is None or not chat.episode_id or wake_id(chat.session_key) in settled: continue
+            self.step(lambda: arrange(chat.session_key))
 
     def close_wake_span(self, wake_id, reason):
         pending=0
@@ -1516,8 +1556,10 @@ class Poller:
     def spans(self):
         s,p,now=self.store,self.policy,self.clock.now()
         for span in s.span_list(floor_pending=True):
-            s.span_reapply_floor(span)
-        for span in s.span_list(open_only=True):
+            self.step(lambda: s.span_reapply_floor(span))
+        def advance(span):
+            span=s.span_get(span.id)
+            if span is None or span.closed_at is not None: return
             wake,chat=s.get_wake(span.wake_id),s.get_session(span.session_key)
             occurrences=s.span_occurrences(span.id)
             in_flight=any(o.state in SPAN_IN_FLIGHT for o in occurrences)
@@ -1537,7 +1579,7 @@ class Poller:
                 reason='session_paused'
             if reason:
                 s.span_close(span, reason)
-                continue
+                return
             ends_at=min(span.ends_at, span.opened_at+p.own_time_span_minutes*60)
             gap=max(span.gap_s, p.min_interval_minutes*60, p.wake_spacing_minutes*60)
             turns_max=min(span.turns_max, p.own_time_span_turns,
@@ -1551,6 +1593,7 @@ class Poller:
             elif used<span.turns_max and not in_flight and not any(o.state=='pending' for o in occurrences):
                 if now>=span_next_due(span, occurrences):
                     s.span_add_occurrence(span.wake_id, span.id, occurrences)
+        for span in s.span_list(open_only=True): self.step(lambda: advance(span))
 
     def arm_report_back(self,session_key):
         """One report-back turn per chat, shared by its held watcher results."""
@@ -1576,8 +1619,8 @@ class Poller:
 
     def keep_warm(self):
         """Queue one silent ping per cache touch, just before the chat's prompt cache would expire (#163)."""
-        for w in self.store.list_wakes(status='active'):
-            if is_keep_warm(w): self.evaluate(w,lambda w=w:self._keep_warm(w))
+        self.step_wakes([w for w in self.store.list_wakes(status='active',where="json_extract(trigger_json,'$.keep_warm')") if is_keep_warm(w)],
+                        lambda w:self.evaluate(w,lambda:self._keep_warm(w)))
 
     def keep_warm_blocked(self,w,plan,route=''):
         """Tell the owner once when keep-warm can't ping for a reason other than rest or a small context (#234): one line on
@@ -1626,13 +1669,15 @@ class Poller:
     def silence(self):
         s,now=self.store,self.clock.now()
         if not self.policy.source_silence: return
+        chats={chat.session_key:chat for chat in s.list_sessions(platforms=MESSAGING_PLATFORMS)} if self.policy.owner_silent_checkin else {}
         if self.policy.owner_silent_checkin:
             self.cancel_non_gateway_builtins()
-            for session in s.list_sessions():
-                if not deliverable_platform(session.platform) or session.platform in LOCAL_SURFACES: continue
-                if session.last_human_at is None or not session.episode_id: continue
-                identity=hashlib.sha1(session.session_key.encode()).hexdigest()[:16]
-                wid='checkin_'+identity
+            def wake_id(key): return 'checkin_'+hashlib.sha1(key.encode()).hexdigest()[:16]
+            def check_in(key):
+                session=s.get_session(key)
+                if session is None or not deliverable_platform(session.platform) or session.platform in LOCAL_SURFACES: return
+                if session.last_human_at is None or not session.episode_id: return
+                wid=wake_id(key)
                 w=s.get_wake(wid)
                 if w is None:
                     s.create_wake(Wake(session.session_key,'Check in gently if there is something helpful to offer. Silence is fine.',
@@ -1642,9 +1687,19 @@ class Poller:
                 elif w.status in {'done','orphaned'} or w.status=='cancelled' and w.status_reason=='non_gateway':
                     # This system wake belongs to the chat, not one agent id; it comes back when the chat is deliverable again.
                     s.cas_wake(w.id,w.status,expected_version=w.version,status='active',status_reason='',armed_session_id=session.current_session_id)
-        for w in s.list_wakes(status='active'):
-            if w.kind!='owner_silent': continue
-            self.evaluate(w,lambda w=w:self._silence(w))
+            # Only a finished check-in, or one stopped with its chat, comes back; any other stays as it is.
+            settled={w.id for w in s.list_wakes(kinds={'owner_silent'})
+                     if w.status not in {'done','orphaned'} and (w.status,w.status_reason)!=('cancelled','non_gateway')}
+            for chat in chats.values():
+                if chat.last_human_at is not None and chat.episode_id and wake_id(chat.session_key) not in settled:
+                    self.step(lambda: check_in(chat.session_key))
+        def recent(w):
+            # The owner wrote less than the check-in time ago, so the built-in has nothing to do yet.
+            chat=chats.get(w.session_key)
+            return (w.trigger_json.get('builtin') and w.max_fires is None and chat is not None and chat.last_human_at is not None
+                    and now-chat.last_human_at<self.policy.checkin_after_hours*3600)
+        self.step_wakes([w for w in s.list_wakes(status='active',kinds={'owner_silent'}) if not recent(w)],
+                        lambda w:self.evaluate(w,lambda:self._silence(w)))
 
     def _silence(self,w):
         s,now=self.store,self.clock.now()

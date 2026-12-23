@@ -400,7 +400,7 @@ class NotificationWorker:
         s,now=self.store,engine.clock.now()
         with s.atomic():
             if self.closed: return
-            chats={chat.session_key:chat for chat in s.list_sessions() if chat.platform in LOCAL_SURFACES}
+            chats={chat.session_key:chat for chat in s.list_sessions(platforms=LOCAL_SURFACES)}
             for key in s.session_meta_keys(EPISODE_PREFIX):
                 if key not in chats or episode_over(engine,key,now):
                     end_episode(engine,key)
