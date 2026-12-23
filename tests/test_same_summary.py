@@ -47,13 +47,16 @@ def test_other_words_in_the_same_turn_are_sent(engine):
     assert finish(engine)
 
 
-def test_nothing_is_said_about_it_when_the_turn_is_silent_or_a_day_has_passed(engine):
-    w = arm(engine, 'every'); run(engine); engine.clock.advance(3600)
+def test_nothing_is_said_about_it_when_the_turn_is_silent(engine):
+    arm(engine, 'every'); run(engine); engine.clock.advance(3600)
     result, said = run(engine, notify=False); assert not said and 'not_sent' not in result
-    first = next(o for o in engine.store.list_occurrences(w.id) if o.delivered)
-    with engine.store.atomic(): engine.store.connection.execute('UPDATE occurrences SET ended_at=? WHERE wake_id=? AND dedupe_key=?', (engine.clock.now() - 86401, w.id, first.dedupe_key))
-    engine.clock.advance(3600)
-    result, said = run(engine); assert said and 'not_sent' not in result
+
+
+def test_the_same_words_count_for_a_day(engine):
+    w = arm(engine, 'every'); run(engine)
+    first, = engine.store.list_occurrences(w.id); w = engine.store.get_wake(w.id)
+    engine.clock.advance(86400); assert engine.said_already(w, first) == first
+    engine.clock.advance(1); assert engine.said_already(w, first) is None
 
 
 def test_a_reminder_the_agent_edited_is_the_agents(engine):
