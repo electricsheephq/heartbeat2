@@ -720,7 +720,7 @@ class Poller:
                 with s.atomic():
                     s.gc(ledger_days=self.policy.ledger_days,timezone=self.policy.resolved_timezone())
                     s.span_gc(now)
-            s.set_meta('last_error','')
+            if s.get_meta('last_error')!='': s.set_meta('last_error','')
             self.dispatch_pending()
             self.notifications.tick(self)
         except Exception as exc:
