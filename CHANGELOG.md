@@ -7,6 +7,7 @@
 - **A reminder whose turn ends without an answer comes back.** If the agent never got to call `respond`, for example because another plugin blocked the `pulse` tool, a one-time wake used to end silently as done. In messaging chats, one the owner asked for now comes back after 10 minutes, up to three times, with a note to check what is already done, and then leaves the agent a notice. (#408)
 - **A reminder cut off by a gateway restart or an error isn't lost silently.** In messaging chats, a one-time wake the owner asked for comes back after 10 minutes, up to three times, if a restart or an error cut its turn off before the model answered. Provider failures (quota, sign-in, outage) keep their own handling: one try, then a notice once the provider is back. If the turn may have begun its work, or its model provider runs its own tools (the Codex app server, ACP agents), it isn't run again, because the work could happen twice; the agent gets a notice at the owner's next message. One gap is left: an ordinary stop during a Codex app server turn still ends the wake without a notice. (#408)
 - **An earlier `next_check` on an `every` wake says it is ignored.** Before, the tool answered ok and nothing changed. (#407)
+- **`/pulse` works while the agent is busy.** On Hermes 1.0.2 and later, a `/pulse` command sent during a turn runs at once and doesn't interrupt it; `cancel`, `pause` or `off` silences a wake that is running. Before, `/pulse cancel` or `/pulse off` could be dropped or read by the model as text, and the wake still ran.
 
 ## 0.6.9 — 2026-12-24
 

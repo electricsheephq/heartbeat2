@@ -130,6 +130,47 @@ def test_owner_steer_during_wake(make_rig):
     busy_case(make_rig, command=True)
 
 
+def hermes_runs_plugin_commands_mid_turn():
+    """Hermes v1.0.2 lets a plugin command run during a turn (`busy_policy`, hermes_cli/plugins_context.py)."""
+    path = Path(os.environ.get("HEARTBEAT2_E2E_HERMES", "")) / "hermes_cli" / "plugins_context.py"
+    try:
+        return "busy_policy" in path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+@pytest.mark.xfail(not hermes_runs_plugin_commands_mid_turn(), strict=True, raises=Finding,
+                   reason="Hermes drops a plugin command sent during a turn (upstream NousResearch/hermes-agent#131051)")
+def test_pulse_command_during_a_running_turn(make_rig):
+    rig = make_rig()
+    later = rig.arm("e2e-later", "2h")
+    before_events, before_human = len(rig.events()), rig.session()["last_human_at"]
+    during = {}
+
+    def cancel(record):
+        # Runs while the model request is open, so what it sees happened during the turn.
+        before = rig.visible_ids()
+        rig.driver.dm(f"/pulse cancel {later}")
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not (during.get("answered") and during["status"] == "cancelled"):
+            during["answered"] = any(later in t for t in rig.new_visible(before))
+            during["status"] = rig.rows("wakes", "WHERE id=?", (later,))[0]["status"]
+            time.sleep(0.2)
+        return rig.director.respond()
+
+    rig.director.action = cancel
+    wid = rig.arm()
+    row = rig.settled(wid)
+    rig.assert_tools_ok()
+    # On every version the command leaves the running turn alone and isn't a reply.
+    assert row["state"] == "done" and row["delivered"] == 1, row
+    assert len(rig.events()) == before_events and rig.session()["last_human_at"] == before_human
+    if during["status"] != "cancelled":
+        raise Finding("/pulse was not carried out while the turn ran")  # older Hermes hands it to the model as text
+    assert not any("/pulse cancel" in json.dumps(r) for r in rig.llm.main_requests())
+    assert during["answered"], "/pulse cancelled the wake but gave no answer during the turn"
+
+
 def test_steer_in_setup_window(make_rig):
     rig = make_rig(barrier=True)
     before_events = len(rig.events())

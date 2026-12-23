@@ -113,7 +113,7 @@ def test_01_fallback_commands(rig):
     e = rig.engine
     dm = dict(thread=None, chat='61', chat_type='dm')
     assert 'Only the owner' in rig.send('fallback here', mid=10, sender='62', **dm)
-    assert 'Only the owner' in rig.send('fallback here', mid=10, ingress=False, **dm)
+    assert "couldn't check who sent this" in rig.send('fallback here', mid=10, ingress=False, **dm)
     assert 'local' in rig.send('fallback here', platform='desktop', **dm).lower()
     assert 'Fallback: on' in rig.send('fallback here', mid=10, **dm)
     assert json.loads(e.store.get_meta('fallback:telegram'))['session_key'] == DM
