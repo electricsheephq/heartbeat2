@@ -3,12 +3,13 @@ from dataclasses import replace
 from pathlib import Path
 import re
 import sqlite3
+import sys
 
 import pytest
 
-from bench.sequences import host, oracle, plan
+from bench.sequences import host, oracle, plan, run
 from bench.sequences.world import play
-from heartbeat2 import delivery, poller, store, wake_text
+from heartbeat2 import commands, delivery, poller, store, tool, wake_text
 from heartbeat2.intake import Intake
 from heartbeat2.model import Wake
 from heartbeat2.policy import Policy
@@ -99,7 +100,7 @@ def test_every_rule_sees_its_fault(tmp_path, monkeypatch, name):
 
 
 def test_no_line_of_the_oracle_is_left_out():
-    lines = re.findall(r"self\.breach\('(\w+)', r, f?(.+)\)", Path(oracle.__file__).read_text())
+    lines = re.findall(r"self\.breach\('(\w+)', r, f?(.+?)(?:, turn)?\)$", Path(oracle.__file__).read_text(), re.M)
     plain = [(rule, re.sub(r'\{.*?\}', '\0', text)) for rule, text in lines]
     for rule, text in plain:
         parts = [part.strip(" '\"") for part in text.split('\0')]
@@ -139,6 +140,100 @@ def test_a_short_lock_costs_nothing_and_a_long_one_is_counted_by_name(tmp_path):
     assert broken(steps(3), tmp_path / 'a') == broken(steps(60), tmp_path / 'b') == broken(lock_at_start(4), tmp_path / 'c') == []
     (rule, known), = broken(lock_at_start(60), tmp_path / 'd')
     assert rule == 'twice' and known.startswith('its turn began while the database was locked')
+
+
+def test_a_lock_at_the_end_of_a_turn_is_counted_by_name_only_if_it_outlasts_the_wait(tmp_path):
+    """The chat then seems busy until HeartBeat gives the turn up."""
+    ordinary = lambda s: [['write', {'asks': [ARM]}], ['wait', {'s': 15}], ['lock', {'s': 5 + s}], ['wait', {'s': 36000}]]
+    refused = lambda s: with_turn(refused=True)[:1] + [['wait', {'s': 615}], ['lock', {'s': 5 + s}], ['wait', {'s': 900}]]
+    assert broken(ordinary(4), tmp_path / 'a') == broken(refused(4), tmp_path / 'b') == []
+    (rule, known), = broken(ordinary(30), tmp_path / 'c')
+    assert rule == 'late' and 'the chat seemed busy' in known
+    (rule, known), = broken(refused(30), tmp_path / 'd')
+    assert rule == 'lost' and 'nothing recorded that the chat refused' in known
+
+
+def test_a_reminder_the_agent_resumed_or_moved_for_the_owner_is_counted_by_name(tmp_path):
+    failed = {**ARM, 'turns': [{'end': 'fail'}]}
+    resumed = lambda *asks: [['write', {'asks': [failed]}], ['wait', {'s': 60}], *[['write', {'asks': [{'do': ask, 'ref': 'r1'}]}] for ask in asks], ['wait', {'s': 2000}]]
+    moved = lambda steer: [['write', {'asks': [failed, {**ARM, 'ref': 'r2', 'in': 100}]}], ['wait', {'s': 110}],
+                           ['write', {'asks': [{'do': 'move', 'ref': 'r1', 'in': 7200}], 'steer': steer}], ['wait', {'s': 8000}]]
+    assert broken(resumed(), tmp_path / 'a') == broken(moved(False), tmp_path / 'b') == []
+    (rule, known), = broken(resumed('pause', 'resume'), tmp_path / 'c')
+    assert rule == 'lost' and known.startswith('paused and resumed')
+    (rule, known), = broken(moved(True), tmp_path / 'd')
+    assert rule == 'lost' and known.startswith('moved for the owner while')
+
+
+HELD = [['write', {'asks': [ARM]}], ['wait', {'s': 60}], ['cmd', {'text': 'pause $ for 60s', 'ref': 'r1'}], ['cmd', {'text': 'pause all'}],
+        ['wait', {'s': 800}], ['cmd', {'text': 'resume all'}]]
+SET_BACK = [['write', {'asks': [ARM]}], ['wait', {'s': 500}], ['cmd', {'text': 'pause $', 'ref': 'r1'}], ['wait', {'s': 200}], ['jump', {'s': -7200}],
+            ['cmd', {'text': 'resume $', 'ref': 'r1'}]]
+
+
+@pytest.mark.parametrize('steps,name', [(HELD, ''), (SET_BACK, 'the clock was set back')], ids=['a pause replaces a pause', 'the clock is set back before the due time'])
+def test_what_holds_a_reminder_is_known_and_a_late_one_is_still_seen(tmp_path, monkeypatch, steps, name):
+    """After the clock was set back over a reminder that was held, a late one is only counted by name."""
+    assert broken(steps, tmp_path / 'good') == []
+    monkeypatch.setattr(Poller, '_time', sends_late)
+    monkeypatch.setattr(wake_text, 'render_wake', says_nothing_of_it)
+    (rule, known), = broken(steps, tmp_path / 'bad')
+    assert rule == 'late' and (known.startswith(name) if name else known == '')
+
+
+def test_a_reply_or_a_repeated_prompt_under_a_long_lock_is_counted_by_name(tmp_path):
+    reply = lambda s: [['write', {'asks': [{**ARM, 'on_reply': True}]}], ['wait', {'s': 500}], ['lock', {'s': s}], ['write', {}], ['wait', {'s': 900}]]
+    again = lambda s: [['inject', {'mode': 'twice', 's': 1}], *with_turn()[:1], ['wait', {'s': 636}], ['lock', {'s': s}], ['wait', {'s': 900}]]
+    assert broken(reply(4), tmp_path / 'a') == broken(again(4), tmp_path / 'b') == []
+    (rule, known), = broken(reply(7), tmp_path / 'c')
+    assert rule == 'stopped' and 'when the reply came' in known
+    (rule, known), = broken(again(12), tmp_path / 'd')
+    assert rule == 'twice' and 'could not silence it' in known
+
+
+def test_a_second_try_that_fails_at_the_provider_is_counted_by_name(tmp_path):
+    """One failed try is told; one after a restart is not."""
+    down = lambda **turn: [*with_turn(**turn)[:1], ['wait', {'s': 60}], ['provider', {'s': 120}], ['write', {}], ['wait', {'s': 545}],
+                           ['provider', {'s': 1500}], ['wait', {'s': 3000}]]
+    assert broken(down(), tmp_path / 'a') == []
+    (rule, known), = broken(down(end='kill', slow=True), tmp_path / 'b')
+    assert rule == 'lost' and 'leaves that second try out' in known
+
+
+def test_a_queued_reminder_does_not_speak_after_new(tmp_path):
+    """Hermes starts its turn as /new stops the turn before it; that turn keeps the old conversation, and HeartBeat silences it."""
+    steps = [['write', {'asks': [ARM]}], ['wait', {'s': 586}], ['lock', {'s': 9}], ['write', {}], ['wait', {'s': 15}], ['new', {}]]  # The lock hides that the chat is busy.
+    world = play({'steps': steps}, tmp_path)
+    new = next(x['t'] for x in world.trace if x['event'] == 'new')
+    begun, ended = (next(x for x in world.trace if x['event'] == what and x.get('ref') == 'r1') for what in ('begin', 'end'))
+    assert begun['t'] == new < ended['t'] and not begun['void'] and not ended['posted'] and world.oracle.broken == []
+
+
+def test_what_is_parked_after_a_cut_off_is_not_lost(tmp_path, monkeypatch):
+    cut = [['write', {'asks': [ARM]}], ['wait', {'s': 610}], ['kill', {}]]
+    for n, then in enumerate(([['switch', {}]], [['write', {'asks': [{'do': 'pause', 'ref': 'r1'}]}]])): assert broken(cut + then, tmp_path / str(n)) == []
+    monkeypatch.setattr(Poller, 'notice', SILENT_NOTICE[2])
+    assert broken(cut, tmp_path / 'bad') == [('lost', '')]
+
+
+CRASHES = {'as the plugin is loaded again': [['die', {'commits': 1}], ['reload', {}]],
+           'as /new stops a turn': [['write', {}], ['die', {'commits': 26}], ['wait', {'s': 1}], ['new', {}]]}
+
+
+@pytest.mark.parametrize('name', CRASHES)
+def test_a_crash_leaves_nothing_behind(tmp_path, name):
+    alone = play({'steps': with_turn()}, tmp_path / 'alone').oracle.counts
+    broken_, _, _ = run.attempt({'steps': CRASHES[name]}, tmp_path / 'crash')
+    assert broken_ == [] and play({'steps': with_turn()}, tmp_path / 'after').oracle.counts == alone
+
+
+def test_a_failure_of_the_test_itself_leaves_nothing_behind(tmp_path, monkeypatch):
+    before = store.sqlite3, store._record, commands.session_env, tool.session_env
+    with monkeypatch.context() as m:
+        m.setattr(host.Process, 'kill', lambda self: 1 / 0)
+        (failure,), _, _ = run.attempt({'steps': with_turn()}, tmp_path)
+    assert failure['rule'] == 'harness' and before == (store.sqlite3, store._record, commands.session_env, tool.session_env)
+    assert not set(host.Process.KEYS) & set(vars(sys)) and broken(with_turn(), tmp_path / 'after') == []
 
 
 @pytest.mark.parametrize('answered_first', [True, False])
