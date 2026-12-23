@@ -1658,6 +1658,8 @@ class Intake:
                     s.cas_session(session.session_key,{'last_cache_touch_at':session.last_cache_touch_at},
                                   last_cache_touch_at=None,last_prompt_tokens=0,last_route='')
             keys={}  # chat → whether a wake was orphaned there
+            # Also without a wake: one made before the first turn there belongs to the new conversation.
+            if chat and (session:=s.get_session(chat)) and session.current_session_id!=new_session_id: keys[chat]=False
             for w in s.list_wakes(chat):  # Another chat that is in the same conversation, after a /resume, stays there.
                 if (w.role or w.trigger_json.get('builtin')) and w.armed_session_id==old:
                     self._rebind_recurring(w,new_session_id,'session_reset')

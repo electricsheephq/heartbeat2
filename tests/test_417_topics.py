@@ -147,3 +147,18 @@ def test_the_latest_time_in_a_compression_line_counts(e):
     w = arm(e, A, 'sid', next_due_at=e.clock.now() + 9000); slash_new(e, A, 'sid', 'x'); e.clock.advance(5)
     e.compression_tip = lambda sid: 'tip' if sid == 'sid' else sid; write(e, A, '/resume'); e.clock.advance(5); slash_new(e, A, 'tip', 'y')
     begin(e, A, 'tip', 'And one more thing.', 'late'); assert e.store.get_wake(w.id).armed_session_id == 'y'
+
+
+@pytest.mark.parametrize('chat, sid', [(A, 'sid'), (B, 'b0')])
+def test_a_reminder_made_right_after_new_belongs_to_the_new_conversation(e, monkeypatch, chat, sid):
+    """/pulse add before the first message there: it is new, so nothing says that it moved."""
+    from heartbeat2 import commands
+    monkeypatch.setattr(commands, 'session_env', lambda n: chat if n == 'HERMES_SESSION_KEY' else '')
+    slash_new(e, chat, sid, 'new'); commands.handle('add in 1h Take the pills.', SimpleNamespace(get_engine=lambda: e))
+    w, = e.store.list_wakes(chat); assert w.armed_session_id == 'new' and 'moved to this one' not in talk(e, chat, 'new')
+    other = B if chat == A else A; assert e.store.get_session(other).current_session_id == {A: 'sid', B: 'b0'}[other]
+
+
+def test_a_reset_reported_late_leaves_a_running_turn_busy(e):
+    write(e, A, '/new'); talk(e, A, 'x'); write(e, A, 'hello'); begin(e, A, 'new', turn='o'); reset(e, 'sid', 'new')
+    chat = e.store.get_session(A); assert chat.current_session_id == 'new' and chat.busy_since is not None
