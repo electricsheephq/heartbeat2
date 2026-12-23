@@ -71,6 +71,7 @@ class Due:
     mistaken: bool = False    # and /new came within a minute
     could: float | None = None  # and since when it could have, whatever turns came in between
     put_off: bool = False     # the agent chose it by putting the reminder off
+    passed_on: bool = False   # what its turn held was given to a later turn that could tell the owner
 
 
 @dataclass
@@ -209,7 +210,7 @@ class Oracle:
         if not r.stopped: r.stopped, r.stopped_at, r.spares = why, self.world.now, turn
 
     def owner_wrote(self, chat, now):
-        self.stirred(chat, now); chat.wrote = now
+        self.stirred(chat, now); chat.wrote = now; self.world.promises.owner_wrote(chat)
         for r in self.reminders.values():
             if r.chat is chat and r.on_reply:  # Whatever the wall clock says: the owner wrote after it was set.
                 turn = chat.turn
@@ -428,7 +429,7 @@ class Oracle:
                 if 'delivered no (' not in text: self.breach('lost', r, 'the chat refused the reply, and /pulse why does not say so')
             told = any(r.wid in line or f'of {r.ref}.' in line for line in r.chat.told)
             for old in r.dues:
-                if old.muted and not told: self.breach('lost', r, 'the agent answered and told the owner, but nothing reached the chat', old.muted)
+                if old.muted and not told and not old.passed_on: self.breach('lost', r, 'the agent answered and told the owner, but nothing reached the chat', old.muted)
             if d.closed in ('said', 'silent'): self.note(d.closed); continue
             if r.stopped: self.note('stopped: ' + r.stopped); continue
             if d.closed == 'unanswered':
@@ -446,14 +447,15 @@ class Oracle:
                 if told: self.note('cut off, and the owner is told')
                 else: self.breach('lost', r, f'it ended as {reason}, did not come back, and only /pulse why ID shows it')
                 continue
-            if now >= d.at or d.reached and shown != 'active': self.overdue(r, shown, reason)
+            if now >= d.at or d.reached and shown != 'active': self.overdue(r, shown, reason, text)
             elif shown == 'active': self.note('still scheduled')
             elif shown in ('paused', 'proposed') and r.paused: self.note('paused')
-            else: self.overdue(r, shown, reason)
+            else: self.overdue(r, shown, reason, text)
 
-    def overdue(self, r, shown, reason):
+    def overdue(self, r, shown, reason, text):
         if shown in ('expired', 'failed') or shown == 'paused' or shown == 'cancelled' and r.was_off or r.chat.off:
             self.note(f'parked: {shown} ({reason})')
         elif shown == 'active' and self.held(r, self.world.now): self.note('held when the test ended')
+        elif shown == 'active' and (not r.owners or r.adopted) and '· pending · held: ' in text: self.note("the agent made it its own, and it waits at a limit")
         elif shown == 'active': self.breach('wedge', r, f'due, nothing held it for a day, and it is still active ({r.due.closed or "never started"})')
         else: self.breach('lost', r, f'never said, and /pulse shows it as {shown}')
