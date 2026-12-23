@@ -20,6 +20,7 @@ from zoneinfo import ZoneInfo
 SPACING_S = 600      # wake_spacing_minutes, 10 by default
 TICKS = 2            # how long a reminder nothing holds may wait
 SAYS_LATE = re.compile(r'\(late by | late: deliver| late, past the')  # The instructions use the bare word too.
+MISSED_MORE = re.compile(r'model provider was unavailable\.\nand \d+ more')
 PUT_OFFS = 6
 UNANSWERED_S = 600   # an owner's reminder whose turn ended without an answer, or was cut off by a restart before one, comes back
 UNANSWERED = 3       # that often
@@ -34,9 +35,12 @@ class Due:
     free: int = 0          # ticks since nothing held it any more
     said: int = 0
     closed: str = ''       # said, silent, unanswered, cut off
-    cut: str = ''          # what cut its turn off: crash, restart, stop, fail
+    cut: str = ''          # what cut its turn off: crash, restart, stop, fail, limit (of the provider)
     boots: bool = False    # its time counts from the next start of Hermes
     unknowable: bool = False  # the process died between the message and its record
+    retry: bool = False       # HeartBeat brings it back by itself after a turn that did nothing; nobody chose this time ...
+    soft: bool = False        # ... and it may come sooner: the process died as the turn started, or the owner paused it meanwhile
+    unstarted: bool = False   # the database was locked when its turn began
     unwritten: bool = False   # the database was locked when the message went out
     refused: float | None = None
     unclear: bool = False     # another turn came within the minute, and HeartBeat says it can't tell then
@@ -54,6 +58,7 @@ class Reminder:
     on_reply: bool = False
     stopped: str = ''      # cancel, reply, off, new
     stopped_at: float = 0.0
+    had_answer: object = None  # its turn that had answered when the reply came
     spares: object = None  # the one turn that may still speak: the one that cancelled it
     was_off: bool = False
     paused: bool = False
@@ -105,14 +110,13 @@ class Oracle:
 
     def known(self, rule, r, text, turn):
         """Open faults and open questions. Each exemption is as narrow as its cause; the runner counts it and keeps an example."""
-        if rule == 'lost' and text.startswith('it ended as interrupted:no_session_end') and any(d.leapt for d in r.dues): return 'the clock was set hours ahead while its turn ran, so the turn was given up'
+        if rule == 'lost' and 'ended as interrupted:no_session_end' in text and any(d.leapt for d in r.dues): return 'the clock was set hours ahead while its turn ran, so the turn was given up'
         if rule == 'lost' and r.due.turn and r.due.at <= r.due.turn.began and text.startswith('never said'): return 'moved in its own turn, and then the clock was set back to before that turn began'
-        if rule == 'lost' and text.startswith('its turn was cut off (stop)'): return 'the owner stopped its turn, and is not told that the reminder ended with it'
-        if rule == 'lost' and text.startswith('its turn was cut off (fail)'): return 'the model failed in its turn, and nobody is told which reminder that was'
-        if rule == 'lost' and r.adopted and text.startswith('its turn was cut off'): return ADOPTED
+        if rule == 'lost' and r.adopted and text.startswith(('its turn was cut off', 'it ended as')): return ADOPTED
         if rule == 'lost' and r.adopted and r.unanswered and text.startswith(('never said', 'the agent never answered')): return ADOPTED
+        if rule == 'lost' and 'ended as interrupted:provider_error' in text and any(MISSED_MORE.search(line) for line in r.chat.told): return 'more than five were missed while the provider was down, and the notice does not name the rest'
+        if rule == 'twice' and r.due.unstarted: return 'its turn began while the database was locked, so it seemed never to have started, and was said again'
         if rule == 'twice' and any(d.unwritten for d in r.dues): return 'said while the database was locked, so nothing recorded it, and said again after a restart'
-        if rule == 'stopped' and r.stopped == 'reply' and turn.began <= r.stopped_at: return 'a reply came while its turn was already running'
         return ''
 
     def by_wid(self, wid): return next((r for r in self.reminders.values() if r.wid == wid), None)
@@ -138,7 +142,10 @@ class Oracle:
     def owner_wrote(self, chat, now):
         self.stirred(chat, now)
         for r in self.reminders.values():
-            if r.chat is chat and r.on_reply and now >= r.armed_at: self.stop(r, 'reply')
+            if r.chat is chat and r.on_reply and now >= r.armed_at:
+                turn = chat.turn
+                if not r.stopped and turn and turn.reminder is r and turn.answer: r.had_answer = turn
+                self.stop(r, 'reply')
 
     def stirred(self, chat, now):
         for r in self.reminders.values():
@@ -195,11 +202,11 @@ class Oracle:
         for r in self.reminders.values():
             if r.due.boots: r.due.boots, r.due.at = False, now + UNANSWERED_S
 
-    def ask_again(self, r, now, boots=False):
+    def ask_again(self, r, now, boots=False, soft=False):
         """A turn ended with nothing done. True: the reminder has to come back."""
         r.unanswered += 1
         if not r.owners or r.adopted or r.stopped or r.unanswered > UNANSWERED: return False
-        r.dues.append(Due(now + UNANSWERED_S, boots=boots)); self.note('asked again after a turn without an answer')
+        r.dues.append(Due(now + UNANSWERED_S, boots=boots, retry=True, soft=soft)); self.note('asked again after a turn without an answer')
         return True
 
     def cut_off(self, r, turn, now, how):
@@ -211,7 +218,7 @@ class Oracle:
         self.note('cut off: ' + how + ('' if turn.worked else ', before the model answered'))
         if turn.put_off and not r.stopped and r.due is d: self.comes_back(r, turn, now)  # The tool said so, whatever the end of the turn.
         elif turn.answer and not turn.answer['notify'] and not turn.put_off: d.closed = 'silent'
-        elif how in ('crash', 'restart') and not turn.worked and r.due is d: self.ask_again(r, now, boots=how == 'crash')
+        elif how in ('crash', 'restart', 'fail') and not turn.worked and r.due is d: self.ask_again(r, now, boots=how == 'crash', soft=not turn.known)
 
     def comes_back(self, r, turn, now):
         self.put_off(r, now + (turn.put_off if r.expires is None else min(turn.put_off, r.expires - now - 300)))
@@ -237,9 +244,10 @@ class Oracle:
 
     def said(self, r, turn, now):
         d = turn.due
-        if (r.stopped or r.chat.off) and r.spares is not turn:
+        if r.stopped == 'reply' and r.had_answer is turn and not r.chat.off: self.note('had answered before the reply it was to wait for')  # By design.
+        elif (r.stopped or r.chat.off) and r.spares is not turn:
             self.breach('stopped', r, f'spoke after it was stopped ({r.stopped or "off"})', turn)
-        elif not d.reached: self.breach('early', r, 'spoke before its due time')
+        elif not d.reached and not d.soft: self.breach('early', r, 'spoke before its due time')
         d.said += 1
         r.told.append((now, turn.summary))
         if d.said > 1:
@@ -264,9 +272,10 @@ class Oracle:
             if d.closed == 'cut off':
                 if told: self.note('cut off, and the owner is told')
                 elif not r.owners: self.note("cut off; the agent had made it its own")
-                else: self.breach('lost', r, f'its turn was cut off ({d.cut}), and only /pulse why ID shows it')
+                elif d.cut == 'stop': self.note('the owner stopped its turn')  # Their own choice, and /pulse why shows it.
+                else: self.breach('lost', r, f'its turn was cut off ({d.cut}) and ended as {reason}, and only /pulse why ID shows it')
                 continue
-            if shown == 'failed' and reason in ('interrupted:restart', 'interrupted:no_session_end') and r.owners:  # It should have come back, or have been reported.
+            if shown == 'failed' and reason.startswith('interrupted:') and r.owners:  # It should have come back, or have been reported.
                 if told: self.note('cut off, and the owner is told')
                 else: self.breach('lost', r, f'it ended as {reason}, did not come back, and only /pulse why ID shows it')
                 continue

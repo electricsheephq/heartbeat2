@@ -17,7 +17,7 @@ from heartbeat2.policy import Policy
 from heartbeat2.poller import Poller
 from heartbeat2.store import Store
 from bench.sim.gateway import Context, e_runtime
-from .host import Clock, Died, Installed, Process
+from .host import Clock, Died, Installed, PATIENCE_S, Process
 from .oracle import Oracle
 
 TICK_S = 5
@@ -49,7 +49,7 @@ class Turn:
         self.reminder, self.wake, self.due, self.void = reminder, wake, None, False
         self.answer, self.put_off, self.summary, self.ends, self.folded = None, None, '', 0.0, False
         self.began, self.ended = 0.0, float('inf')  # wall time
-        self.outran = self.slow = False
+        self.outran = self.slow = self.known = False  # known: its start hook has come back
         self.waiting = False  # for the first answer of the model
         self.worked = False   # it may have begun its work
 
@@ -64,7 +64,7 @@ class World:
         self.oracle = Oracle(self, self.settings['quiet_hours'], self.settings['timezone'])
         self.chats = {f'c{n}': Chat(f'c{n}') for n in range(plan.get('chats', 1))}
         self.locked = self.estop = self.provider_bad = False
-        self.provider = None
+        self.provider, self.lock_end = None, 0.0
         self.injections, self.modes, self.trace = [], [], []
         self.injectors = {'main': self}
         self.process, self.second, self.boot_at = None, None, None
@@ -77,6 +77,10 @@ class World:
     # The machine
     @property
     def now(self): return self.clock.now()
+    @property
+    def locked_out(self):
+        """The database stays locked for longer than HeartBeat waits; a shorter lock only costs it the wait, which is not charged here."""
+        return self.locked and self.lock_end - self.clock.passed > PATIENCE_S
     @property
     def down(self): return self.process is None and self.second is None
     @property
@@ -263,8 +267,9 @@ class World:
         turn.began, turn.ends = self.now, self.clock.passed + script.get('dur', 20)
         row = turn.row = {'role': 'user', 'content': text, **({'display_kind': 'internal_notification'} if wake else {'platform_message_id': item['mid']})}
         with self.inside(process, chat) as engine:
+            if reminder and self.locked_out: turn.due.unstarted = True
             result = engine.intake.pre_llm_call(session_id=chat.sid, turn_id=turn.id, user_message=text, platform='telegram', conversation_history=[row])
-            context = (result or {}).get('context', '')
+            turn.known, context = True, (result or {}).get('context', '')
             turn.void = context == VOID_TURN
             if wake and not turn.void: chat.last_wake = self.now
             if not wake and context: chat.told.append(context)
@@ -272,7 +277,7 @@ class World:
             if reminder: self.oracle.started(reminder, turn, text, self.now)
             if self.provider:
                 engine.intake.api_request_error(session_id=chat.sid, turn_id=turn.id, reason=self.provider)
-                self.provider_bad, turn.script = True, {'end': 'fail'}
+                self.provider_bad, turn.script = True, {'end': 'limit'}
                 return
             engine.intake.pre_api_request(session_id=chat.sid, turn_id=turn.id, conversation_history=[row], **self.route)
             turn.worked = bool(self.plan.get('own_tools'))
@@ -320,16 +325,16 @@ class World:
                 self.log('end', turn=turn.id, posted=posted, ref=reminder.ref if reminder else '')
                 if reminder:
                     self.oracle.finished(reminder, turn, self.now, posted=posted, answer=turn.answer)
-                    turn.due.unwritten = turn.due.unwritten or posted and self.locked
+                    turn.due.unwritten = turn.due.unwritten or posted and self.locked_out
                     turn.due.unknowable = posted  # Until the end hook has run, nobody can tell.
                 engine.intake.on_session_end(session_id=chat.sid, turn_id=turn.id, completed=True, platform='telegram')
                 if reminder: turn.due.unknowable = False
             else:
                 self.log('end', turn=turn.id, how=end)
                 if reminder: self.oracle.cut_off(reminder, turn, self.now, end)
-                why = {'fail': '', 'stop': 'interrupted_by_user', 'restart': 'interrupted_during_api_call(gateway_shutdown)' if turn.waiting or not script.get('early')
+                why = {'fail': '', 'limit': '', 'stop': 'interrupted_by_user', 'restart': 'interrupted_during_api_call(gateway_shutdown)' if turn.waiting or not script.get('early')
                        else 'interrupted_by_system(gateway_shutdown)'}[end]  # What Hermes says during a model call, and between two.
-                engine.intake.on_session_end(session_id=chat.sid, turn_id=turn.id, completed=False, failed=end == 'fail', interrupted=end != 'fail',
+                engine.intake.on_session_end(session_id=chat.sid, turn_id=turn.id, completed=False, failed=end in ('fail', 'limit'), interrupted=end not in ('fail', 'limit'),
                                              turn_exit_reason=why, platform='telegram')
         if chat.turn is turn: chat.turn = None
         self.soon()
@@ -379,7 +384,7 @@ class World:
                               expires=result['wake']['expires_at'], scripts=[dict(s) for s in ask.get('turns', ())])
         elif what == 'move': self.oracle.moved(r, self.now + ask['in'], turn if turn.reminder is r else None); turn.put_off = None; self.soon()
         elif what == 'cancel': self.oracle.stop(r, 'cancel', turn)
-        elif what == 'pause': r.paused, r.pause_end = True, self.now + ask['for'] if ask.get('for') else None
+        elif what == 'pause': r.due.soft = r.due.soft or r.due.retry; r.paused, r.pause_end = True, self.now + ask['for'] if ask.get('for') else None
         elif what == 'resume' and result['armed']: r.paused, r.pause_end = False, None; self.back(chat)
 
     # Steps
@@ -437,7 +442,7 @@ class World:
             for x in [r] if r else self.of(chat):
                 if x.stopped or x.due.closed: continue
                 if word == 'cancel': self.oracle.stop(x, 'cancel')
-                elif word == 'pause' and not x.paused: x.paused, x.pause_end = True, now + float(rest.split(' for ')[1][:-1]) if ' for ' in rest else None
+                elif word == 'pause' and not x.paused: x.due.soft = x.due.soft or x.due.retry; x.paused, x.pause_end = True, now + float(rest.split(' for ')[1][:-1]) if ' for ' in rest else None
                 elif word == 'resume': x.paused, x.pause_end = False, None
 
     def do_add(self, ref, s, chat='c0', turns=()):
@@ -512,8 +517,10 @@ class World:
         self.run(0)
 
     def do_lock(self, s):
-        self.locked = True
-        self.later(s, lambda: setattr(self, 'locked', False)); self.soon()
+        self.locked, self.lock_end = True, max(self.lock_end, self.clock.passed + s)
+        self.later(s, self.unlock); self.soon()
+
+    def unlock(self): self.locked = self.clock.passed < self.lock_end
 
     def do_provider(self, s, kind='rate_limit'):
         self.provider = kind
@@ -589,7 +596,7 @@ class World:
     # The end
     def settle(self):
         """All trouble ends, the owner writes, and a calm day passes; then whatever is still ahead gets its time too."""
-        self.modes, self.locked, self.estop, self.provider = [], False, False, None
+        self.modes, self.locked, self.lock_end, self.estop, self.provider = [], False, 0.0, False, None
         for process in (self.process, self.second):
             if process: process.disk.commits_left = None
         for r in self.oracle.reminders.values(): r.scripts = []

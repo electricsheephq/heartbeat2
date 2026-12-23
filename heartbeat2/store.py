@@ -236,7 +236,7 @@ HEADS_UP_PREFIX = 'headsup:'
 FIRST_ACCEPTED_PREFIX = 'first_accepted_at:'
 LONG_WAIT_PREFIX = 'long_wait:'  # the claimed_at a poll kept waiting past ACK_TIMEOUT_S, then 'used'
 OWNER_HOLDS_PREFIX = 'owner_holds:'
-OCCURRENCE_META_PREFIXES = ('accepted:', 'engaged:', 'governed:', 'handoff_shown:', GATE_INPUT_PREFIX, HEADS_UP_PREFIX, 'held_since:', 'ignored:', 'inject_failures:',
+OCCURRENCE_META_PREFIXES = ('accepted:', 'back_at:', 'engaged:', 'governed:', 'handoff_shown:', GATE_INPUT_PREFIX, HEADS_UP_PREFIX, 'held_since:', 'ignored:', 'inject_failures:',
                             'hermes_tools:', 'model_refunded:', 'not_before:', 'provider_error:', 'provider_error_at:', 'provider_trial:',
                             'recovered:', 'report_shown:', 'spend:',
                             'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, PROMPT_DIGEST_PREFIX, FAILURE_NOTICE_PREFIX,

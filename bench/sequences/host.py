@@ -43,6 +43,9 @@ class Disk:
         return True
 
 
+PATIENCE_S = 5  # the busy_timeout of heartbeat2.store: a call waits this long for a lock before it fails
+
+
 class Connection(sqlite3.Connection):
     disk = None
 
@@ -52,9 +55,9 @@ class Connection(sqlite3.Connection):
         if disk is None or not (disk.dead or disk.commits_left is not None or disk.world.locked): return super().execute(sql, *args)
         if disk.dead: raise Died
         writes = sql.startswith(('INSERT', 'UPDATE', 'DELETE'))
-        if disk.world.locked and (writes or sql.startswith('BEGIN IMMEDIATE')) and not self.in_transaction:
+        if disk.world.locked_out and (writes or sql.startswith('BEGIN IMMEDIATE')) and not self.in_transaction:
             busy = sqlite3.OperationalError('database is locked')
-            busy.sqlite_errorcode = sqlite3.SQLITE_BUSY  # The five seconds of waiting are the caller's; only the answer matters.
+            busy.sqlite_errorcode = sqlite3.SQLITE_BUSY
             raise busy
         if not writes or self.in_transaction: return super().execute(sql, *args)
         if not disk.dying(): return super().execute(sql, *args)
