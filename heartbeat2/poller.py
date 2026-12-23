@@ -125,6 +125,7 @@ class Poller:
         # A gateway epoch carries the process nonce, so a reloaded module can still tell its own process's claims (#262).
         self.epoch=serving.backend_epoch(self.epoch if store.backend else f'{serving.process_nonce()}.{self.epoch}')
         self._app_closed_until={}
+        self._owner_reserve=None
         self._backend_missing={}
         self._next_delivery_check=float('-inf')
         self._delivery_cursor=0
@@ -699,7 +700,9 @@ class Poller:
                     s.gc(ledger_days=self.policy.ledger_days,timezone=self.policy.resolved_timezone())
                     s.span_gc(now)
                 s.set_meta('last_error','')
-            self.dispatch_pending()
+            self._owner_reserve={}  # Every waiting promise asks: count once a tick for each chat.
+            try: self.dispatch_pending()
+            finally: self._owner_reserve=None
             self.notifications.tick(self)
         except Exception as exc:
             if (first_transaction and isinstance(exc,sqlite3.OperationalError)
@@ -1272,7 +1275,7 @@ class Poller:
         text=(f'{whose} ({w.id}: "{escape_text(" ".join((w.title or w.note).split())[:120])}", due {when:%a %d %b %H:%M}) '
               'expired while it waited for its turn, and will not run. Tell the owner if it still matters.')
         # The first ten by name, and one line with the count of the rest: the list of notices is short, and others need it too.
-        more=' more one-time wake(s) of yours expired while they waited, and will not run; pulse list shows them.'
+        more=' more one-time wake(s) expired while they waited, and will not run; pulse list shows them.'
         waiting=json.loads(self.store.get_meta('notice:'+w.session_key) or '[]')
         if sum('expired while it waited for its turn' in line for line in waiting)>=10:
             rest=[line for line in waiting if line.endswith(more)]
@@ -1726,6 +1729,9 @@ class Poller:
         """The turns that the owner's recurring reminders in this chat can still need today, up to the day's limit."""
         n,tz,cap=0,self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
         today=local_day(self.clock.now(),tz)
+        key,counted=(s.session_key,today),self._owner_reserve
+        if counted is None: counted={}  # not in a tick
+        if key in counted: return counted[key]
         for w in self.store.owner_wakes(s.session_key):
             if w.kind not in RECURRING_KINDS: continue
             n+=len(self.store.list_occurrences(w.id,state='pending'))
@@ -1733,6 +1739,7 @@ class Poller:
             while at is not None and n<cap and local_day(at,tz)<=today:
                 n+=1
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
+        counted[key]=n
         return n
 
     def last_turn(self,s,owner):
@@ -1823,9 +1830,9 @@ class Poller:
                 return 'held_daily_cap',True,None
             return cap,False,None
         silent=message_held and is_promise(w)
-        # One that can't speak leaves half of the day's turns, and all that the owner's reminders still need today, to the rest.
-        if silent and (totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2)
-                       or totals['model_turns']+self.owner_turns(s)>=self.policy.max_model_wakes_per_day): return 'held_daily_cap',True,None
+        # A promise leaves the owner's reminders all the turns they still need today, and one that can't speak half of the day's too.
+        if (silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2)
+                or is_promise(w) and totals['model_turns']+self.owner_turns(s)>=self.policy.max_model_wakes_per_day): return 'held_daily_cap',True,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
         if now<float(self.store.get_meta('not_before:'+o.id) or 0):

@@ -337,7 +337,7 @@ def test_only_backend_lock_holder_injects(hosts, monkeypatch, process_table):
             bind(monkeypatch, holder, CHAT)
             assert OTHER_WINDOW not in holder.tool.handle(ARM)['receipt']
             assert OTHER_WINDOW not in commands.handle(
-                'add every 10m Check the task.', SimpleNamespace(get_engine=lambda: holder))
+                'add every 2h Check the task.', SimpleNamespace(get_engine=lambda: holder))  # leaves the agent's wake a turn today
             # Distinct process identity with real competing lock files in one test process.
             pid = os.getpid() + 1
             store.set_meta('poller_pid', str(pid))
