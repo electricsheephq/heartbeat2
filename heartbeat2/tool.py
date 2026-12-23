@@ -406,10 +406,12 @@ class Tool:
                     parent_role = bool(parent and (parent.role or parent.trigger_json.get('own_time')))
                     depth = (1 if parent_role else parent.depth+1) if parent else 0
                     children = int(e.store.get_meta(child_key) or 0) if child_key else 0
-                    active_count, global_active_count = cap_counts(e.store, s.session_key)
+                    kind = (args.get('trigger') or {}).get('kind','')
+                    requested = args.get('owner_asked') is True and evidence and (kind == 'at' or kind in PROBE_KINDS|EVENT_KINDS)
+                    active_count, global_active_count = cap_counts(e.store, s.session_key, for_owner=requested)
                     gate = e.policy.creation_gate(session_key=s.session_key, platform=s.platform,
                         chat_type=s.chat_type, allow_gateway_injection=e.injection_allowed(),
-                        kind=(args.get('trigger') or {}).get('kind',''), created_in='wake_turn' if agent_turn else created_in,
+                        kind=kind, created_in='wake_turn' if agent_turn else created_in,
                         depth=depth, parent_role=parent_role, children_created=children,
                         untrusted_payload=bool(retained and retained.untrusted),
                         active_count=active_count, global_active_count=global_active_count, backend=e.store.backend,
@@ -422,9 +424,7 @@ class Tool:
                         if gate.reason=='dm_only' and s.platform=='telegram' and s.chat_type in TELEGRAM_GROUP_TYPES:
                             detail = TOOL_HINT
                         return {'error':gate.reason,'detail':detail}
-                    kind = (args.get('trigger') or {})['kind']
-                    requested = args.get('owner_asked') is True and evidence and (kind == 'at' or kind in PROBE_KINDS|EVENT_KINDS)
-                    w = Wake(s.session_key, args.get('note',''), (args.get('trigger') or {})['kind'],
+                    w = Wake(s.session_key, args.get('note',''), kind,
                              platform=s.platform, chat_type=s.chat_type, chat_id=s.chat_id, thread_id=armed_thread(s),
                              armed_session_id=session_id or s.current_session_id, created_in=created_in,
                              depth=depth, parent_wake_id=parent.id if parent else None,

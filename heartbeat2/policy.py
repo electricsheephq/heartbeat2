@@ -157,9 +157,9 @@ def zone_name(tz, now=0.0, *, localtime=False) -> str:
         return "local"
 
 
-def cap_counts(store, session_key, exclude_id=None) -> tuple[int, int]:
+def cap_counts(store, session_key, exclude_id=None, *, for_owner=False) -> tuple[int, int]:
     """Settings-owned built-ins never consume user wake slots."""
-    return store.active_wake_counts(session_key, exclude_id)
+    return store.active_wake_counts(session_key, exclude_id, for_owner=for_owner)
 
 
 def unknown_kind(kind):

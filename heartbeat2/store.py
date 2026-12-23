@@ -578,17 +578,20 @@ class Store:
                                            f"AND {self._host_filter('wakes.session_key')}", (session_key,)).fetchall()
         return [w for w in (_record(Wake, row) for row in rows) if owner_class(w)]
 
-    def active_wake_counts(self, session_key, exclude_id=None):
-        """Count slots across the profile while keeping wake records private to their host."""
+    def active_wake_counts(self, session_key, exclude_id=None, *, for_owner=False):
+        """Count slots across the profile while keeping wake records private to their host. `for_owner`: what the owner adds
+        doesn't have to fit beside the agent's one-time wakes that are due and wait for room."""
+        from .policy import is_promise
         local, total = 0, 0
         with self._lock:
-            for key, trigger in self.connection.execute(
-                    "SELECT session_key,trigger_json FROM wakes WHERE status IN ('active','proposed') AND id IS NOT ?",
-                    (exclude_id,)):
-                trigger = json.loads(trigger)
+            for row in self.connection.execute(
+                    """SELECT w.*, EXISTS (SELECT 1 FROM occurrences o WHERE o.wake_id=w.id AND o.state='pending') AS waits
+                    FROM wakes w WHERE status IN ('active','proposed') AND id IS NOT ?""", (exclude_id,)):
+                trigger = json.loads(row['trigger_json'])
                 if isinstance(trigger, dict) and trigger.get('builtin'): continue
+                if for_owner and row['waits'] and is_promise(_record(Wake, row)): continue
                 total += 1
-                local += key == session_key
+                local += row['session_key'] == session_key
         return local, total
 
     def cas_wake(self, wake_id: str, expected_status: str, *, expected_version: int | None = None,

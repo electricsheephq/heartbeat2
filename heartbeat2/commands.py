@@ -109,7 +109,7 @@ def _activation(engine, session, wake):
             raise ValueError(APP_BACKEND_REFUSAL)
         if is_keep_warm(wake) or wake.trigger_json.get('own_time'):
             raise ValueError('backend_schedule_only\n'+BACKEND_SCHEDULE_ONLY)
-    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id)
+    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id, for_owner=True)
     gate = engine.policy.creation_gate(session_key=session.session_key, platform=session.platform,
         chat_type=session.chat_type, allow_gateway_injection=engine.injection_allowed(),
         creator='user', kind=wake.kind,
