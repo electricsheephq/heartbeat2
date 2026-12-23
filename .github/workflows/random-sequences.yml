@@ -29,8 +29,8 @@ jobs:
     steps:
       - id: plan
         env:
-          REMINDERS: ${{ inputs.reminders || '20000' }}
-          SHARDS: ${{ inputs.shards || '4' }}
+          REMINDERS: ${{ inputs.reminders || '1000000' }}
+          SHARDS: ${{ inputs.shards || '20' }}
           SEED: ${{ inputs.seed || '0' }}
         run: |
           python3 - >> "$GITHUB_OUTPUT" <<'PY'
