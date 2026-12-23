@@ -1726,21 +1726,22 @@ class Poller:
         return False
 
     def owner_turns(self,s):
-        """The turns that the owner's recurring reminders in this chat can still need today, up to the day's limit."""
-        n,tz,cap=0,self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
+        """The turns that the owner's recurring reminders in this chat can still need today, up to the day's limit, and those with the ones they had."""
+        n,had,tz,cap=0,0,self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
         today=local_day(self.clock.now(),tz)
         key,counted=(s.session_key,today),self._owner_reserve
         if counted is None: counted={}  # not in a tick
         if key in counted: return counted[key]
         for w in self.store.owner_wakes(s.session_key):
             if w.kind not in RECURRING_KINDS: continue
+            had+=(self.store.get_ledger(today,w.id) or {}).get('model_turns',0)
             n+=len(self.store.list_occurrences(w.id,state='pending'))
             at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
             while at is not None and n<cap and local_day(at,tz)<=today:
                 n+=1
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
-        counted[key]=n
-        return n
+        counted[key]=n,n+had
+        return counted[key]
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
@@ -1830,11 +1831,11 @@ class Poller:
                 return 'held_daily_cap',True,None
             return cap,False,None
         silent=message_held and is_promise(w)
-        # A promise leaves the owner's reminders the turns they still need today, except a quarter of the day's for those that can speak.
+        # A promise leaves the owner's reminders the turns they still need today, except a quarter of the day's for those that can speak if these reminders need more than the rest.
         # One that can't speak has no such share, and leaves half of the day's too.
         if (silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2)
-                or is_promise(w) and totals['model_turns']+self.owner_turns(s)>=self.policy.max_model_wakes_per_day
-                and (silent or self.store.promise_turns_today(s.session_key,self.policy.resolved_timezone())>=max(1,self.policy.max_model_wakes_per_day//4))):
+                or is_promise(w) and totals['model_turns']+self.owner_turns(s)[0]>=self.policy.max_model_wakes_per_day
+                and (silent or self.policy.max_model_wakes_per_day==1 or self.owner_turns(s)[1]<=self.policy.max_model_wakes_per_day-max(1,self.policy.max_model_wakes_per_day//4) or self.store.promise_turns_today(s.session_key,self.policy.resolved_timezone())>=max(1,self.policy.max_model_wakes_per_day//4))):
             return 'held_daily_cap',True,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
