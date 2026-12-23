@@ -354,11 +354,14 @@ def test_the_agents_own_wake_cut_off_by_a_restart_still_ends(engine):
 
 
 @pytest.mark.parametrize('how', ['crash', 'stop'])
-@pytest.mark.parametrize('case', ['answered', 'responded', 'codex', 'acp', 'no request seen'])
+@pytest.mark.parametrize('case', ['answered', 'responded', 'codex', 'acp', 'acp on its own address', 'fallback to acp', 'no request seen'])
 def test_a_reminder_whose_work_may_have_begun_is_not_repeated_but_told(engine, case, how):
     w = arm(engine, owner_requested=True); engine.tick(); start(engine)
-    if case != 'no request seen':
-        request(engine, **({'api_mode': 'codex_app_server'} if case == 'codex' else {'base_url': 'acp://agent'} if case == 'acp' else {}))
+    own = {'codex': {'api_mode': 'codex_app_server'}, 'acp': {'base_url': 'acp://agent'},
+           'acp on its own address': {'provider': 'copilot-acp'}, 'fallback to acp': {'base_url': 'acp://agent'}}
+    if case == 'fallback to acp': request(engine)
+    if case != 'no request seen': request(engine, **own.get(case, {}))
+    if case == 'fallback to acp': request(engine)
     if case == 'answered': engine.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
     if case == 'responded':
         assert engine.tool.handle({'action': 'respond', 'outcome': 'done', 'notify': False, 'summary': 'Posted.'}, session_id='sid')['ok']
