@@ -9,7 +9,7 @@ import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
 from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, holds_messages, cap_counts, is_keep_warm, agreed_watcher
-from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires
+from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
 
@@ -1026,6 +1026,7 @@ class Tool:
         if o.outcome is None and w.status in {'paused','cancelled'} and w.status_reason not in {'agent','agent_timed'}:
             changes['force_silent']=True
         clamps={}
+        if w.kind=='at': changes['next_check_s']=None  # A second respond replaces the first, a put-off included.
         scratch=args.get('scratch')
         if scratch is not None:
             if not isinstance(scratch,str): raise ValueError('scratch must be text')
@@ -1033,7 +1034,11 @@ class Tool:
             scratch=scratch[:4000]
         if 'next_check' in args:
             w=e.store.get_wake(o.wake_id)
-            if w.kind not in RECURRING_KINDS:
+            if w.kind == 'at':
+                again,note=e.later(w,o,args)
+                if note: clamps['next_check']=note
+                changes['next_check_s']=again
+            elif w.kind not in RECURRING_KINDS:
                 clamps['next_check']='next_check ignored: not recurring'
             elif w.kind == 'cron':
                 # The governor schedules cron from its expression; accepting a pace here would be a silent no-op.
@@ -1046,7 +1051,14 @@ class Tool:
                 bounded=interval(w,bounded,e.timing(w)['cache_ttl'],e.timing(w)['minimum_s'])
                 changes['next_check_s']=bounded
                 if requested!=bounded: clamps['next_check']=f'{requested} → {bounded} (pacing)'
+                if w.kind=='every' and requested<(w.base_interval_s or 0):
+                    # The governor never runs an `every` wake sooner than its own interval (#407).
+                    clamps['next_check']='next_check ignored: this wake runs at its own interval or later; update the trigger to change it'
         if not e.store.update_occurrence(o.wake_id,o.dedupe_key,'started',attempt=o.attempt,**changes):
             return dict(NOT_IN_FLIGHT)
         if scratch is not None: flight.scratch=scratch
-        return {'ok':True,'clamped':clamps}
+        result={'ok':True,'clamped':clamps}
+        if w.kind=='at' and changes['next_check_s']:
+            back=datetime.fromtimestamp(e.clock.now()+changes['next_check_s'],zone(e.policy.resolved_timezone()))
+            result['later']=f'Put off: this same wake comes back about {back:%a %H:%M}. Nothing is sent now.'
+        return result

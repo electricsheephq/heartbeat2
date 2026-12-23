@@ -36,6 +36,8 @@ RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
 MAX_PENDING_GATE_EVENTS = 10
 EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
+# How far, and how often, an agent may put a one-time wake off from its own turn.
+LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 3
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -2053,6 +2055,7 @@ class Poller:
             matched_at=o.matched_at if o.matched_at is not None else o.created_at
             if late is None and matched_at is not None: late=max(0,self.clock.now()-matched_at)
             if late is not None: downtime=late
+        put_off=self.times_put_off(w)
         return render_wake(w,o,session,clock=self.clock,timezone=self.policy.resolved_timezone(),
              stop_hint=self.policy.stop_hint,stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',
              recent_outcomes=recent,messages_today=self.daily(session.session_key)['delivered']-int(not o.force_silent and o.state in {'claimed','started'}),
@@ -2061,6 +2064,7 @@ class Poller:
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
              backend_reinject=backend_reinject,
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
+             put_off=put_off,puts_left=LATER_MAX-put_off if one_shot(w) and not w.trigger_json.get('builtin') else None,
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
@@ -2151,6 +2155,26 @@ class Poller:
         return line(self.store,self.store.get_session(w.session_key),self.clock.now(),seconds=seconds,
                     floor=max(self.policy.interval_floor(w),w.pacing_min_s or 0),watcher=watcher,
                     pricing=not self.store.connection.in_transaction,first_wake=first)
+
+    def later(self,w,o,args):
+        """Put a one-time wake off from its own turn: (seconds until it comes back, a note for the agent).
+
+        The same wake fires again, so whoever asked for it still counts; a new wake armed in this turn would lose that.
+        Only a silent turn can put it off, a few times at most, and never past the wake's own expiry."""
+        seconds=parse_duration(args['next_check'])
+        ignored=lambda why:(None,'next_check ignored: '+why)
+        if w.trigger_json.get('builtin') or w.trigger_json.get('report_back'): return ignored('this wake cannot be put off')
+        if args['outcome']=='done': return ignored('outcome=done ends this wake; use progress or no_change to have it come back')
+        if args['notify']: return ignored('you are telling the owner now; use notify=false to put it off')
+        if w.max_fires is not None and w.fires>=w.max_fires: return ignored('this wake has no fires left')
+        if self.times_put_off(w)>=LATER_MAX: return ignored(f'already put off {LATER_MAX} times: say it now, or end it')
+        latest=LATER_MAX_S if w.expires_at is None else min(LATER_MAX_S,w.expires_at-self.clock.now()-LATER_MIN_S)
+        if latest<LATER_MIN_S: return ignored('the wake expires first: say it now, or end it')
+        bounded=min(max(seconds,LATER_MIN_S),latest)
+        return bounded,('' if bounded==seconds else f'{seconds:g} → {bounded:g} (a wake is put off by 5 minutes to 24 hours, before it expires)')
+
+    def times_put_off(self,w):
+        return sum(o.state=='done' and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
 
     def end_max_fires(self,w):
         """Retire a spent cap once the last running turn has settled."""

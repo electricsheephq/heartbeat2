@@ -234,7 +234,12 @@ def finish(engine,wake,occurrence):
         history=[o for o in s.list_occurrences(w.id) if o.state=='done']
         babysit_done=w.babysit and (occurrence.notify or
             len(history)>=3 and all(o.outcome=='no_change' for o in history[-3:]))
-        if babysit_done or w.kind=='at' or occurrence.outcome=='done':
+        if w.kind=='at' and occurrence.next_check_s and not occurrence.delivered and not occurrence.notify and occurrence.outcome!='done':
+            # Put off from its own silent turn: the same wake comes back, paused or not. A cancelled one stays ended.
+            w=s.get_wake(w.id)
+            if w.status in {'active','paused'}:
+                s.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=engine.clock.now()+occurrence.next_check_s)
+        elif babysit_done or w.kind=='at' or occurrence.outcome=='done':
             w=s.get_wake(w.id)
             if w.status in {'active','paused'}: s.cas_wake(w.id,w.status,status='done',status_reason='completed')
         if w.trigger_json.get('own_time'):
