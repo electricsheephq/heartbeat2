@@ -153,3 +153,17 @@ def test_an_owner_who_pastes_a_finished_wakes_prompt_is_never_silenced(engine):
     replay(engine, w, o, history=resumed_history(engine, FAILED))
     assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Normal') is None
     assert engine.store.get_wake(w.id).model_turns == before
+
+
+@pytest.mark.parametrize('comes_back', [True, False])
+def test_a_replay_of_a_reminder_that_comes_back_is_told_to_stand_down(engine, comes_back):
+    from heartbeat2.intake import VOID_TURN
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine)
+    if comes_back:
+        engine.intake.pre_api_request(session_id='sid', turn_id='turn', conversation_history=[], base_url='https://api.example', api_mode='chat')
+    o, = engine.store.list_occurrences(w.id); engine.interrupt(o, 'restart')
+    clear_gateway_turn_registry(); engine.intake = Intake(engine)
+    out = replay(engine, w, o, history=resumed_history(engine, FAILED))
+    assert (out == {'context': VOID_TURN}) is comes_back
+    assert engine.store.get_wake(w.id).status == ('active' if comes_back else 'failed')
+    assert engine.intake.transform_llm_output(session_id='sid', turn_id='resumed', response_text='Restored.') == '[SILENT]'

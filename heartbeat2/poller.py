@@ -40,6 +40,7 @@ EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 # An owner's one-time wake whose turn never answered comes back this soon, and this often.
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
+CUT_OFF = {'restart': 'A restart', 'failed': 'An error'}  # a turn's end that nobody chose
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -2073,7 +2074,7 @@ class Poller:
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
              backend_reinject=backend_reinject,
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
-             put_off=put_off,unanswered=self.times_unanswered(w),puts_left=self.put_offs_left(w),
+             put_off=put_off,unanswered=self.times_unanswered(w),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
@@ -2088,6 +2089,7 @@ class Poller:
             # The agent was told it comes back, and then the turn failed, was stopped or was cut off by a restart (#408).
             self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=self.put_off_until(w,o))
             return
+        if self._nothing_done(o) and self.retry_unanswered(w): return
         if o.state in {'interrupted','dead','missed'} or o.state=='skipped' and o.error in FINAL_SKIP_REASONS:
             # The owner ended these on purpose (a reply, or /pulse off), so they read as cancelled, not failed.
             if o.error in {'cancel_on_reply','session_off'} or self.store.backend and o.error=='owner_interrupted':
@@ -2096,6 +2098,12 @@ class Poller:
                 return
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
+            if ended and o.state=='interrupted' and o.error in CUT_OFF and not self._nothing_done(o) and not o.delivered and owner_class(w) and not self.store.backend:
+                if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
+                    from .wake_text import escape_text
+                    self.notice(w.session_key,f'{CUT_OFF[o.error]} cut off a one-time wake ({w.id}) the owner asked for: '
+                                f'"{escape_text(" ".join(w.note.split())[:120])}". Its reply may not have been sent, and it will not '
+                                'run again: check what is already done, and tell the owner.')
             if (ended and self.store.backend and (owner_class(w) or w.urgent)
                     and (o.state=='dead' or o.state=='interrupted' and o.error!='app_invalidation')):
                 data={'id':'failed:'+o.id,'attempts':0}
@@ -2174,6 +2182,15 @@ class Poller:
         """Whether this one-time wake got a new time since its turn started; the time it already had isn't one."""
         return w.next_due_at is not None and w.next_due_at>(o.started_at or 0)
 
+    def said_already(self,w,o):
+        """The message of this wake from the last 24 hours that said the same as this turn's summary: its reply isn't sent again."""
+        # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
+        # A one-time wake speaks twice only if it was moved, so the second time is wanted (#408). So is every time of a
+        # repeating reminder the owner set, whatever its words (#425).
+        if not o.notify or not o.summary.strip() or w.kind=='at' or w.trigger_json.get('report_back') or is_owner(w) and w.kind in RECURRING_KINDS: return None
+        return next((x for x in self.store.list_occurrences(w.id,state='done') if x.delivered and x.summary_hash==o.summary_hash
+                     and x.ended_at is not None and 0<=self.clock.now()-x.ended_at<=86400),None)
+
     def later(self,w,o,args):
         """Put a one-time wake off from its own turn: (seconds until it comes back, a note for the agent).
 
@@ -2223,8 +2240,21 @@ class Poller:
         return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
 
     def times_unanswered(self,w):
-        """Turns of a one-time wake that ended without `respond`."""
-        return sum(o.state=='done' and o.outcome=='unreported' for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+        """Turns of a one-time wake that ended without `respond`, or that a restart cut off before they did anything."""
+        return sum(self._unanswered(o) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+
+    def first_unanswered_due(self,w):
+        """When the first of those turns was due, so the agent can tell how late it is now."""
+        due=[o.dedupe_key[2:] for o in self.store.list_occurrences(w.id) if o.dedupe_key.startswith('t:') and self._unanswered(o)]
+        return min(map(float,due),default=None)
+
+    def _unanswered(self,o):
+        return o.state=='done' and o.outcome=='unreported' or self._nothing_done(o)
+
+    def _nothing_done(self,o):
+        """A restart or an error cut this turn off before its first model answer, and Hermes was to run its tools, so none has run."""
+        return (o.state=='interrupted' and o.error in CUT_OFF and not o.api_calls and o.outcome is None
+                and bool(self.store.get_meta('hermes_tools:'+o.id)))
 
     def retry_unanswered(self,w):
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
@@ -2235,7 +2265,9 @@ class Poller:
         if not owner_class(w) or self.put_offs_left(w) is None: return False
         if self.times_unanswered(w)<=UNANSWERED_MAX and self._latest_put_off(w)>=LATER_MIN_S:
             return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
-        self.notice(w.session_key,f'A one-time wake ended without an answer and will not be tried again: "{w.note[:120]}". Tell the owner if it still matters.')
+        from .wake_text import escape_text
+        self.notice(w.session_key,f'A one-time wake ({w.id}) ended without an answer and will not be tried again: '
+                    f'"{escape_text(" ".join(w.note.split())[:120])}". Tell the owner if it still matters.')
         return False
 
     def end_max_fires(self,w):

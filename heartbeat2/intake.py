@@ -380,6 +380,7 @@ class Flight:
     owner_replied: bool=False
     replay: bool=False
     first_call_seen: bool=False
+    hermes_tools: bool | None=None  # False once a provider that runs its own tools had a request
 
 
 class Intake:
@@ -928,7 +929,9 @@ class Intake:
                             if span_id_from_key(dedupe):
                                 s.connection.execute('DELETE FROM meta WHERE key=?', ('model_refunded:'+o.id,))
                             s.set_meta(stamp,'1')
-                        return None
+                        # The wake comes back later, so this replay must not do its work first.
+                        current=s.get_wake(wid)
+                        return {'context':VOID_TURN} if current.status=='active' and e._nothing_done(s.get_occurrence(wid,dedupe)) else None
             if parsed:
                 wid,dedupe,attempt=parsed
                 w,o=s.get_wake(wid),s.get_occurrence(wid,dedupe)
@@ -1112,6 +1115,16 @@ class Intake:
     @fail_open
     def pre_api_request(self,session_id='',turn_id='',conversation_history=None,**kwargs):
         self._follow(session_id)
+        f=self.flights.get(session_id)
+        if f and f.turn_id==turn_id and not (f.replay or f.invalid) and getattr(f,'hermes_tools',None) is not False:
+            # Hermes runs this turn's tools, each after an answer that post_api_request reports. The Codex app server and
+            # ACP agents run their own. (A flight kept over a plugin reload can lack the field.)
+            own=(kwargs.get('api_mode')=='codex_app_server' or str(kwargs.get('base_url') or '').lower().startswith('acp')
+                 or str(kwargs.get('provider') or '').lower().endswith('-acp'))
+            if own or getattr(f,'hermes_tools',None) is None:
+                f.hermes_tools=not own
+                o=self.engine.store.get_occurrence(f.wake_id,f.dedupe_key)
+                if o: self.engine.store.set_meta('hermes_tools:'+o.id,'' if own else '1')
         anchor=self.anchors.get(session_id)
         if not anchor or anchor[0]!=turn_id: return None
         with self.engine.store.thread_lock:
@@ -1361,11 +1374,7 @@ class Intake:
             silence=(not e.policy.enabled or not session.enabled or e.paused() or
                      o.force_silent or not o.notify) or (
                 o.outcome is None and response_text.strip().casefold() in BARE_SILENCE)
-            # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
-            # A one-time wake speaks twice only if it was moved, so the second time is wanted (#408).
-            if o.notify and o.summary.strip() and o.summary_hash and w.kind!='at' and not w.trigger_json.get('report_back'):
-                silence=silence or any(x.delivered and x.summary.strip() and x.summary_hash==o.summary_hash and x.ended_at is not None and
-                    0<=e.clock.now()-x.ended_at<=86400 for x in s.list_occurrences(o.wake_id,state='done'))
+            silence=silence or e.said_already(w,o) is not None
             if silence:
                 s.update_occurrence(o.wake_id,o.dedupe_key,'started',attempt=f.attempt,force_silent=True)
                 fallback.forget(s, o.id)
@@ -1433,6 +1442,8 @@ class Intake:
                 reason=kwargs.get('turn_exit_reason','') or ''
                 owner_interrupt=interrupted and reason in {'interrupted_by_user','interrupted_during_api_call'}
                 cause='owner_interrupted' if owner_interrupt else 'failed' if failed else 'interrupted'
+                # A stopping gateway ends its turns itself, before the next process could find them cut off (#408).
+                if not s.backend and interrupted and 'gateway_shutdown' in reason: cause='restart'
                 if s.backend and interrupted:
                     if reason in {'interrupted_by_system(turn_liveness_watchdog)',
                                   'interrupted_during_api_call(turn_liveness_watchdog)'}: cause='watchdog'

@@ -6,7 +6,7 @@ from heartbeat2.model import Session
 from test_store import seed, store  # noqa: F401  (fixture)
 
 # Every meta key the plugin writes as '<prefix><occurrence id>'. A new per-occurrence key belongs here and in the store's list.
-PREFIXES = ('accepted:', 'back_at:', 'engaged:', 'governed:', 'handoff_shown:', 'gate_input:', 'held_since:', 'ignored:', 'inject_failures:', 'model_refunded:',
+PREFIXES = ('accepted:', 'back_at:', 'engaged:', 'governed:', 'handoff_shown:', 'gate_input:', 'held_since:', 'ignored:', 'inject_failures:', 'hermes_tools:', 'model_refunded:',
             'not_before:', 'provider_error:', 'provider_error_at:', 'provider_trial:', 'recovered:', 'report_shown:', 'spend:', 'stop_hint_offered:', 'supersede_on_refund:',
             'backend_reinject:', 'prompt_digest:', 'failure_notice:', 'first_accepted_at:', 'owner_holds:', 'headsup:', 'long_wait:',
             'delivery_obligation:', 'undelivered:', 'reply_copy:')
