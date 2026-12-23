@@ -235,7 +235,7 @@ def finish(engine,wake,occurrence,*,owner_replied=False):
             # So does the owner's own one whose turn ended with no answer at all: another plugin can block `pulse`.
             # A cancelled wake stays ended.
             silent=not occurrence.delivered and not occurrence.notify and occurrence.outcome!='done'
-            back=w.next_due_at if engine.moved(w,occurrence) else engine.clock.now()+occurrence.next_check_s if occurrence.next_check_s and silent else None
+            back=w.next_due_at if engine.moved(w,occurrence) else engine.put_off_until(w,occurrence) if occurrence.next_check_s and silent else None
             if (back is None and occurrence.outcome=='unreported' and not occurrence.delivered and not owner_replied
                     and engine.retry_unanswered(w)): return
             if back is not None:

@@ -2086,7 +2086,7 @@ class Poller:
         if (o.state=='interrupted' and o.next_check_s and not o.notify and o.error not in {'cancel_on_reply','session_off'}
                 and not (self.store.backend and o.error=='owner_interrupted')):
             # The agent was told it comes back, and then the turn failed, was stopped or was cut off by a restart (#408).
-            self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=self.clock.now()+o.next_check_s)
+            self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=self.put_off_until(w,o))
             return
         if self._nothing_done(o) and self.retry_unanswered(w): return
         if o.state in {'interrupted','dead','missed'} or o.state=='skipped' and o.error in FINAL_SKIP_REASONS:
@@ -2212,6 +2212,11 @@ class Poller:
         quiet=bool(release) and (release==QUIET_ALL_DAY or release>due)
         due=None if quiet and release==QUIET_ALL_DAY else release if quiet else due
         return (None if due is None or w.expires_at is not None and due>=w.expires_at else due),quiet
+
+    def put_off_until(self,w,o):
+        """When a put-off wake is due again. The rest of the turn, or a restart, may have used up the time before it expires."""
+        due=self.clock.now()+o.next_check_s
+        return due if w.expires_at is None else min(due,max(self.clock.now(),w.expires_at-60))
 
     def put_offs_left(self,w):
         """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this."""
