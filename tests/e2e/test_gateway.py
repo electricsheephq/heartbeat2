@@ -145,13 +145,16 @@ def test_pulse_command_during_a_running_turn(make_rig):
     rig = make_rig()
     later = rig.arm("e2e-later", "2h")
     before_events, before_human = len(rig.events()), rig.session()["last_human_at"]
-    status = []
+    during = {}
 
     def cancel(record):
+        # Runs while the model request is open, so what it sees happened during the turn.
+        before = rig.visible_ids()
         rig.driver.dm(f"/pulse cancel {later}")
         deadline = time.monotonic() + 20
-        while time.monotonic() < deadline and not (status and status[-1] == "cancelled"):
-            status.append(rig.rows("wakes", "WHERE id=?", (later,))[0]["status"])
+        while time.monotonic() < deadline and not (during.get("answered") and during["status"] == "cancelled"):
+            during["answered"] = any(later in t for t in rig.new_visible(before))
+            during["status"] = rig.rows("wakes", "WHERE id=?", (later,))[0]["status"]
             time.sleep(0.2)
         return rig.director.respond()
 
@@ -159,13 +162,13 @@ def test_pulse_command_during_a_running_turn(make_rig):
     wid = rig.arm()
     row = rig.settled(wid)
     rig.assert_tools_ok()
-    # The command leaves the running turn alone on every version.
+    # On every version the command leaves the running turn alone, never reaches the model and isn't a reply.
     assert row["state"] == "done" and row["delivered"] == 1, row
-    if status[-1] != "cancelled":
-        raise Finding("/pulse was not carried out while the turn ran")
-    # It never reached the model and isn't a reply.
-    assert not any("/pulse cancel" in json.dumps(r) for r in rig.director.wake_requests)
+    assert not any("/pulse cancel" in json.dumps(r) for r in rig.llm.main_requests())
     assert len(rig.events()) == before_events and rig.session()["last_human_at"] == before_human
+    if during["status"] != "cancelled":
+        raise Finding("/pulse was not carried out while the turn ran")
+    assert during["answered"], "/pulse cancelled the wake but gave no answer during the turn"
 
 
 def test_steer_in_setup_window(make_rig):
