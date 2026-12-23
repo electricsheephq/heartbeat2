@@ -298,6 +298,28 @@ def test_a_refused_reply_under_a_long_lock_ends_as_failed_and_is_counted_by_name
     assert len(found) == 2 and any('neither the answer nor the refusal' in known for _, known in found) and all(known for _, known in found)
 
 
+def test_a_second_process_finds_a_turn_a_restart_cut_off_under_a_lock(tmp_path, monkeypatch):
+    steps = with_turn(slow=True, dur=600)[:1] + [['wait', {'s': 900}], ['second', {'s': 60}], ['lock', {'s': 8}], ['restart', {'down': 300}], ['wait', {'s': 2000}]]
+    assert broken(steps, tmp_path / 'two') == broken(steps[:2] + steps[3:], tmp_path / 'one') == []
+    assert seen(steps, tmp_path / 'bad', monkeypatch, poller, 'UNANSWERED_RETRY_S', 420) == {'early'}
+
+
+def test_a_cancel_ends_a_reminder_whose_failure_a_lock_kept_from_being_recorded(tmp_path):
+    steps = with_turn(end='fail')[:1] + [['wait', {'s': 605}], ['lock', {'s': 30}], ['wait', {'s': 60}], ['cmd', {'text': 'cancel $', 'ref': 'r1'}], ['wait', {'s': 40000}]]
+    assert broken(steps, tmp_path / 'cancelled') == []
+    assert broken(steps[:4] + steps[5:], tmp_path / 'not') == [('lost', '')]
+
+
+def test_new_throws_away_what_a_turn_of_the_old_conversation_still_writes(tmp_path):
+    """Hermes drops that reply, and a turn that compacts gives its new id to the chat only when it has ended."""
+    steps = lambda *new: with_turn(compact='new', dur=60)[:1] + [['inject', {'mode': 'late', 's': 60}], ['wait', {'s': 640}], ['write', {'dur': 60}], ['wait', {'s': 30}], *new, ['wait', {'s': 2000}]]
+    for name, new, posted in (('without', (), True), ('new', (['new', {}],), False)):
+        world = play({'steps': steps(*new)}, tmp_path / name)
+        assert world.oracle.broken == []
+        assert [x['posted'] for x in world.trace if x['event'] == 'end' and x.get('ref') == 'r1' and 'posted' in x] == [posted]
+        assert world.chats['c0'].sid.endswith('+') == posted
+
+
 @pytest.mark.parametrize('name', CRASHES)
 def test_a_crash_leaves_nothing_behind(tmp_path, name):
     alone = play({'steps': with_turn()}, tmp_path / 'alone').oracle.counts

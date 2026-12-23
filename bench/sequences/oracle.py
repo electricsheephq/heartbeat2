@@ -277,7 +277,7 @@ class Oracle:
         if turn.put_off and not r.stopped and r.due is d: self.comes_back(r, turn)  # The tool said so, whatever the end of the turn.
         elif (answer := turn.answer or turn.trying) and not answer['notify'] and not turn.put_off and not answer.get('next_check'): d.closed = 'silent'  # Also if it died on just this answer.
         elif how in ('crash', 'restart', 'fail') and not turn.worked and r.due is d:
-            unseen = how == 'crash' and self.world.down or how == 'restart' and self.world.locked_out  # The next start finds it.
+            unseen = how == 'crash' and self.world.down or how == 'restart' and self.world.locked_out and not self.world.second  # The next start finds it, or a process that is still there.
             self.ask_again(r, now, boots=unseen, soft=not turn.known or d.unstarted or turn.paused)
 
     def comes_back(self, r, turn):
