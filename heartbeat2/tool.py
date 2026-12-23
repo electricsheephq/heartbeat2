@@ -629,7 +629,7 @@ class Tool:
                         self.clear_orphan(w)
                         if late_due is not None: self.queue_late(w,late_due)
                     updated=e.store.get_wake(w.id)
-                    if action=='update' and (w.kind!=updated.kind or w.trigger_json!=updated.trigger_json):
+                    if action=='update' and (w.kind!=updated.kind or w.trigger_json!=updated.trigger_json or w.next_due_at!=updated.next_due_at):
                         e.recheck_pending(w,updated)
                     w=updated
                     if 'handoff_to' in args:
@@ -1064,7 +1064,7 @@ class Tool:
             result['later']=(f'Put off, but quiet hours hold it until {back}. If that is too late, respond again with notify=true and say it now.' if quiet else
                              f'Put off: this same wake comes back about {back}. Nothing is sent now.')
             if w.cancel_on_reply: result['later']+=' It is cancelled if the owner writes first, as it was set up.'
-        elif w.kind=='at' and w.next_due_at is None and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
+        elif w.kind=='at' and not e.moved(w,o) and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
             result['ends']=('This ends the reminder: it does not come back and the owner has not been told. '
-                            'Respond again with next_check to put it off, or notify=true to say it now.')
+                            'Respond again with '+('next_check to put it off, or ' if e.put_offs_left(w) else '')+'notify=true to say it now.')
         return result

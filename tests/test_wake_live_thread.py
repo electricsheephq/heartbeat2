@@ -193,4 +193,4 @@ def test_the_agents_own_watcher_waits_with_a_new_wake_and_says_it_if_refused(clo
     setup(clock)
     own = Wake('s', 'Look at the build.', 'every', id='w_every001', creator='agent', created_at=clock.now() - 3600)
     text = render(clock, own, Session('s', last_human_at=clock.now() - 300))
-    assert 'They are not waiting for this wake.' in text and 'If it is refused or only proposed, say it now.' in text
+    assert 'not waiting' not in text and 'If your note says they asked for this, say it now in one short line.' in text and 'If it is refused or only proposed, say it now.' in text

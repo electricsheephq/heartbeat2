@@ -4,7 +4,7 @@
 
 - **A reminder can wait for a better moment.** When a wake lands in a live conversation, the agent now first decides whether it has to be said at this moment. If not, it can put a one-time wake off with `respond` (`notify=false`, `next_check`): the same wake comes back 5 minutes to 24 hours later, up to three times, and still counts as the owner's. If quiet hours would hold it longer, or it can't be put off any more, the agent is told so and can still say it in the same turn. Ending an owner's reminder without a word is pointed out too. (#408)
 - **A reminder moved at the last moment isn't lost.** When the agent gave a one-time wake a new time from that wake's own turn, or while it was queued behind another message, the tool said armed but the wake ended with the turn. Now it comes at the new time, and a queued one isn't also sent at the old time. (#408)
-- **A reminder whose turn ends without an answer comes back.** If the agent never got to call `respond`, for example because another plugin blocked the `pulse` tool, a one-time wake used to end silently as done. One the owner asked for now comes back after 10 minutes, up to three times, and then leaves a notice. (#408)
+- **A reminder whose turn ends without an answer comes back.** If the agent never got to call `respond`, for example because another plugin blocked the `pulse` tool, a one-time wake used to end silently as done. In messaging chats, one the owner asked for now comes back after 10 minutes, up to three times, with a note to check what is already done, and then leaves the agent a notice. (#408)
 - **An earlier `next_check` on an `every` wake says it is ignored.** Before, the tool answered ok and nothing changed. (#407)
 
 ## 0.6.8 — 2026-12-23

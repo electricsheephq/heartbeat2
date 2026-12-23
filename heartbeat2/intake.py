@@ -1497,7 +1497,7 @@ class Intake:
             if owner_engaged:
                 done=s.get_occurrence(o.wake_id,o.dedupe_key)
                 governor.engagement(e,done,next_check=done.next_check_s)
-            governor.finish(e,s.get_wake(o.wake_id),s.get_occurrence(o.wake_id,o.dedupe_key))
+            governor.finish(e,s.get_wake(o.wake_id),s.get_occurrence(o.wake_id,o.dedupe_key),owner_replied=f.owner_replied)
             # A report-back lists at most five reports. Once it settled its list, the next one takes the rest; after
             # governor.finish, which ends this one-shot (#137).
             if settled and w.trigger_json.get('report_back') and s.held_reports(key): e.arm_report_back(key)

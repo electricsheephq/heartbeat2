@@ -132,8 +132,7 @@ def test_completed_turn_during_shutdown_finishes(reminder):
     stop_from(engine, r'C:\fixture\tui_gateway\session_reaper.py', '_stop_turns_before_exit')
     engine.runtime_status.__self__.hook('on_session_end', session_id=CHAT, turn_id='wake', completed=True)
     occurrence, = engine.store.list_occurrences(wid)
-    # The turn never answered with `respond`, so the owner's reminder comes back later (#408).
-    assert (occurrence.state, engine.store.get_wake(wid).status) == ('done', 'active')
+    assert occurrence.state == engine.store.get_wake(wid).status == 'done'
     assert serving._EXITING
     flush_notices(engine)
     assert sends == []

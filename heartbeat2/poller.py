@@ -38,6 +38,7 @@ MAX_PENDING_GATE_EVENTS = 10
 EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 # How far, and how often, an agent may put a one-time wake off from its own turn.
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 3
+UNANSWERED_RETRY_S = 10*60
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -2071,7 +2072,7 @@ class Poller:
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
              backend_reinject=backend_reinject,
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
-             put_off=put_off,puts_left=self.put_offs_left(w),
+             put_off=put_off,unanswered=self.times_unanswered(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
@@ -2168,6 +2169,10 @@ class Poller:
                     floor=max(self.policy.interval_floor(w),w.pacing_min_s or 0),watcher=watcher,
                     pricing=not self.store.connection.in_transaction,first_wake=first)
 
+    def moved(self,w,o):
+        """Whether this one-time wake got a new time since its turn started; the time it already had isn't one."""
+        return w.next_due_at is not None and w.next_due_at>(o.started_at or 0)
+
     def later(self,w,o,args):
         """Put a one-time wake off from its own turn: (seconds until it comes back, a note for the agent).
 
@@ -2176,14 +2181,15 @@ class Poller:
         seconds=parse_duration(args['next_check'])
         left=self.put_offs_left(w)
         if left is None: return None,'next_check ignored: this wake cannot be put off'
-        if w.next_due_at is not None: return None,'next_check ignored: you already gave this wake a new time'
+        if self.moved(w,o): return None,'next_check ignored: you already gave this wake a new time'
         if args['outcome']=='done': return None,'next_check ignored: outcome=done ends this wake; use progress or no_change to have it come back'
         if args['notify']: return None,'next_check ignored: you are telling the owner now; use notify=false to put it off'
         refused=lambda why:(None,f'NOT put off: {why}. Nothing is scheduled and the owner has not been told. '
                                  'Respond again: notify=true and say it now, or outcome=done if it no longer matters.')
         if not left: return refused('it was put off as often as it can be, or it expires first')
         bounded=min(max(seconds,LATER_MIN_S),self._latest_put_off(w))
-        if self.comes_back(w,bounded)[0] is None: return refused('quiet hours would hold it until it expires')
+        due,quiet=self.comes_back(w,bounded)
+        if due is None: return refused('quiet hours would hold it until it expires' if quiet else 'it expires before it could come back')
         return bounded,('' if bounded==seconds else f'{seconds:g} → {bounded:g} (a wake is put off by 5 minutes to 24 hours, before it expires)')
 
     def _latest_put_off(self,w):
@@ -2191,23 +2197,36 @@ class Poller:
         return min(LATER_MAX_S,min(end,w.expires_at if w.expires_at is not None else end)-self.clock.now()-LATER_MIN_S)
 
     def comes_back(self,w,seconds):
-        """When a wake put off by this long really runs, and whether quiet hours are what holds it: (None, True) for never."""
+        """When a wake put off by this long really runs, and whether quiet hours are what holds it. None: it expires first."""
         from .commands import QUIET_ALL_DAY, quiet_until
         due=self.clock.now()+max(seconds,self.policy.wake_spacing_minutes*60)
         release=quiet_until(self,w.session_key,urgent=w.urgent,now=due)
-        if not release or release!=QUIET_ALL_DAY and release<=due: return due,False
-        return (None,True) if release==QUIET_ALL_DAY or w.expires_at is not None and release>=w.expires_at else (release,True)
+        quiet=bool(release) and (release==QUIET_ALL_DAY or release>due)
+        due=None if quiet and release==QUIET_ALL_DAY else release if quiet else due
+        return (None if due is None or w.expires_at is not None and due>=w.expires_at else due),quiet
 
     def put_offs_left(self,w,*,settled=0):
         """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this.
 
         settled: 1 once the current turn is already counted."""
         if w.kind!='at' or w.trigger_json.get('builtin') or w.trigger_json.get('report_back'): return None
-        return max(0,LATER_MAX+settled-self.times_put_off(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
+        return max(0,LATER_MAX+settled-self.times_put_off(w)-self.times_unanswered(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
 
     def times_put_off(self,w):
-        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) or o.state=='done' and o.outcome=='unreported'
-                   for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+
+    def times_unanswered(self,w):
+        """Turns of a one-time wake that ended without `respond`."""
+        return sum(o.state=='done' and o.outcome=='unreported' for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+
+    def retry_unanswered(self,w):
+        """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
+
+        The agent's own work isn't repeated: it may be done already. In an app the owner has seen what the turn wrote."""
+        left=self.put_offs_left(w,settled=1) if owner_class(w) and not self.store.backend else None
+        if left: return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
+        if left==0: self.notice(w.session_key,f'A one-time wake ended without an answer and will not be tried again: "{w.note[:120]}". Tell the owner if it still matters.')
+        return False
 
     def end_max_fires(self,w):
         """Retire a spent cap once the last running turn has settled. A one-time wake ends by itself, so a cap says nothing more."""

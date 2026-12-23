@@ -1,4 +1,5 @@
 """A one-time wake the agent puts off from its own silent turn comes back as the same wake (#408, #407)."""
+from dataclasses import replace
 import pytest
 from heartbeat2.poller import LATER_MAX
 from test_engine import engine, session, arm, start, KEY
@@ -229,13 +230,15 @@ def test_a_reminder_whose_turn_ends_without_an_answer_comes_back_and_finally_say
     for n in range(LATER_MAX + 1):
         assert engine.store.get_wake(w.id).status == 'active'
         engine.tick(); assert len(engine.ctx.calls) == n + 1
-        start(engine); assert close(engine, 'The tool is blocked, but: call the pharmacy.') == '[SILENT]'
+        assert (f'ended without an answer ({n}×)' in engine.ctx.calls[-1][0]) == bool(n) and 'you put it off' not in engine.ctx.calls[-1][0]
+        start(engine)
+        assert close(engine, 'The tool is blocked, but: call the pharmacy.') == '[SILENT]'
         engine.clock.advance(601)
     assert engine.store.get_wake(w.id).status == 'done'
     engine.tick(); assert len(engine.ctx.calls) == LATER_MAX + 1
     engine.intake.human(KEY, 'telegram')
     told = engine.intake.pre_llm_call(session_id='sid', turn_id='owner', user_message='hi', platform='telegram')
-    assert 'ended without an answer after several tries: "Check the task."' in told['context']
+    assert 'ended without an answer and will not be tried again: "Check the task."' in told['context']
 
 
 def test_a_move_that_comes_due_while_its_turn_still_runs_is_not_lost(engine):
@@ -245,7 +248,7 @@ def test_a_move_that_comes_due_while_its_turn_still_runs_is_not_lost(engine):
     engine.clock.advance(601); engine.tick(); assert len(engine.ctx.calls) == 2
 
 
-@pytest.mark.parametrize('how', [dict(failed=True), dict(interrupted=True), 'restart'])
+@pytest.mark.parametrize('how', [dict(failed=True), dict(interrupted=True), dict(interrupted=True, turn_exit_reason='interrupted_by_user'), 'restart'])
 def test_a_put_off_holds_when_the_turn_is_cut_off_afterwards(engine, how):
     w = arm(engine, owner_requested=True, max_fires=1); engine.tick(); start(engine); assert 'later' in respond(engine, next_check='45m')
     if how == 'restart': engine.interrupt(engine.store.list_occurrences(w.id)[0], 'restart'); how = {}
@@ -272,3 +275,39 @@ def test_moving_a_queued_reminder_to_the_time_it_already_had_still_fires_once(en
 
 def test_the_agents_own_wake_without_an_answer_is_not_repeated(engine):
     w = arm(engine); engine.tick(); start(engine); close(engine); assert engine.store.get_wake(w.id).status == 'done'
+
+
+@pytest.mark.parametrize('state', ['pending', 'claimed'])
+def test_the_same_words_again_still_move_a_waiting_reminder(engine, state):
+    w = arm(engine); move(engine, w, 'in 10m'); before = engine.store.get_wake(w.id).trigger_json; engine.clock.advance(600)
+    if state == 'pending': session(engine, last_wake_turn_at=engine.clock.now())  # held by the spacing between wakes
+    engine.tick(); assert [o.state for o in engine.store.list_occurrences(w.id)] == [state]
+    text = engine.ctx.calls[-1][0] if state == 'claimed' else None
+    move(engine, w, 'in 10m'); assert engine.store.get_wake(w.id).trigger_json == before
+    if text:
+        engine.intake.pre_llm_call(session_id='sid', turn_id='turn', user_message=text, platform='telegram')
+        respond(engine, notify=True, outcome='done'); assert close(engine) == '[SILENT]'
+    assert engine.store.list_occurrences(w.id)[0].state == 'superseded'
+    n = len(engine.ctx.calls); engine.tick(); assert len(engine.ctx.calls) == n
+    engine.clock.advance(601); engine.tick(); assert len(engine.ctx.calls) == n + 1
+
+
+def test_the_time_it_already_had_is_no_new_time_in_its_own_turn(engine):
+    from datetime import datetime, timezone
+    w = arm(engine); at = datetime.fromtimestamp(engine.clock.now(), timezone.utc).isoformat()
+    engine.tick(); engine.clock.advance(5); start(engine); move(engine, w, at)
+    respond(engine, notify=True, outcome='done'); close(engine); assert engine.store.get_wake(w.id).status == 'done'
+    engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == 1
+
+
+def test_a_turn_that_answered_the_owner_is_not_repeated(engine):
+    w = arm(engine, owner_requested=True); engine.tick(); start(engine)
+    engine.intake.flights['sid'].owner_replied = True
+    assert close(engine, 'Sure. And your reminder: take the pills.') is None
+    assert engine.store.get_wake(w.id).status == 'done'
+
+
+def test_a_put_off_that_would_come_back_after_the_wake_expires_is_refused(engine):
+    w = arm(engine, expires_at=engine.clock.now() + 605); engine.policy = replace(engine.policy, wake_spacing_minutes=11)
+    engine.tick(); start(engine); result = respond(engine, next_check='5m')
+    assert 'later' not in result and 'NOT put off' in result['clamped']['next_check'] and 'expires' in result['clamped']['next_check']

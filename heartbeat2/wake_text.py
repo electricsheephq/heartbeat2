@@ -69,14 +69,16 @@ def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int |
                 'To let it wait, end the turn with notify=false and arm a one-time "at" wake for a better moment, early enough to still be of use, '
                 'with what to tell them in its note, in your own words. If it is refused or only proposed, say it now.')
     return [
-        f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago)." +
-        (" " if asked else " They are not waiting for this wake. ") +
+        f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). "
         "If there is work in it, do it now, quietly. Then decide as a considerate friend would: does this have to be said at this moment?",
         '- Say it now if it is urgent, if they are waiting for it, if waiting would make it late or useless, if it belongs to what you are talking about, '
         "or if the talk is light and easy. One or two short lines, the point first, in the tone of the talk. Then stop: don't repeat or re-ask what you said before.",
         wait,
-        *([] if asked else ['- This is your own follow-up, not something they asked for now: when in doubt, ' +
-                            ('end it.' if puts_left == 0 else 'let it wait, and drop it if it no longer matters.')]),
+        # Only one-time wakes and watchers record that the owner asked, so a recurring one goes by its note.
+        *([] if asked else ['- If your note says they asked for this, say it now in one short line. If it is your own follow-up, let it wait when in '
+                            'doubt, and drop it if it no longer matters.'] if puts_left is None else
+          ['- This is your own follow-up, not something they asked for now: when in doubt, ' +
+           ('end it.' if puts_left == 0 else 'let it wait, and drop it if it no longer matters.')]),
         'Then ' + respond]
 
 
@@ -121,7 +123,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                 held_by: str = "", message_held: str = "", cache_line: str = "", marker_tag: str | None = None,
                 desk: str = "", handoffs: str = "", held_reports: str = "", late_window_s: float | None = None,
                 downtime_s: float | None = None, stop_hint: str = 'once', stop_hint_shown: bool | None = None,
-                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, puts_left: int | None = None) -> str:
+                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, puts_left: int | None = None) -> str:
     now = clock.now()
     local = datetime.fromtimestamp(now, zone(timezone))
     label = ("role" if wake.role else "check-in" if wake.kind == "owner_silent"
@@ -135,14 +137,16 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         late_age = 'less than 1 min' if late_by_s < 60 else _age(late_by_s, minute_suffix=' min' if backend_reinject else 'm')
         why += f" (late by {late_age}" + (" after restart" if after_restart else "") + ")"
     owner_clause = f" · owner last wrote {owner_age} ago" if session.last_human_at is not None else ""
-    fire_limit = put_off + 1 if wake.kind == "at" else wake.max_fires if wake.max_fires is not None else "∞"
+    returned = put_off + unanswered
+    fire_limit = returned + 1 if wake.kind == "at" else wake.max_fires if wake.max_fires is not None else "∞"
     tz_name = getattr(local.tzinfo, "key", None) or local.tzname()
     tag = f" n:{marker_tag}" if marker_tag is not None else ""
     title = f" · {escape_text(wake.title)}" if wake.title.strip() else ""
     lines = [
         f"⟦pulse o:{occurrence.id} a:{occurrence.attempt}{tag}⟧ [HeartBeat 2.0 · {label} {wake.id}{title} · armed by {owner} {_age(now - wake.created_at)} ago]",
-        f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {put_off + 1 if put_off else wake.fires + 1} of {fire_limit}"
+        f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {returned + 1 if returned else wake.fires + 1} of {fire_limit}"
         + (f" · you put it off {put_off}×" if put_off else ""),
+        *([f"An earlier turn of this wake ended without an answer ({unanswered}×): check what is already done or said, and don't repeat it."] if unanswered else []),
         f"Why: {escape_text(why)}", f"Your note: {escape_text(wake.note)}",
     ]
     # The owner's own one-time reminder after downtime (#230): late, it says so; past the late window it reports the miss.
