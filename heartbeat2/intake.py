@@ -406,6 +406,8 @@ class Intake:
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.owner_stops={}  # chat → when its owner last sent /stop
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
+        self.inbound_ids=vars(state).setdefault('inbound_ids', {})  # Chat -> the id of the message in `inbounds`.
+        self.owner_messages=vars(state).setdefault('owner_messages', {})  # Session -> the owner message its turn rests on (#364).
 
     @property
     def postcard_epoch(self):
@@ -547,7 +549,7 @@ class Intake:
                 # Only after the commit: a failed write leaves the old turn whole, so the next hook can retry the move.
                 self.bindings[sid]=self.bindings.pop(old)
                 self.turns[sid]=self.turns.pop(old,'')
-                for turn_map in (self.owner_turns,self.span_agent_turns,self.span_blocked_turns,self.postcard_calls):
+                for turn_map in (self.owner_turns,self.owner_messages,self.span_agent_turns,self.span_blocked_turns,self.postcard_calls):
                     if old in turn_map: turn_map[sid]=turn_map.pop(old)
                 if old in self.anchors: self.anchors[sid]=self.anchors.pop(old)
                 f=self.flights.pop(old,None)
@@ -740,7 +742,7 @@ class Intake:
         if resolved and (owner := fallback.observe_owner(self.engine.store, key, platform, event, gateway)):
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
-        if key: self.inbounds.add(key)
+        if key: self.inbounds.add(key); self.inbound_ids[key]=mid
         if not mid and getattr(source,'message_id',None): return None
         # A leftover ORIGIN steer always becomes a turn; B owns its count.
         if text.startswith(ORIGIN): return None
@@ -809,6 +811,7 @@ class Intake:
         key=identity.session_key
         owner_seen=key in self.inbounds or self.owner_turns.get(session_id)==turn_id
         self.inbounds.discard(key)
+        said=self.inbound_ids.pop(key,None)
         self.anchors[session_id]=(turn_id,OriginState.anchor(conversation_history))
         for stamp in (f'pending_human:key:{identity.session_key}',
                       f'pending_human:{identity.platform}:{identity.chat_id}'):
@@ -819,6 +822,7 @@ class Intake:
                     owner_seen=True
                     route={'thread_id':pending['thread_id']} if 'thread_id' in pending else None
                     self.count(key,pending.get('mid'),identity.platform,route)
+                    said=said or pending.get('mid')
                 s.set_meta(stamp,'')
         # Hermes can start a turn from a message it never showed the dispatch hook, such as a skill command sent while
         # the chat is busy. Read this before anything below counts the message (#330).
@@ -886,6 +890,7 @@ class Intake:
         if owner_seen:
             with s.thread_lock:
                 self.owner_turns[session_id]=turn_id
+                self.owner_messages[session_id]=next(filter(None,ids),said)
         if previous and turn_id and previous.turn_id and previous.turn_id!=turn_id:
             # Apply the new owner row before terminal cleanup of a prior flight.
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
@@ -1448,6 +1453,7 @@ class Intake:
             # An end without an id cannot identify which owner proof to expire.
             if turn_id and self.owner_turns.get(session_id)==turn_id:
                 self.owner_turns.pop(session_id,None)
+                self.owner_messages.pop(session_id,None)
         if f is None and not self.bindings.get(session_id): return None
         with s.atomic():
             # Re-read under the lock: since this state is shared across plugin reloads (#262), a successor's
