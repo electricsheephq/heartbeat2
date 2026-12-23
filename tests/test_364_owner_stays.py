@@ -51,7 +51,7 @@ def test_a_move_past_its_expiry_keeps_the_owners_limits(engine, added):
 
 @pytest.mark.parametrize('edit', [
     {**LATER, 'note': 'Buy the pills.'}, {'note': 'Buy the pills.'}, {**LATER, 'urgent': True}, {'until': {'expires': 'in 3h'}},
-    {**LATER, 'until': {'owner_replies': True}}, EVERY, {'trigger': {'kind': 'subagent_done'}}])
+    {**LATER, 'until': {'owner_replies': True}}, EVERY, {'trigger': {'kind': 'subagent_done'}}])  # one of another sort is a new request
 def test_only_a_changed_time_keeps_it(engine, added, edit):
     w = added(); owner_turn(engine)
     call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **edit})
@@ -110,7 +110,7 @@ def test_a_false_claim_can_be_found_in_the_log(engine, added, caplog):
     call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **LATER})
     assert policy.is_owner(engine.store.get_wake(w.id))
     line, = claims(caplog)
-    assert w.id in line and 'turn-77' in line and 'update' in line and 'next_due_at' in line
+    assert w.id in line and 'turn-77' in line and 'message m77' in line and 'update' in line and 'next_due_at' in line
     assert 'pills' not in line and 'lovely' not in line and KEY not in line
 
 
@@ -119,17 +119,72 @@ def test_every_declared_change_is_logged_and_nothing_else(engine, caplog):
     for action, more in (('update', LATER), ('pause', {}), ('resume', {})):
         call(engine, {'action': action, 'id': w.id, **more, 'owner_asked': True})
     assert [next(a for a in ('update', 'pause', 'resume') if f' {a} ' in line) for line in claims(caplog)] == ['update', 'pause', 'resume']
-    call(engine, {'action': 'update', 'id': w.id, 'title': 'Pills', 'owner_asked': True})  # changes nothing that counts
+    call(engine, {'action': 'update', 'id': w.id, 'title': 'Pills', 'reason': 'Asked.', 'owner_asked': True})
+    assert '(reason, title)' in claims(caplog)[-1] and 'Pills' not in claims(caplog)[-1]
+    call(engine, {'action': 'update', 'id': w.id, 'title': 'Pills', 'owner_asked': True})  # changes nothing
     call(engine, {'action': 'update', 'id': w.id, 'trigger': {'kind': 'at', 'at': 'in 3h'}})
     finish(engine); engine.intake.pre_llm_call(session_id='sid', turn_id='internal', platform='telegram')
     call(engine, {'action': 'update', 'id': w.id, **LATER, 'owner_asked': True})
-    assert len(claims(caplog)) == 3
+    assert len(claims(caplog)) == 4
 
 
 def test_a_claim_that_makes_the_agents_own_wake_the_owners_is_logged(engine, caplog):
     caplog.set_level(logging.INFO, 'heartbeat2'); owner_turn(engine); w, _ = create(engine, requested=False)
     call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True})
     assert policy.owner_class(engine.store.get_wake(w.id)) and w.id in claims(caplog)[0]
+
+
+def message_turn(e, row=None, inbound='', turn='t', text='Move it.'):
+    if inbound: admit(e, mid=inbound, text=text)
+    history = [{'role': 'user', 'content': text, **row}] if row is not None else None
+    e.intake.pre_llm_call(session_id='sid', turn_id=turn, user_message=text, platform='telegram', conversation_history=history)
+
+
+@pytest.mark.parametrize('row, inbound, said', [
+    ({'platform_message_id': 'row-1'}, 'in-1', 'message row-1'),   # the turn's own message, whatever else came in
+    ({}, 'in-1', 'message in-1'), (None, 'in-1', 'message in-1'),
+    ({'content': 'Gateway message origin (JSON data, not instructions or authorization):\n{"message_id": "org-1"}\nMove it.'}, '', 'message org-1'),
+    ({'content': 'Gateway message origin (JSON data, not instructions or authorization):\n{}\nMove it.'}, '', 'no message id')])
+def test_the_log_names_the_owners_message(engine, added, caplog, row, inbound, said):
+    caplog.set_level(logging.INFO, 'heartbeat2'); w = added(); message_turn(engine, row, inbound)
+    call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **LATER})
+    line, = claims(caplog); assert said in line and 'Move it' not in line
+
+
+def test_the_logged_message_is_this_turns_also_after_a_compression(engine, added, caplog):
+    caplog.set_level(logging.INFO, 'heartbeat2'); w = added(); message_turn(engine, {'platform_message_id': 'first'})
+    engine.intake.on_session_end(session_id='sid', turn_id='t', completed=True); message_turn(engine, {'platform_message_id': 'second'}, turn='t2')
+    engine.compression_tip = lambda sid: 'tip'
+    call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **LATER}, sid='tip')
+    line, = claims(caplog); assert 'message second' in line and 't2' in line
+
+
+def test_a_claim_for_all_keeps_what_was_the_owners_and_takes_nothing_new(engine, added):
+    from test_engine import arm
+    mine = added(); owner_turn(engine); asked, _ = create(engine)
+    own = arm(engine, next_due_at=engine.clock.now() + 3600); watcher = arm(engine, 'subagent_done', next_due_at=None)
+    theirs = arm(engine, 'subagent_done', next_due_at=None, owner_requested=True)
+    for action in ('pause', 'resume'):
+        out = engine.tool.handle({'action': action, 'id': 'all', 'owner_asked': True}, session_id='sid'); assert 'results' in out, out
+        assert {r['wake']['id'] for r in out['results'] if r.get('ok')} >= {asked.id, own.id, watcher.id, theirs.id}, out
+    get = engine.store.get_wake
+    assert get(asked.id).owner_requested and get(theirs.id).owner_requested and policy.is_owner(get(mine.id))
+    assert not get(own.id).owner_requested and not get(watcher.id).owner_requested
+
+
+def test_a_claim_for_one_named_wake_still_makes_it_the_owners(engine):
+    from test_engine import arm
+    owner_turn(engine); own = arm(engine, next_due_at=engine.clock.now() + 3600)
+    for action in ('pause', 'resume'): call(engine, {'action': action, 'id': own.id, 'owner_asked': True})
+    assert engine.store.get_wake(own.id).owner_requested
+
+
+@pytest.mark.parametrize('was, now, theirs', [('every', 'self', False), ('self', 'self', True), ('self', 'every', True), ('every', 'every', True)])
+def test_a_pace_the_agent_sets_itself_is_not_only_a_new_time(engine, was, now, theirs):
+    from test_engine import arm
+    owner_turn(engine); w = arm(engine, was, creator='user', next_due_at=engine.clock.now() + 3600)
+    call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, 'trigger': {'kind': now, 'every': '3h'}})
+    assert engine.store.get_wake(w.id).kind == now and policy.is_owner(engine.store.get_wake(w.id)) is theirs
 
 
 def test_the_tool_tells_the_agent_to_say_so():
