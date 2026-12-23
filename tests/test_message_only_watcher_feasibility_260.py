@@ -38,8 +38,9 @@ def test_agent_watcher_is_accepted_and_runs_silently_at_its_deadline(engine):
 
 @pytest.mark.parametrize('trigger,label', [({'kind':'at', 'at':'in 1h'}, 'due'), (WATCH, 'deadline')])
 def test_owner_wakes_still_refuse_expiry_inside_quiet_hours(engine, trigger, label):
-    night(engine, 22)
-    wake = Wake(KEY, 'Check the report.', trigger['kind'], creator='user')
+    now = night(engine, 22)
+    # Asked for before quiet hours began: one asked for during them comes on time (#418).
+    wake = Wake(KEY, 'Check the report.', trigger['kind'], creator='user', created_at=now-3600)
     with pytest.raises(Infeasible, match=f'{label} after expiry'):
         engine.tool.prepare(wake, {'trigger':trigger, 'until':EXPIRY})
 

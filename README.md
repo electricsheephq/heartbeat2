@@ -28,7 +28,7 @@ It needs Hermes ≥ 0.21.6 with a messaging gateway (Telegram, Discord, Slack, W
          allow_gateway_injection: true
    ```
 2. **Ask for something soon.** In the same DM, write: "Remind me in 5 minutes to stretch." The agent arms a one-time reminder and replies with a one-line receipt saying when it will really fire.
-3. **It writes first.** Five minutes later the reminder arrives in that chat, from the agent, with no message from you in between. `/pulse list` and `/pulse why <id>` show what happened. During quiet hours (22:00–08:00 by default) a reminder waits until they end.
+3. **It writes first.** Five minutes later the reminder arrives in that chat, from the agent, with no message from you in between. `/pulse list` and `/pulse why <id>` show what happened. During quiet hours (22:00–08:00 by default) a reminder waits until they end, unless you asked for it during those same quiet hours: "remind me in 20 minutes" at 23:00 comes at 23:20.
 
 Next, hand it a role and watch its desk ([Your first role](#your-first-role)), or have it watch something without a timer ([What it feels like](#what-it-feels-like)).
 
@@ -266,7 +266,7 @@ These live under `plugins.entries.heartbeat2.settings` and appear in **Settings 
 | Closed-window notifier | `notify_via` | (blank) | Owner-only `<plugin>:<target>`, for example `birdie:assistant`. [Notice setup and limits](#closed-window-notices). |
 | Voice bridge plugin | `voice_bridge` | (blank) | Trusted bridge plugin id, optionally `category/name`. Blank means no bridge; changes take effect at the next gateway restart. See the [registration contract](docs/voice-bridge.md). |
 | Time zone | `timezone` | (blank) | IANA name such as Europe/Paris. Blank uses the profile's time zone. `/pulse status` shows the zone in use and where it comes from, and says when this setting pins a different zone from Hermes'. When the zone changes, cron and `every … at` wakes move to their local time in the new zone. |
-| Quiet hours | `quiet_hours` | `22:00-08:00` | HH:MM-HH:MM, may cross midnight; blank for none. Due one-shots wait until the end. Your agent's own recurring work and roles keep running inside them, silently: their messages are held. `/pulse status` and the agent's desk show the range and whether it is the default. |
+| Quiet hours | `quiet_hours` | `22:00-08:00` | HH:MM-HH:MM, may cross midnight; blank for none. Due one-shots wait until the end, except a one-time reminder you ask for during quiet hours that is due before they end: it comes on time. (`/pulse quiet for 3h` still holds it until those 3 hours are over.) Your agent's own recurring work and roles keep running inside them, silently: their messages are held. `/pulse status` and the agent's desk show the range and whether it is the default. |
 | Urgent wakes ignore quiet hours | `quiet_hours_urgent` | off | Let wakes marked urgent through quiet hours. |
 | Wake turns per day | `max_model_wakes_per_day` | 24 | Per chat, local day. Each wake turn is a full model turn. |
 | Wake messages per day | `max_messages_per_day` | 6 | Per chat, local day. |

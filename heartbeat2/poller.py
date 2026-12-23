@@ -845,8 +845,8 @@ class Poller:
         """
         if (self.store.backend or o.state!='claimed' or o.force_silent
                 or self.store.get_meta(LONG_WAIT_PREFIX+o.id)!=str(o.claimed_at)): return False
-        from .commands import quiet_until
-        if quiet_until(self,w.session_key,urgent=w.urgent,now=now) is None: return False
+        from .commands import wake_quiet_until
+        if wake_quiet_until(self,w,self.due_at(w,o),now=now) is None: return False
         if holds_messages(w):
             self.store.update_occurrence(o.wake_id,o.dedupe_key,'claimed',attempt=o.attempt,force_silent=True,
                                          held_reason='message_held:quiet_hours')
@@ -1259,6 +1259,14 @@ class Poller:
         if due is None: return False
         bounds=[w.created_at+self.policy.max_life_s(w),w.created_at+self.policy.due_bound_s(w)]+([w.expires_at] if w.expires_at is not None else [])
         return due<=min(bounds)
+
+    def due_at(self,w,o=None):
+        """When a wake is due. A queued turn carries that time in its key: the wake itself then has no next time."""
+        if o is None:
+            if w.next_due_at is not None: return w.next_due_at
+            o=next((x for x in reversed(self.store.list_occurrences(w.id)) if x.state in {'pending','claimed','started'}),None)
+        try: return float(o.dedupe_key[2:]) if o is not None and o.dedupe_key.startswith('t:') else self.clock.now()
+        except ValueError: return self.clock.now()
 
     def _time(self,w):
         s,now=self.store,self.clock.now()
@@ -1739,8 +1747,8 @@ class Poller:
         # Message gates silence agent recurring work and watchers; spend and dispatch gates
         # still apply. Other wakes retain the existing hold/drop ordering.
         message_held=self.message_hold_reason(w,s)
-        from .commands import quiet_until
-        quiet=quiet_until(self,s.session_key,urgent=w.urgent)
+        from .commands import wake_quiet_until
+        quiet=wake_quiet_until(self,w,self.due_at(w,o))
         if quiet is not None and not message_held:
             return 'quiet_hours',w.kind not in RECURRING_KINDS,quiet if math.isfinite(quiet) else None
         mute=self.policy.unanswered_gate(w,s.unanswered_count)
@@ -2207,9 +2215,9 @@ class Poller:
 
     def comes_back(self,w,seconds):
         """When a wake put off by this long really runs, and whether quiet hours are what holds it. None: it would be too late by then."""
-        from .commands import QUIET_ALL_DAY, quiet_until
+        from .commands import QUIET_ALL_DAY, wake_quiet_until
         due=self.clock.now()+max(seconds,self.policy.wake_spacing_minutes*60)
-        release=quiet_until(self,w.session_key,urgent=w.urgent,now=due)
+        release=wake_quiet_until(self,w,due,now=due)
         quiet=bool(release) and (release==QUIET_ALL_DAY or release>due)
         due=None if quiet and release==QUIET_ALL_DAY else release if quiet else due
         end=min(w.created_at+self.policy.due_bound_s(w)+1,w.expires_at if w.expires_at is not None else math.inf)
