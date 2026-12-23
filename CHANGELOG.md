@@ -2,7 +2,22 @@
 
 ## Unreleased
 
+- **A reminder can wait for a better moment.** When a wake lands in a live conversation, the agent now first decides whether it has to be said at this moment. If not, it can put a one-time wake off with `respond` (`notify=false`, `next_check`): the same wake comes back 5 minutes to 24 hours later, up to six times, and still counts as the owner's. If quiet hours would hold it longer, or it can't be put off any more, the agent is told so and can still say it in the same turn. Ending an owner's reminder without a word is pointed out too. (#408)
+- **A reminder moved at the last moment isn't lost.** When the agent gave a one-time wake a new time from that wake's own turn, or while it was queued behind another message, the tool said armed but the wake ended with the turn. Now it comes at the new time, and a queued one isn't also sent at the old time. (#408)
+- **A reminder whose turn ends without an answer comes back.** If the agent never got to call `respond`, for example because another plugin blocked the `pulse` tool, a one-time wake used to end silently as done. In messaging chats, one the owner asked for now comes back after 10 minutes, up to three times, with a note to check what is already done, and then leaves the agent a notice. (#408)
+- **An earlier `next_check` on an `every` wake says it is ignored.** Before, the tool answered ok and nothing changed. (#407)
 - **`/pulse` works while the agent is busy.** On Hermes 1.0.2 and later, a `/pulse` command sent during a turn runs at once and doesn't interrupt it; `cancel`, `pause` or `off` silences a wake that is running. Before, `/pulse cancel` or `/pulse off` could be dropped or read by the model as text, and the wake still ran.
+
+## 0.6.9 — 2026-12-24
+
+- **Only the process that runs the scheduler reports or restarts a stall.** A process that no longer serves the profile, or that waits for another process's scheduler lock, looked stalled after 3 minutes. It could restart its idle scheduler and tell the owner about a stall that wasn't there. Now it does neither; a scheduler stuck in its own process still shows as stalled. The restart also runs after the hook's database transaction instead of inside it, and two turns at once can't both restart. (PR #402)
+- **A silent wake stays silent when a planned stop interrupts its model call on Hermes 0.21.** Hermes writes a failed-turn notice after the wake's prompt and then resumes the chat. HeartBeat didn't recognise the resumed turn as the wake's, so its reply was shown and the extra model call went uncounted. It now does, if the stored prompt is exactly the one it sent; for that it keeps a SHA-256 of each gateway wake's prompt, not the text. Hermes 0.23.1 and later don't replay the turn. (PR #398)
+- Known limits:
+  - On Hermes 0.21, the resumed reply still shows when the wake was stopped after a tool call (#399), stopped twice (#400), or stopped while its reply was streaming (#401), and in shared threads, forum topics and groups (#403).
+  - On Desktop and the TUI, a replacement scheduler can hide that its predecessor is stuck (#388).
+  - The limits listed for 0.6.8 under #383, #390, #391, #392 and #395 still apply.
+- CI now also loads the plugin and runs the gateway E2E suite against Hermes v1.0.8. (PR #404)
+- Rolling back to 0.6.8 needs no database step.
 
 ## 0.6.8 — 2026-12-23
 

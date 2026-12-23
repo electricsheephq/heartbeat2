@@ -9,7 +9,7 @@ import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
 from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, holds_messages, cap_counts, is_keep_warm, agreed_watcher
-from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires
+from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
 
@@ -58,7 +58,7 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), '
                'tuck (text), withdraw (id), list (optional before), or import (path, split, optional state). '
                'During a wake turn, use respond to set '
-               'outcome and notify, optionally scratch/next_check; outcome=progress with notify=false and a summary is real work, never counted as idle. Bounds and clamps are reported. Never type silence markers. '
+               'outcome and notify, optionally scratch/next_check; outcome=progress with notify=false and a summary is real work, never counted as idle. On a one-time wake, notify=false with next_check puts it off: the same wake comes back then. Bounds and clamps are reported. Never type silence markers. '
                'Results include a `cache` line; pick intervals the line marks warm. '
                'Results include a receipt line; tell the owner what it says, not a promise of your own. '
                'If a result is proposed (armed=false and its receipt names a /pulse ok command), nothing is set yet: say so first and ask the owner to send that command; never call it set, done or scheduled. '
@@ -629,8 +629,11 @@ class Tool:
                         self.clear_orphan(w)
                         if late_due is not None: self.queue_late(w,late_due)
                     updated=e.store.get_wake(w.id)
-                    if action=='update' and (w.kind!=updated.kind or w.trigger_json!=updated.trigger_json):
+                    if action=='update' and (w.kind!=updated.kind or w.trigger_json!=updated.trigger_json or w.next_due_at!=updated.next_due_at):
                         e.recheck_pending(w,updated)
+                        if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
+                            for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
+                                if own.state=='started' and own.next_check_s and e.moved(updated,own): e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])
@@ -1026,6 +1029,7 @@ class Tool:
         if o.outcome is None and w.status in {'paused','cancelled'} and w.status_reason not in {'agent','agent_timed'}:
             changes['force_silent']=True
         clamps={}
+        if w.kind=='at': changes['next_check_s']=None  # A second respond replaces the first, a put-off included.
         scratch=args.get('scratch')
         if scratch is not None:
             if not isinstance(scratch,str): raise ValueError('scratch must be text')
@@ -1033,7 +1037,11 @@ class Tool:
             scratch=scratch[:4000]
         if 'next_check' in args:
             w=e.store.get_wake(o.wake_id)
-            if w.kind not in RECURRING_KINDS:
+            if w.kind == 'at':
+                again,note=e.later(w,o,args)
+                if note: clamps['next_check']=note
+                changes['next_check_s']=again
+            elif w.kind not in RECURRING_KINDS:
                 clamps['next_check']='next_check ignored: not recurring'
             elif w.kind == 'cron':
                 # The governor schedules cron from its expression; accepting a pace here would be a silent no-op.
@@ -1046,7 +1054,21 @@ class Tool:
                 bounded=interval(w,bounded,e.timing(w)['cache_ttl'],e.timing(w)['minimum_s'])
                 changes['next_check_s']=bounded
                 if requested!=bounded: clamps['next_check']=f'{requested} → {bounded} (pacing)'
+                if w.kind=='every' and requested<(w.base_interval_s or 0):
+                    # The governor never runs an `every` wake sooner than its own interval (#407).
+                    clamps['next_check']='next_check ignored: this wake runs at its own interval or later; update the trigger to change it'
         if not e.store.update_occurrence(o.wake_id,o.dedupe_key,'started',attempt=o.attempt,**changes):
             return dict(NOT_IN_FLIGHT)
         if scratch is not None: flight.scratch=scratch
-        return {'ok':True,'clamped':clamps}
+        result={'ok':True,'clamped':clamps}
+        if w.kind=='at' and changes['next_check_s']:
+            due,quiet=e.comes_back(w,changes['next_check_s'])
+            e.store.set_meta('back_at:'+o.id,str(due))  # What the agent is told is what happens, however long the turn still runs.
+            back=f"{datetime.fromtimestamp(due,zone(e.policy.resolved_timezone())):%a %H:%M}"
+            result['later']=(f'Put off, but quiet hours hold it until {back}. If that is too late, respond again with notify=true and say it now.' if quiet else
+                             f'Put off: this same wake comes back about {back}. Nothing is sent now.')
+            if w.cancel_on_reply: result['later']+=' It is cancelled if the owner writes first, as it was set up.'
+        elif w.kind=='at' and not e.moved(w,o) and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
+            result['ends']=('This ends the reminder: it does not come back and the owner has not been told. '
+                            'Respond again with '+('next_check to put it off, or ' if e.put_offs_left(w) else '')+'notify=true to say it now.')
+        return result

@@ -356,7 +356,7 @@ def test_I16_dispatch_gate_matrix(engine):
     e.tick()  # acquire and reconcile before seeding the matrix
     cases = [ ('wake_inactive', {'status':'paused'}, {}, {}),
               ('expired', {'expires_at':e.clock.now()-1}, {}, {}),
-              ('max_fires', {'max_fires':1,'fires':1}, {}, {}),
+              ('max_fires', {'kind':'every','next_due_at':e.clock.now()+3600,'max_fires':1,'fires':1}, {}, {}),
               ('cancel_on_reply', {'cancel_on_reply':True}, {'last_human_at':e.clock.now()+1}, {}),
               ('session_off', {}, {'enabled':False}, {}),
               ('session_paused', {}, {'paused_until':e.clock.now()+60}, {}),
