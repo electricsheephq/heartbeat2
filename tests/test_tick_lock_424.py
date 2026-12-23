@@ -167,3 +167,11 @@ def test_old_results_already_counted_are_not_read_again(engine):
         s.connection.execute("UPDATE occurrences SET state='done',delivered=?,ended_at=? WHERE dedupe_key=?", (n != 4, now - 100 * n, f't:{n}'))
     s.set_meta(f'ignored:{w.id}/t:2', '1'); s.set_meta(f'engaged:{w.id}/t:3', '')
     assert [o.dedupe_key for o in s.list_occurrences(state='done', unanswered_for=99)] == ['t:1', 't:3']
+
+
+def test_a_wake_that_changed_its_kind_after_it_was_listed_is_left_alone(engine):
+    """A silence wake turned into a one-time one between the list and its step must not get the silence turn as well."""
+    w = arm(engine, 'owner_silent', trigger_json={'after': 7200}); listed = engine.store.get_wake(w.id); ran = []
+    engine.step_wakes([listed], ran.append); assert len(ran) == 1
+    engine.store.cas_wake(w.id, 'active', kind='at', next_due_at=engine.clock.now() + 600)
+    engine.step_wakes([listed], ran.append); assert len(ran) == 1

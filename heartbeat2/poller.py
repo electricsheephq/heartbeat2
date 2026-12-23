@@ -653,7 +653,7 @@ class Poller:
     def step_wakes(self,wakes,fn):
         def fresh(listed):
             w=self.store.get_wake(listed.id)
-            if w is not None and w.status==listed.status: fn(w)
+            if w is not None and (w.status,w.kind)==(listed.status,listed.kind): fn(w)
         for listed in wakes: self.step(lambda: fresh(listed))
 
     def tick(self):

@@ -55,6 +55,7 @@ class Turn:
         self.answer, self.trying, self.put_off, self.summary, self.ends, self.folded = None, None, None, '', 0.0, False
         self.began, self.ended, self.since = 0.0, float('inf'), 0.0  # wall time, and seconds passed
         self.paused = False   # its own reminder was paused in it
+        self.stale = False   # /new came while it ran: Hermes throws its reply away
         self.outran = self.slow = self.known = False  # known: its start hook has come back
         self.waiting = False  # for the first answer of the model
         self.worked = False   # it may have begun its work
@@ -272,6 +273,7 @@ class World:
 
     def begin(self, chat, item):
         process = item['process'] or self.front
+        chat.sid = self.tip(chat.sid)  # A turn that was cut off after it compacted left the chat on the old id.
         text, reminder, script = item['text'], None, item.get('script') or {}
         wake = item.get('wake', False)
         if wake:
@@ -343,6 +345,7 @@ class World:
                 text = f'Reply of {turn.id}.'
                 out = engine.intake.transform_llm_output(response_text=text, session_id=turn.sid, turn_id=turn.id, platform='telegram')
                 posted = (text if out is None else out) != '[SILENT]'
+                posted = posted and not turn.stale
                 if posted and script.get('refused'): posted = self.refuse(chat, turn)
                 elif posted: chat.log.append((self.now, turn.id))
                 self.log('end', turn=turn.id, posted=posted, ref=reminder.ref if reminder else '')
@@ -363,7 +366,9 @@ class World:
         chat.deaf = (turn.process, LOCKED) if self.locked_out else chat.deaf if turn.unseen else None  # The end of a turn it does not know tells it nothing.
         if reminder and chat.deaf: turn.due.deaf = chat.deaf[1]
         if turn.wake and turn.unseen or chat.claimed > turn.since: chat.claimed = self.clock.passed + 700
-        if chat.turn is turn: chat.turn = None
+        if chat.turn is turn:
+            chat.turn = None
+            if not turn.stale and end not in ('stop', 'restart'): chat.sid = turn.sid
         self.soon()
 
     def refuse(self, chat, turn):
@@ -380,9 +385,11 @@ class World:
         return False
 
     def compact(self, chat):
-        old, chat.sid = chat.sid, f'{chat.sid}+'
-        if chat.turn: chat.turn.sid = chat.sid
-        self.tips[old] = chat.sid
+        """In a turn the new id is the turn's own at first; the chat gets it when the turn has ended."""
+        old = chat.turn.sid if chat.turn else chat.sid
+        self.tips[old] = f'{old}+'
+        if chat.turn: chat.turn.sid = self.tips[old]
+        else: chat.sid = self.tips[old]
 
     # The agent's tool
     def ask(self, chat, turn, ask, steered=False):
@@ -470,7 +477,7 @@ class World:
         else:
             if word == 'resume': self.back(chat, self.listed(chat))
             for x in [r] if r else () if rest == 'orphaned' else self.of(chat):
-                if x.stopped or x.due.closed: continue
+                if x.stopped or x.due.closed and not (x.due.closed == 'cut off' and f'{x.wid} cancelled' in out): continue  # They may still cancel what a lock kept from ending.
                 if word == 'cancel': self.oracle.stop(x, 'cancel')
                 elif word == 'pause': x.due.soft = x.due.soft or x.due.retry; x.paused, x.pause_end = True, now + float(rest.split(' for ')[1][:-1]) if ' for ' in rest else None
                 elif word == 'resume' and f'{x.wid}: skipped (this chat is off' not in out: x.paused, x.pause_end, x.due.freed = False, None, None
@@ -575,6 +582,7 @@ class World:
         if self.down: return
         self.do_stop(chat.name)
         if self.down: return  # It died as the turn stopped.
+        if chat.turn: chat.turn.stale = True
         old, chat.sid = chat.sid, f'{chat.name}-{len(self.trace)}'
         self.asking = (chat, 'new', None, None)
         with self.inside(self.front, chat) as engine: engine.intake.on_session_reset(old_session_id=old, new_session_id=chat.sid)

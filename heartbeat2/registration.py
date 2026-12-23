@@ -7,6 +7,7 @@ at boot) opens nothing, holds no lock and delivers nothing for it.
 """
 from contextlib import contextmanager
 from pathlib import Path
+import inspect
 import logging
 import json
 import threading
@@ -405,7 +406,11 @@ class Runtime:
                         continue
                     runner.tick()
                     if runner.store.backend and runner._lock_file is not None: self._reconciled.add(True)
-                    self._last_tick_monotonic=self.clock.monotonic()
+                    # An app backend also ticks without the lock. If a replaced poller of this process holds it, that one
+                    # is stuck: the scheduler isn't running, so this pass must not hide the stall (#388). A backend's
+                    # epoch doesn't carry this process's nonce, so the lock record alone decides, without a database read.
+                    if runner._lock_file is not None or runner._lock_path() not in serving.held_locks():
+                        self._last_tick_monotonic=self.clock.monotonic()
                     self._last_bootstrap_error=''
                     next_tick=self.clock.monotonic()+self.tick_interval
         except Exception as exc:
@@ -455,8 +460,11 @@ def _register_surfaces(ctx,runtime):
         ctx.register_hook(name,callback)
     def command(args, *, source=None):
         return runtime.command(args,source=source) if runtime else 'Error: no profile runtime.'
+    # Hermes 1.0.2 and later run it while a turn runs, if asked. Older ones don't know the keyword.
+    try: mid_turn={'busy_policy':'dispatch'} if 'busy_policy' in inspect.signature(ctx.register_command).parameters else {}
+    except (TypeError,ValueError): mid_turn={}
     ctx.register_command(name='pulse',handler=command,
-                         description='HeartBeat 2.0 wakes and watchers',args_hint='<action>')
+                         description='HeartBeat 2.0 wakes and watchers',args_hint='<action>',**mid_turn)
     skill=getattr(ctx,'register_skill',None)
     if skill:
         skill('heartbeat2-usage',Path(__file__).resolve().parents[1]/'skills/heartbeat2-usage/SKILL.md',
