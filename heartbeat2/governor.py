@@ -205,7 +205,8 @@ def pause_rule(engine,w,*,ignore_idle=False):
             'ratio' if len(history)>=12 and sum(value(engine,o) for o in history)/len(history)<.1 else None)
 
 
-def finish(engine,wake,occurrence):
+def finish(engine,wake,occurrence,*,owner_replied=False):
+    """owner_replied: the owner's own message was folded into the turn, so its reply went out."""
     s=engine.store
     with s.atomic():
         if s.get_meta('governed:'+occurrence.id): return
@@ -229,6 +230,17 @@ def finish(engine,wake,occurrence):
         engine.ledger(w,noops=1-useful,valuable=useful,delivered=int(occurrence.delivered),
                       **engine.usage_counts(occurrence))
         w=s.get_wake(w.id)
+        if w.kind=='at' and w.status in {'active','paused'}:
+            # A one-time wake given a new time during this turn comes back: moved with `update`, or put off from its own silent turn.
+            # So does the owner's own one whose turn ended with no answer at all: another plugin can block `pulse`.
+            # A cancelled wake stays ended.
+            silent=not occurrence.delivered and not occurrence.notify and occurrence.outcome!='done'
+            back=w.next_due_at if engine.moved(w,occurrence) else engine.put_off_until(w,occurrence) if occurrence.next_check_s and silent else None
+            if (back is None and occurrence.outcome=='unreported' and not occurrence.delivered and not owner_replied
+                    and engine.retry_unanswered(w)): return
+            if back is not None:
+                s.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=back)
+                return
         if engine.end_max_fires(w): return
         apply(engine,w,next_check=occurrence.next_check_s,fire=occurrence)
         history=[o for o in s.list_occurrences(w.id) if o.state=='done']

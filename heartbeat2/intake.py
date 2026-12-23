@@ -956,6 +956,8 @@ class Intake:
                 if w.cancel_on_reply and session.last_human_at is not None and o.claimed_at is not None and session.last_human_at>o.claimed_at:
                     invalid=True
                 if not invalid and e.quiet_began_while_queued(w,o,now): invalid=True
+                # Moved while this turn was queued: it comes at its new time instead (#408).
+                if w.kind=='at' and o.state=='claimed' and s.get_meta('supersede_on_refund:'+o.id): invalid=True
                 # A report-back relays watcher results, which come from outside text, so it is fenced like the watcher turns
                 # that wrote them; role and own-time turns only get reports without outside text (#137).
                 untrusted=reads_outside_text(o,store=s) or bool(w.trigger_json.get('report_back'))
@@ -1360,7 +1362,8 @@ class Intake:
                      o.force_silent or not o.notify) or (
                 o.outcome is None and response_text.strip().casefold() in BARE_SILENCE)
             # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
-            if o.notify and o.summary.strip() and o.summary_hash and not s.get_wake(o.wake_id).trigger_json.get('report_back'):
+            # A one-time wake speaks twice only if it was moved, so the second time is wanted (#408).
+            if o.notify and o.summary.strip() and o.summary_hash and w.kind!='at' and not w.trigger_json.get('report_back'):
                 silence=silence or any(x.delivered and x.summary.strip() and x.summary_hash==o.summary_hash and x.ended_at is not None and
                     0<=e.clock.now()-x.ended_at<=86400 for x in s.list_occurrences(o.wake_id,state='done'))
             if silence:
@@ -1494,7 +1497,7 @@ class Intake:
             if owner_engaged:
                 done=s.get_occurrence(o.wake_id,o.dedupe_key)
                 governor.engagement(e,done,next_check=done.next_check_s)
-            governor.finish(e,s.get_wake(o.wake_id),s.get_occurrence(o.wake_id,o.dedupe_key))
+            governor.finish(e,s.get_wake(o.wake_id),s.get_occurrence(o.wake_id,o.dedupe_key),owner_replied=f.owner_replied)
             # A report-back lists at most five reports. Once it settled its list, the next one takes the rest; after
             # governor.finish, which ends this one-shot (#137).
             if settled and w.trigger_json.get('report_back') and s.held_reports(key): e.arm_report_back(key)

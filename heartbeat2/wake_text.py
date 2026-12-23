@@ -46,6 +46,42 @@ def quiet_live(wake: Wake) -> bool:
     return bool(wake.role or wake.trigger_json.get('own_time')
                 or wake.kind in PROBE_KINDS | EVENT_KINDS and not (owner_class(wake) or agreed_watcher(wake)))
 
+def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int | None, late: bool = False) -> list[str]:
+    """A wake lands while the owner and the agent are talking: first whether it must be said now, then how (#358, #408).
+
+    asked: the owner asked for it. puts_left: how often a one-time wake can still be put off; None for a wake that can't be."""
+    moments = ("That is the right choice when the talk is personal or emotional, when they are in a rush, or when they are concentrating or expect "
+               "something else from you, and an hour changes nothing. ")
+    if late:
+        wait = "- It is already late: don't let it wait any longer."
+    elif puts_left:
+        wait = ("- Otherwise let it wait and send nothing, not even a question about when. " + moments +
+                'To let it wait, end the turn with outcome="progress", notify=false and next_check: this same wake then comes back by itself. '
+                'Work out the time from when they need it, and leave them room to act: 10m to 20m if they asked for it at this time, are waiting for '
+                'the result or need it within the hour; a few hours only if any time today will do. If no later time would still be of use, say it '
+                'now. Keep what you found in scratch.')
+    elif puts_left == 0:
+        wait = "- You can't put this off: say it now in one line, or end it (outcome=\"done\", notify=false) if it no longer matters."
+    elif asked:
+        wait = "- They asked to be told and this wake can't be put off: if there is something to tell, say it now in one short line, kindly placed."
+    else:
+        wait = ("- Otherwise let it wait and send nothing, not even a question about when. " + moments +
+                'To let it wait, end the turn with notify=false and arm a one-time "at" wake for a better moment, early enough to still be of use, '
+                'with what to tell them in its note, in your own words. If it is refused or only proposed, say it now.')
+    return [
+        f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). "
+        "If there is work in it, do it now, quietly. Then decide as a considerate friend would: does this have to be said at this moment?",
+        '- Say it now if it is urgent, if they are waiting for it, if waiting would make it late or useless, if it belongs to what you are talking about, '
+        "or if the talk is light and easy. One or two short lines, the point first, in the tone of the talk. Then stop: don't repeat or re-ask what you said before.",
+        wait,
+        # The record of who asked can be missing (a recurring wake, or one the agent moved), so the note decides.
+        *([] if asked else ['- If your note says they asked for this, ' +
+                            ("say it now in one short line. If it is your own follow-up, end it when in doubt." if puts_left == 0 else
+                             ("don't drop it" if puts_left else 'say it now in one short line') +
+                             '. If it is your own follow-up, let it wait when in doubt, and drop it if it no longer matters.')]),
+        'Then ' + respond]
+
+
 def _age(seconds: float, *, minute_suffix: str = 'm') -> str:
     minutes = max(0, int(seconds // 60))
     days, minutes = divmod(minutes, 1440)
@@ -87,7 +123,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                 held_by: str = "", message_held: str = "", cache_line: str = "", marker_tag: str | None = None,
                 desk: str = "", handoffs: str = "", held_reports: str = "", late_window_s: float | None = None,
                 downtime_s: float | None = None, stop_hint: str = 'once', stop_hint_shown: bool | None = None,
-                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False) -> str:
+                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, puts_left: int | None = None) -> str:
     now = clock.now()
     local = datetime.fromtimestamp(now, zone(timezone))
     label = ("role" if wake.role else "check-in" if wake.kind == "owner_silent"
@@ -101,18 +137,23 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         late_age = 'less than 1 min' if late_by_s < 60 else _age(late_by_s, minute_suffix=' min' if backend_reinject else 'm')
         why += f" (late by {late_age}" + (" after restart" if after_restart else "") + ")"
     owner_clause = f" · owner last wrote {owner_age} ago" if session.last_human_at is not None else ""
-    fire_limit = 1 if wake.kind == "at" else wake.max_fires if wake.max_fires is not None else "∞"
+    # A one-time wake fires again only after a put-off, a turn without an answer or a move, so its number is its own limit.
+    fire = (max(put_off + unanswered, wake.fires) if wake.kind == "at" else wake.fires) + 1
+    fire_limit = fire if wake.kind == "at" else wake.max_fires if wake.max_fires is not None else "∞"
     tz_name = getattr(local.tzinfo, "key", None) or local.tzname()
     tag = f" n:{marker_tag}" if marker_tag is not None else ""
     title = f" · {escape_text(wake.title)}" if wake.title.strip() else ""
     lines = [
         f"⟦pulse o:{occurrence.id} a:{occurrence.attempt}{tag}⟧ [HeartBeat 2.0 · {label} {wake.id}{title} · armed by {owner} {_age(now - wake.created_at)} ago]",
-        f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {wake.fires + 1} of {fire_limit}",
+        f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {fire} of {fire_limit}"
+        + (f" · you put it off {put_off}×" if put_off else ""),
+        *([f"An earlier turn of this wake ended without an answer ({unanswered}×), and its final reply was not sent. Check what is already done, and don't do it twice."] if unanswered else []),
         f"Why: {escape_text(why)}", f"Your note: {escape_text(wake.note)}",
     ]
     # The owner's own one-time reminder after downtime (#230): late, it says so; past the late window it reports the miss.
     # For a backend resend, the wait to start counts like downtime. Other holds keep their own label.
     missed = False
+    say_late = False
     if late_window_s is not None and late_by_s is not None and downtime_s is not None and downtime_s > LATE_NOTE_S:
         due_local = datetime.fromtimestamp(now - late_by_s, zone(timezone))
         if downtime_s > late_window_s:
@@ -120,6 +161,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
             lines.append(f"This reminder was due {due_local:%a %d %b %H:%M} and is {_age(late_by_s)} late, past the "
                          f"{_age(late_window_s)} late window, so it was missed.")
         else:
+            say_late = True
             lines.append(f"This reminder was due {due_local:%a %d %b %H:%M} and is {_age(late_by_s)} late: "
                          "deliver it now and say it is late.")
     if wake.scratch:
@@ -159,17 +201,13 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         contract = ['Contract: this turn is yours to act on. Do the work the note describes, then ' + respond]
     elif quiet_live(wake):
         contract = [f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). Don't take that thread over: "
-                    "do this work quietly (notify=false) unless the owner must hear it now; then say it in one line and carry on "
-                    "with the thread. Then " + respond]
+                    "do this work quietly (notify=false). Speak only if they must hear something now, because an hour would make it late or useless; "
+                    "then say it in one or two short lines. If they should hear it, but not at this moment, stay silent and arm a one-time \"at\" wake "
+                    "with what to tell them, in your own words, early enough to still be of use; if it is refused or only proposed, say it now. "
+                    "Routine results never need a message. Then " + respond]
     else:
-        contract = [f"Contract: the owner is in a live conversation with you (last wrote {owner_age} ago). Don't drop that thread.",
-                    '- If the note is a reminder for the owner or something they asked to be told, tell them in one line in the flow of the conversation '
-                    '("Quick reminder: …"), then carry on where you were.',
-                    ('- If it is work the owner asked for at this time, park the thread in one line (for example "Pausing X for '
-                     'the 08:30 check, back in a moment"), do it, then return to the thread.' if owner_class(wake) else
-                     '- If it is work for you, do it now only if it is urgent. Otherwise say in one line what came up and ask '
-                     'whether to do it after the current task, now, or hand it to a subagent.'),
-                    'Then ' + respond]
+        contract = live_contract(owner_age, respond, asked=owner_class(wake) or agreed_watcher(wake), puts_left=puts_left,
+                                 late=say_late)
     lines += [
         *contract,
         '- outcome: progress when you did something useful, even silently (always include a summary of what you did, written as a plain sentence, since the owner sees role summaries on the desk; silent progress without one counts as idle); no_change when there was nothing to do; done when the work is finished for good; blocked or needs_attention when you need the owner.',

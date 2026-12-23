@@ -36,6 +36,10 @@ RETRY_DELAYS = (30,60,300,900,3600)
 PROBES_PER_TICK = 16
 MAX_PENDING_GATE_EVENTS = 10
 EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
+# How far, and how often, an agent may put a one-time wake off from its own turn.
+LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
+# An owner's one-time wake whose turn never answered comes back this soon, and this often.
+UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
@@ -559,7 +563,9 @@ class Poller:
                            for k in ('path','url','command','pattern','pid','cwd','fire_on'))
         watchers=PROBE_KINDS | EVENT_KINDS
         supersede=(old.kind!=new.kind and (old.kind in watchers or new.kind in watchers)
-                   or old.kind==new.kind and old.kind in PROBE_KINDS and target_changed)
+                   or old.kind==new.kind and old.kind in PROBE_KINDS and target_changed
+                   # A one-time wake with a new time comes then, not also at the old one (#408).
+                   or old.kind==new.kind=='at' and new.next_due_at is not None and new.next_due_at!=old.next_due_at)
         refilter=(old.kind==new.kind and new.kind in EVENT_KINDS
                   and any(old.trigger_json.get(k)!=new.trigger_json.get(k) for k in EVENT_FILTER_FIELDS))
         if new.kind in PROBE_KINDS and (old.kind!=new.kind or target_changed):
@@ -1283,6 +1289,7 @@ class Poller:
                     w=s.get_wake(w.id)
             if w.kind in TIME_KINDS:
                 if w.trigger_json.get('own_time') and s.span_list(wake_id=w.id, open_only=True): return
+                if one_shot(w) and s.list_occurrences(w.id,state='started'): return  # Its own turn may have just moved it (#408).
                 tz=self.policy.resolved_timezone()
                 w=self.follow_zone(w,tz,now)
                 # A report-back is due now by design and waits on holds, so the timer catch-up cutoff never misses it (#137).
@@ -1292,6 +1299,10 @@ class Poller:
                 due=time_due(w,now=now,catch_up_s=10**9 if w.trigger_json.get('report_back') or owner_reminder else self.policy.catch_up_hours*3600,
                              timezone=tz,jitter_unit=self.jitter(),**self.timing(w))
                 if due:
+                    if one_shot(w) and due.state=='pending':
+                        # Moved back to a time it already had: that row is spent, so this one needs its own key (#408).
+                        while (spent:=s.get_occurrence(w.id,due.dedupe_key)) and spent.state!='pending':
+                            due=replace(due,dedupe_key=f't:{float(due.dedupe_key[2:])+.001:.3f}')
                     pending_rows=s.list_occurrences(w.id,state='pending') if w.kind in RECURRING_KINDS and due.state=='pending' else []
                     # Pending rows absorb the tick unless all are unheld manual runs that spent an ack attempt.
                     if all(o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.attempt>=1 and o.held_since is None
@@ -1697,7 +1708,7 @@ class Poller:
         held_paused=o.state=='pending' and w.status=='paused' and (o.held_since is not None or is_watcher(w))
         if w.status!='active' and not held_paused: return 'expired' if w.status=='expired' else 'wake_inactive',False,None
         if w.expires_at is not None and now>=w.expires_at and not self.owner_turn_owed(w,now): return 'expired',False,None
-        if w.max_fires is not None and w.fires>=w.max_fires: return 'max_fires',False,None
+        if w.max_fires is not None and not one_shot(w) and w.fires>=w.max_fires: return 'max_fires',False,None
         if held_paused: return 'held_paused',True,None
         if w.cancel_on_reply and s and s.last_human_at is not None and s.last_human_at>w.created_at: return 'cancel_on_reply',False,None
         if s is None: return 'missing_session',False,None
@@ -2053,6 +2064,7 @@ class Poller:
             matched_at=o.matched_at if o.matched_at is not None else o.created_at
             if late is None and matched_at is not None: late=max(0,self.clock.now()-matched_at)
             if late is not None: downtime=late
+        put_off=self.times_put_off(w)
         return render_wake(w,o,session,clock=self.clock,timezone=self.policy.resolved_timezone(),
              stop_hint=self.policy.stop_hint,stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',
              recent_outcomes=recent,messages_today=self.daily(session.session_key)['delivered']-int(not o.force_silent and o.state in {'claimed','started'}),
@@ -2061,6 +2073,7 @@ class Poller:
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
              backend_reinject=backend_reinject,
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
+             put_off=put_off,unanswered=self.times_unanswered(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
@@ -2070,6 +2083,11 @@ class Poller:
         occurrences=[o for o in self.store.list_occurrences(w.id) if o.state!='superseded']
         if not occurrences or any(o.state in {'pending','claimed','started'} for o in occurrences): return
         o=occurrences[-1]
+        if (o.state=='interrupted' and o.next_check_s and not o.notify and o.error not in {'cancel_on_reply','session_off'}
+                and not (self.store.backend and o.error=='owner_interrupted')):
+            # The agent was told it comes back, and then the turn failed, was stopped or was cut off by a restart (#408).
+            self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=self.put_off_until(w,o))
+            return
         if o.state in {'interrupted','dead','missed'} or o.state=='skipped' and o.error in FINAL_SKIP_REASONS:
             # The owner ended these on purpose (a reply, or /pulse off), so they read as cancelled, not failed.
             if o.error in {'cancel_on_reply','session_off'} or self.store.backend and o.error=='owner_interrupted':
@@ -2152,9 +2170,77 @@ class Poller:
                     floor=max(self.policy.interval_floor(w),w.pacing_min_s or 0),watcher=watcher,
                     pricing=not self.store.connection.in_transaction,first_wake=first)
 
+    def moved(self,w,o):
+        """Whether this one-time wake got a new time since its turn started; the time it already had isn't one."""
+        return w.next_due_at is not None and w.next_due_at>(o.started_at or 0)
+
+    def later(self,w,o,args):
+        """Put a one-time wake off from its own turn: (seconds until it comes back, a note for the agent).
+
+        The same wake fires again, so whoever asked for it still counts; a new wake armed in this turn would lose that.
+        Only a silent turn can put it off, a few times at most, and never past the wake's own expiry."""
+        seconds=parse_duration(args['next_check'])
+        left=self.put_offs_left(w)
+        if left is None: return None,'next_check ignored: this wake cannot be put off'
+        if self.moved(w,o): return None,'next_check ignored: you already gave this wake a new time'
+        if args['outcome']=='done': return None,'next_check ignored: outcome=done ends this wake; use progress or no_change to have it come back'
+        if args['notify']: return None,'next_check ignored: you are telling the owner now; use notify=false to put it off'
+        refused=lambda why:(None,f'NOT put off: {why}. Nothing is scheduled and the owner has not been told. '
+                                 'Respond again: notify=true and say it now, or outcome=done if it no longer matters.')
+        if not left: return refused('it was put off as often as it can be, or it expires first')
+        bounded=min(max(seconds,LATER_MIN_S),self._latest_put_off(w))
+        due,quiet=self.comes_back(w,bounded)
+        if due is None: return refused('quiet hours would hold it until it expires' if quiet else 'it expires before it could come back')
+        return bounded,('' if bounded==seconds else f'{seconds:g} → {bounded:g} (a wake is put off by 5 minutes to 24 hours, before it expires)')
+
+    def _latest_put_off(self,w):
+        end=w.created_at+self.policy.due_bound_s(w)
+        return min(LATER_MAX_S,min(end,w.expires_at if w.expires_at is not None else end)-self.clock.now()-LATER_MIN_S)
+
+    def comes_back(self,w,seconds):
+        """When a wake put off by this long really runs, and whether quiet hours are what holds it. None: it would be too late by then."""
+        from .commands import QUIET_ALL_DAY, quiet_until
+        due=self.clock.now()+max(seconds,self.policy.wake_spacing_minutes*60)
+        release=quiet_until(self,w.session_key,urgent=w.urgent,now=due)
+        quiet=bool(release) and (release==QUIET_ALL_DAY or release>due)
+        due=None if quiet and release==QUIET_ALL_DAY else release if quiet else due
+        end=min(w.created_at+self.policy.due_bound_s(w)+1,w.expires_at if w.expires_at is not None else math.inf)
+        return (None if due is None or due>=end else due),quiet
+
+    def put_off_until(self,w,o):
+        """When a put-off wake is due again: at the time the agent was told, even if the turn or a restart has used it up.
+
+        Then it runs at the next tick; that time was before the expiry, so an owner's own reminder is still owed its turn."""
+        promised=self.store.get_meta('back_at:'+o.id)
+        return float(promised) if promised else self.clock.now()+o.next_check_s
+
+    def put_offs_left(self,w):
+        """How often this wake can still be put off; None for a wake that never can. The wake text and the tool both go by this."""
+        if w.kind!='at' or w.trigger_json.get('builtin') or w.trigger_json.get('report_back'): return None
+        return max(0,LATER_MAX-self.times_put_off(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
+
+    def times_put_off(self,w):
+        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+
+    def times_unanswered(self,w):
+        """Turns of a one-time wake that ended without `respond`."""
+        return sum(o.state=='done' and o.outcome=='unreported' for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+
+    def retry_unanswered(self,w):
+        """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
+
+        The agent's own work isn't repeated: it may be done already. In an app the owner has seen what the turn wrote."""
+        chat=self.store.get_session(w.session_key)
+        if self.store.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS: return False
+        if not owner_class(w) or self.put_offs_left(w) is None: return False
+        if self.times_unanswered(w)<=UNANSWERED_MAX and self._latest_put_off(w)>=LATER_MIN_S:
+            return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
+        self.notice(w.session_key,f'A one-time wake ended without an answer and will not be tried again: "{w.note[:120]}". Tell the owner if it still matters.')
+        return False
+
     def end_max_fires(self,w):
-        """Retire a spent cap once the last running turn has settled."""
-        if w.max_fires is None or w.fires<w.max_fires: return False
+        """Retire a spent cap once the last running turn has settled. A one-time wake ends by itself, so a cap says nothing more."""
+        if w.max_fires is None or one_shot(w) or w.fires<w.max_fires: return False
         if w.status in {'active','paused'} and not any(o.state in {'claimed','started'} for o in self.store.list_occurrences(w.id)):
             if self.store.cas_wake(w.id,w.status,expected_version=w.version,status='done',status_reason='max_fires'):
                 self.cancel_occurrences(w.id,'max_fires')
