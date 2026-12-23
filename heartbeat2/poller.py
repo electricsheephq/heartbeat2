@@ -1732,13 +1732,14 @@ class Poller:
         key,counted=(s.session_key,today),self._owner_reserve
         if counted is None: counted={}  # not in a tick
         if key in counted: return counted[key]
+        from .commands import wake_quiet_until
         for w in self.store.owner_wakes(s.session_key):
             if w.kind not in RECURRING_KINDS: continue
             had+=(self.store.get_ledger(today,w.id) or {}).get('model_turns',0)
             n+=len(self.store.list_occurrences(w.id,state='pending'))
             at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
             while at is not None and n<cap and local_day(at,tz)<=today:
-                n+=1
+                n+=wake_quiet_until(self,w,at,now=at) is None  # Quiet hours skip that time.
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
         counted[key]=n,n+had
         return counted[key]

@@ -247,6 +247,16 @@ def test_a_reminder_once_a_day_keeps_its_turn_when_other_work_used_most_of_them(
     assert [at for at, wid in turns if wid == w.id] == [18 * 60] and len(turns) == 24 - others
 
 
+@pytest.mark.parametrize('quiet, every, first, others', [('22:00-08:00', 3000, 8, 7), ('09:00-17:00', 3600, 1, 9)])
+def test_times_that_quiet_hours_skip_do_not_open_the_share(engine, quiet, every, first, others):
+    """Every 50 minutes in the day and none at night needs 17 turns, not 24: with the 7 of other work that fills the day exactly."""
+    e = engine; limit(e, max_unanswered=99, quiet_hours=quiet); e.clock.advance((first - 12) * 3600); w = owners(e, 'every', every=every)
+    e.ledger(arm(e, 'every', note='Own work.', next_due_at=e.clock.now() + 9 * DAY), model_turns=others)
+    for n in range(8): arm(e, note=f'Promise {n}.', next_due_at=e.clock.now() + 60)
+    play(e, 24 - first, 300, no_message)
+    assert not [o for o in e.store.list_occurrences(w.id) if o.error == 'daily_model_cap']
+
+
 def test_the_only_turn_of_a_day_is_for_the_owners_reminder(engine):
     e = engine; limit(e, max_model_wakes_per_day=1); e.clock.advance(-12 * 3600); w = owners(e, 'every', after=18 * 3600)
     waits = arm(e, expires_at=e.clock.now() + 40 * 3600)
