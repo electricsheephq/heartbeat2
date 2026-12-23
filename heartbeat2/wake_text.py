@@ -74,11 +74,11 @@ def live_contract(owner_age: str, respond: str, *, asked: bool, puts_left: int |
         '- Say it now if it is urgent, if they are waiting for it, if waiting would make it late or useless, if it belongs to what you are talking about, '
         "or if the talk is light and easy. One or two short lines, the point first, in the tone of the talk. Then stop: don't repeat or re-ask what you said before.",
         wait,
-        # Only one-time wakes and watchers record that the owner asked, so a recurring one goes by its note.
-        *([] if asked else ['- If your note says they asked for this, say it now in one short line. If it is your own follow-up, let it wait when in '
-                            'doubt, and drop it if it no longer matters.'] if puts_left is None else
-          ['- This is your own follow-up, not something they asked for now: when in doubt, ' +
-           ('end it.' if puts_left == 0 else 'let it wait, and drop it if it no longer matters.')]),
+        # The record of who asked can be missing (a recurring wake, or one the agent moved), so the note decides.
+        *([] if asked else ['- If your note says they asked for this, ' +
+                            ("say it now in one short line. If it is your own follow-up, end it when in doubt." if puts_left == 0 else
+                             ("don't drop it" if puts_left else 'say it now in one short line') +
+                             '. If it is your own follow-up, let it wait when in doubt, and drop it if it no longer matters.')]),
         'Then ' + respond]
 
 
@@ -146,7 +146,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         f"⟦pulse o:{occurrence.id} a:{occurrence.attempt}{tag}⟧ [HeartBeat 2.0 · {label} {wake.id}{title} · armed by {owner} {_age(now - wake.created_at)} ago]",
         f"Local time: {local:%a %d %b %H:%M} ({tz_name}){owner_clause} · fire {returned + 1 if returned else wake.fires + 1} of {fire_limit}"
         + (f" · you put it off {put_off}×" if put_off else ""),
-        *([f"An earlier turn of this wake ended without an answer ({unanswered}×): check what is already done or said, and don't repeat it."] if unanswered else []),
+        *([f"An earlier turn of this wake ended without an answer ({unanswered}×), and its final reply was not sent. Check what is already done, and don't do it twice."] if unanswered else []),
         f"Why: {escape_text(why)}", f"Your note: {escape_text(wake.note)}",
     ]
     # The owner's own one-time reminder after downtime (#230): late, it says so; past the late window it reports the miss.

@@ -48,7 +48,7 @@ def test_an_agents_own_follow_up_waits_when_in_doubt(clock):
     setup(clock)
     text = render(clock, at_wake(clock, creator='agent'), Session('s', last_human_at=clock.now() - 300), puts_left=3)
     assert LIVE in text and 'does this have to be said at this moment?' in text
-    assert 'when in doubt, let it wait' in text and 'next_check: this same wake then comes back by itself' in text
+    assert 'let it wait when in doubt, and drop it' in text and 'next_check: this same wake then comes back by itself' in text
 
 
 def test_owner_timed_work_is_done_quietly_and_then_said_or_kept_for_later(clock):
@@ -56,7 +56,7 @@ def test_owner_timed_work_is_done_quietly_and_then_said_or_kept_for_later(clock)
     for wake in (at_wake(clock, creator='agent', owner_requested=True), at_wake(clock, creator='user')):
         text = render(clock, wake, Session('s', last_human_at=clock.now() - 300), puts_left=3)
         assert 'If there is work in it, do it now, quietly.' in text and 'If no later time would still be of use, say it now.' in text
-        assert 'when in doubt, let it wait' not in text
+        assert 'let it wait when in doubt' not in text
 
 
 def test_a_wake_that_cannot_be_put_off_again_is_said_or_ended(clock):
@@ -65,7 +65,7 @@ def test_a_wake_that_cannot_be_put_off_again_is_said_or_ended(clock):
     assert "You can't put this off: say it now in one line" in text and 'comes back by itself' not in text
     assert 'fire 4 of 4 · you put it off 3×' in text
     own = render(clock, at_wake(clock, creator='agent'), Session('s', last_human_at=clock.now() - 300), puts_left=0, put_off=3)
-    assert 'when in doubt, end it.' in own and 'let it wait' not in own
+    assert 'end it when in doubt.' in own and 'let it wait' not in own
 
 
 def test_roles_own_time_and_watchers_never_take_the_thread_over(clock):

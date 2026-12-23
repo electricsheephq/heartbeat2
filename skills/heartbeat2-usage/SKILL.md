@@ -53,7 +53,7 @@ Results include a `cache` line. Choose intervals it marks warm, respecting floor
 
 ## Kinds
 
-- **Wake:** the time itself matters. Use `at` for a single follow-up, and `every`, `cron` or `self` for recurring work and roles. Write a self-contained note.
+- **Wake:** the time itself matters. Use `at` for a single follow-up, and `every`, `cron` or `self` for recurring work and roles. Write a self-contained note; if the owner asked for it, say so there, since only one-time wakes and watchers record it.
 - **Watcher / probe gate:** an external fact matters. Use `file`, `process`, `url`, `command` or an event. Deterministic checks cost no model tokens; a change or match starts a full turn. Do not poll unchanged CI with model turns.
 - **Babysit:** a short, owner-requested burst of `every`/`self` checks, started during a human turn and never from another wake.
   - Bounds: at least 5 minutes AND the configured owner floor; at most 4 hours / 24 fires.
