@@ -12,7 +12,7 @@ from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
+from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
 from .schedule import parse_duration, quiet_end, local_day, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
@@ -35,11 +35,11 @@ def messages_count(delivered, in_flight, cap):
     return f'{sent}/{cap}' + (f' (+{in_flight} in progress)' if in_flight else '')
 
 
-def quiet_until(engine, session_key, *, urgent=False, now=None):
+def quiet_until(engine, session_key, *, urgent=False, now=None, timed=True):
     if urgent and engine.policy.quiet_hours_urgent: return None
     now = engine.clock.now() if now is None else now
     override = json.loads(engine.store.get_meta('quiet:'+session_key) or '{}')
-    until = override['until'] if override.get('until', 0) > now else None
+    until = override['until'] if timed and override.get('until', 0) > now else None
     at = until if until is not None else now
     extra = override.get('ranges', ())
     if not extra:
@@ -62,6 +62,25 @@ def quiet_until(engine, session_key, *, urgent=False, now=None):
         if end is None: return at if at > now else None
         at = end
     return QUIET_ALL_DAY
+
+
+def asked_in_quiet_hours(engine, w, due, now):
+    """Whether this is a one-time reminder the owner asked for during these quiet hours, for a time before they end: it can only
+    have meant now, so they don't hold it (#418). One still waiting in a later night's quiet hours is held like any other."""
+    if w.kind != 'at' or not owner_class(w): return False
+    hours_end = lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
+    asked = hours_end(w.created_at or engine.clock.now())  # A wake that isn't stored yet is asked for now.
+    return asked is not None and asked == hours_end(due) == hours_end(now)
+
+
+def wake_quiet_until(engine, w, due, *, now=None):
+    """quiet_until for one wake that is due at `due`. A `/pulse quiet for 3h` holds even a reminder asked for in these quiet hours,
+    until its own end: nothing stored says whether it was sent before or after the reminder was asked for."""
+    now = engine.clock.now() if now is None else now
+    release = quiet_until(engine, w.session_key, urgent=w.urgent, now=now)
+    if release is None or not asked_in_quiet_hours(engine, w, due, now): return release
+    until = json.loads(engine.store.get_meta('quiet:'+w.session_key) or '{}').get('until', 0)
+    return until if until > now else None
 
 
 def quiet_window(store, policy, key, now):

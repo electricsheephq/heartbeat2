@@ -295,7 +295,7 @@ def test_R8_F5_url_timeout_reaps_worker(monkeypatch,phase):
 def test_R8_F14_measured_holds_preserve_lateness(tmp_path,quiet,failed,stop,held,late):
     sc=load_scenarios('positive-followup')[0]
     sc['arms'][0]['command']='add in 5m Check the task.'
-    sc['settings']={'quiet_hours':'12:00-18:00' if quiet else '', 'timezone':'UTC'}
+    sc['settings']={'quiet_hours':'12:05-18:00' if quiet else '', 'timezone':'UTC'}
     sc['epoch']=1791806400; sc['duration']=2100
     sc['timeline']=([{'t':600,'event':'command','text':'quiet off'}] if quiet else [])
     if failed: sc['timeline'] += [{'t':0,'event':'injector','mode':'return_false'},{'t':1000,'event':'injector','mode':'ok'}]

@@ -109,10 +109,12 @@ def test_quiet_hours_hold_messages_but_owner_at_still_waits(engine):
     e = engine
     e.clock.wall = datetime.fromisoformat('2025-10-12T23:00:00+00:00').timestamp()
     e.policy = replace(e.policy, quiet_hours='22:00-08:00')
+    e.clock.wall -= 2 * 3600  # Asked for before quiet hours began (#418).
+    owner = arm(e, 'at', creator='user', next_due_at=e.clock.now() + 4 * 3600)
+    e.clock.wall += 2 * 3600
     w = arm(e, 'every')
     e.tick()
     assert_held_turn(e, w, 'quiet_hours', 'quiet hours')
-    owner = arm(e, 'at', creator='user')
     o = pending(e, owner)
     e.dispatch(o)
     held = e.store.get_occurrence(owner.id, o.dedupe_key)

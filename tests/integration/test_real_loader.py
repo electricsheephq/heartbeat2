@@ -133,3 +133,67 @@ def test_real_loader_worker_registration_and_same_session_silence(tmp_path, monk
     finally:
         manager.unload()
         reset_hermes_home_override(token)
+
+
+def test_a_reminder_asked_for_in_quiet_hours_through_real_hermes(tmp_path, monkeypatch, clock):
+    """The owner asks in chat at 23:00 for 23:20: the receipt and the delivery agree, and one asked for before still waits (#418)."""
+    home = tmp_path/'home'
+    plugin = home/'plugins/heartbeat2'
+    shutil.copytree(ROOT,plugin,ignore=shutil.ignore_patterns('.git','.venv','.pytest_cache','__pycache__'))
+    monkeypatch.setenv('HERMES_HOME',str(home))
+    (home/'config.yaml').write_text('plugins:\n  entries:\n    heartbeat2:\n      enabled: true\n      allow_gateway_injection: true\n      settings:\n        quiet_hours: "22:00-08:00"\n        timezone: UTC\n')
+    _load_hermes()
+    from gateway.session_context import set_session_vars, clear_session_vars
+    from hermes_cli.plugins import PluginManager
+    from hermes_cli.plugins_manifest import parse_manifest_file
+    from hermes_constants import set_hermes_home_override, reset_hermes_home_override
+    from tools.approval_context import set_current_session_key, reset_current_session_key
+    from tools.registry import registry
+    token = set_hermes_home_override(home)
+    manager = PluginManager(scope_key=str(home))
+    try:
+        manager._load_plugin(parse_manifest_file(plugin/'plugin.yaml',plugin,'user',''))
+        loaded = manager._plugins['heartbeat2']
+        assert loaded.enabled, loaded.error
+        runtime = sys.modules[loaded.module.__name__+'.heartbeat2.registration']._RUNTIMES[manager.scope_key]
+        runtime._stop.set()
+        runtime._wake.set()
+        runtime._thread.join(timeout=2)
+        assert not runtime._thread.is_alive()
+        runtime.clock = clock
+        calls = []
+        def inject(**kwargs):
+            calls.append(kwargs)
+            return True
+        manager.set_gateway_message_injector(NS(_served_profile_for_home=lambda path: 'default' if Path(path) == home else None),inject)
+        engine = runtime.get_engine()
+        engine.paused = lambda: False
+        engine.compression_tip = lambda sid: sid
+        engine.tick()  # Acquire the scheduler lock before a hook can restart the worker.
+        key = 'agent:telegram:dm:night'
+        bound = set_session_vars(platform='telegram',chat_id='night',chat_type='dm',session_key=key,session_id='sid')
+        session_token = set_current_session_key(key)
+        def ask(turn, at):
+            manager.invoke_hook('pre_gateway_dispatch',event=NS(internal=False,message_id=turn,text='Remind me',
+                source=NS(platform=NS(value='telegram'),chat_type='dm',chat_id='night',message_id=turn,is_bot=False)))
+            manager.invoke_hook('pre_llm_call',session_id='sid',turn_id=turn,platform='telegram',user_message='Remind me')
+            result = json.loads(registry.dispatch('pulse',{'action':'create','note':'Take the pills.','owner_asked':True,
+                'trigger':{'kind':'at','at':at}},session_id='sid'))
+            manager.invoke_hook('on_session_end',session_id='sid',turn_id=turn,completed=True)
+            assert result.get('ok') and result['wake']['owner_requested'], result
+            return result
+        try:
+            clock.advance(9*3600)  # 21:00
+            assert 'Quiet hours hold it until' in ask('before','23:10')['receipt']
+            clock.advance(2*3600)  # 23:00
+            tonight = ask('tonight','in 20m')
+            assert 'Quiet hours' not in tonight['receipt'], tonight['receipt']
+            clock.advance(20*60)
+            engine.tick()
+            assert len(calls) == 1 and tonight['wake']['id'] in calls[0]['content']
+        finally:
+            reset_current_session_key(session_token)
+            clear_session_vars(bound)
+    finally:
+        manager.unload()
+        reset_hermes_home_override(token)
