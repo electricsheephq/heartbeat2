@@ -162,12 +162,12 @@ def test_pulse_command_during_a_running_turn(make_rig):
     wid = rig.arm()
     row = rig.settled(wid)
     rig.assert_tools_ok()
-    # On every version the command leaves the running turn alone, never reaches the model and isn't a reply.
+    # On every version the command leaves the running turn alone and isn't a reply.
     assert row["state"] == "done" and row["delivered"] == 1, row
-    assert not any("/pulse cancel" in json.dumps(r) for r in rig.llm.main_requests())
     assert len(rig.events()) == before_events and rig.session()["last_human_at"] == before_human
     if during["status"] != "cancelled":
-        raise Finding("/pulse was not carried out while the turn ran")
+        raise Finding("/pulse was not carried out while the turn ran")  # older Hermes hands it to the model as text
+    assert not any("/pulse cancel" in json.dumps(r) for r in rig.llm.main_requests())
     assert during["answered"], "/pulse cancelled the wake but gave no answer during the turn"
 
 

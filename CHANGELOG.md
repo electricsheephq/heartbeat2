@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **`/pulse` works while the agent is busy.** On Hermes 1.0.2 and later, a `/pulse` command sent during a turn runs at once and doesn't interrupt it; `cancel`, `pause` or `off` silences a wake that is running. Before, `/pulse cancel` or `/pulse off` could be dropped, and the wake still ran.
+- **`/pulse` works while the agent is busy.** On Hermes 1.0.2 and later, a `/pulse` command sent during a turn runs at once and doesn't interrupt it; `cancel`, `pause` or `off` silences a wake that is running. Before, `/pulse cancel` or `/pulse off` could be dropped or read by the model as text, and the wake still ran.
 
 ## 0.6.8 — 2026-12-23
 
