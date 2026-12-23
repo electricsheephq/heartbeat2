@@ -210,6 +210,39 @@ def test_one_that_could_speak_and_does_not_leaves_the_owners_reminder_its_turn(e
     assert sum(wid == w.id and 720 <= at < 720 + 1440 for at, wid in turns) == 23  # All the others of a whole day are its own.
 
 
+def no_message(e, wid): respond(e, outcome='progress', notify=False)
+
+
+@pytest.mark.parametrize('every', [900, 1800])
+def test_one_that_can_speak_comes_beside_a_reminder_that_needs_every_turn(engine, every):
+    """Such a reminder loses ticks to the turn limit anyway: a quarter of the turns is there for what the agent promised."""
+    e = engine; owners(e, 'every', every=every); w = arm(e, next_due_at=e.clock.now() + 3 * 3600)
+    at, = [at for at, wid in play(e, 6, 300, no_message) if wid == w.id]
+    assert 180 <= at <= 240 and status(e, w) == 'done'
+
+
+def test_one_that_comes_due_after_the_last_turn_of_the_day_runs_the_next_day(engine):
+    e = engine; owners(e, 'every', every=900); w = arm(e, next_due_at=e.clock.now() + 8 * 3600)  # 20:00; none left since 18:00
+    at, = [at for at, wid in play(e, 14, 300, no_message) if wid == w.id]
+    assert 720 <= at <= 780
+
+
+@pytest.mark.parametrize('cap, share', [(24, 6), (6, 1), (3, 1)])
+def test_those_that_can_speak_take_at_most_a_quarter_from_the_owners_reminder(engine, cap, share):
+    """An hourly reminder without quiet hours needs all 24 turns of a day."""
+    e = engine; limit(e, max_model_wakes_per_day=cap)
+    e.clock.advance(-12 * 3600); w = owners(e, 'every', every=DAY // cap)  # from midnight
+    for n in range(cap): arm(e, note=f'Promise {n}.')
+    turns = play(e, 24, 300, no_message)
+    assert len(turns) == cap and sum(wid != w.id for _, wid in turns) == share
+    assert [o.error for o in e.store.list_occurrences(w.id, state='skipped')] == ['daily_model_cap'] * share
+
+
+def test_one_that_cannot_speak_has_no_share_of_its_own(engine):
+    e = engine; mute(e); w = owners(e, 'every', every=1800); arm(e)
+    assert {wid for _, wid in play(e, 12, 300, no_message)} == {w.id}
+
+
 def test_what_the_owner_still_needs_today_is_counted_once_a_tick(engine, monkeypatch):
     e = engine; mute(e); limit(e, max_model_wakes_per_day=1); w = owners(e, 'every', after=3600)
     made = [arm(e, note=f'Promise {n}.') for n in range(5)]
