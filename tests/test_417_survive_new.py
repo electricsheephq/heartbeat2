@@ -6,7 +6,6 @@ import json
 import pytest
 
 from heartbeat2 import commands
-from heartbeat2.poller import ACK_TIMEOUT_S
 from test_engine import engine, arm, start, admit, session, KEY
 from test_408_later import respond
 from conftest import clock
@@ -133,14 +132,10 @@ def test_a_put_off_reminder_comes_back_at_its_time(engine, renew):
     engine.clock.advance(1801); engine.tick(); assert len(engine.ctx.calls) == 2 and deliver(engine) is not None
 
 
-@pytest.mark.parametrize('carried', [True, False], ids=['Hermes carries it over', 'Hermes drops it'])
-def test_one_already_handed_to_hermes_arrives_once(engine, carried):
+def test_one_already_handed_to_hermes_is_sent_anew(engine):
+    """Not carried over: a copy that still turns up is void (test_417_late_turns), and it needn't wait for one that is gone."""
     w = arm(engine, creator='user'); engine.tick(); old = engine.ctx.calls[-1][0]; new(engine)
-    if carried: assert deliver(engine, text=old) is not None
-    else:
-        engine.clock.advance(ACK_TIMEOUT_S - 5); owner(engine)  # talking on doesn't stretch the wait for a copy that is gone
-        engine.clock.advance(6); engine.tick(); assert len(engine.ctx.calls) == 2 and deliver(engine, text=old) is None
-        assert deliver(engine) is not None
+    engine.clock.advance(601); engine.tick(); assert len(engine.ctx.calls) == 2 and deliver(engine, text=old) is None and deliver(engine) is not None
     engine.clock.advance(3600); engine.tick()
     assert status(engine, w) == 'done' and sum(o.delivered for o in engine.store.list_occurrences(w.id)) == 1
 
@@ -203,7 +198,7 @@ def test_a_recurring_one_goes_on_with_its_next_time(engine, order):
 
 def test_a_turn_the_owner_stopped_earlier_stays_stopped(engine):
     w = running(engine); engine.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, interrupted=True, turn_exit_reason='interrupted_by_user')
-    engine.clock.advance(60); new(engine); assert status(engine, w) == 'failed'
+    engine.clock.advance(61); new(engine); assert status(engine, w) == 'failed'
 
 
 @pytest.mark.parametrize('first', ['hook', 'end'])
