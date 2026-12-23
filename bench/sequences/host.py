@@ -30,6 +30,7 @@ class Disk:
 
     def __init__(self, world):
         self.world, self.dead, self.commits_left, self.keep_last = world, False, None, True
+        self.connections = []
 
     def die_at(self, commits, keep):
         """Die at the nth commit from now: just after it (keep), or just before, which loses it."""
@@ -93,6 +94,7 @@ class Sqlite:
             if self.anchor is None: self.anchor = sqlite3.connect(self.uri, uri=True)  # Keeps it alive between processes.
             connection = sqlite3.connect(self.uri, uri=True, factory=Connection, **kwargs)
         connection.disk = self.world.opening
+        connection.disk.connections.append(connection)
         connection.execute('PRAGMA synchronous=OFF')
         return connection
 
@@ -149,9 +151,10 @@ class Process:
         engine = self.engine
         if engine is None: return
         if engine._lock_file is not None: engine._lock_file.close()
-        connection = engine.store.connection
-        sqlite3.Connection.rollback(connection)
-        sqlite3.Connection.close(connection)
+        for connection in self.disk.connections:  # More than one if it died while the plugin was loaded again.
+            try: sqlite3.Connection.rollback(connection)
+            except sqlite3.ProgrammingError: continue  # Closed before.
+            sqlite3.Connection.close(connection)
 
     @staticmethod
     def leave_all():

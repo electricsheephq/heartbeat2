@@ -28,6 +28,12 @@ UNANSWERED_S = 600   # an owner's reminder whose turn ended without an answer, o
 UNANSWERED = 3       # that often
 
 ADOPTED = "set with /pulse add and moved for the owner, it is no longer the owner's, so a turn without an answer ends it"
+RESUMED = "paused and resumed by the agent for the owner, it is no longer the owner's, so a turn cut off or without an answer ends it"
+STEERED = "moved for the owner while another reminder's turn ran, it is no longer the owner's, so a turn cut off or without an answer ends it"
+
+
+LOCKED = 'the database was locked when a turn began or ended, so the chat seemed busy for up to five hours'
+TWO = 'a turn was cut off by a crash while a second Hermes process ran, so the chat seemed busy until that one was gone'
 
 
 @dataclass
@@ -40,11 +46,14 @@ class Due:
     closed: str = ''       # said, silent, unanswered, cut off
     cut: str = ''          # what cut its turn off: crash, restart, stop, fail, limit (of the provider)
     boots: bool = False    # its time counts from the next start of Hermes
+    muted: object = None      # its turn that answered, and whose reply never went out
     unknowable: bool = False  # the process died between the message and its record
     retry: bool = False       # HeartBeat brings it back by itself after a turn that did nothing; nobody chose this time ...
     soft: bool = False        # ... and it may come sooner: the process died as the turn started, or the owner paused it meanwhile
     unstarted: bool = False   # the database was locked when its turn began
     unwritten: bool = False   # the database was locked when the message went out
+    deaf: str = ''            # why the chat stayed busy to HeartBeat after its last turn had ended
+    turned: bool = False      # the clock was set back after its time had come, or to before the last wake
     refused: float | None = None
     unclear: bool = False     # another turn came within the minute, and HeartBeat says it can't tell then
     old_quiet: bool = False   # quiet hours held it when the settings changed them
@@ -63,6 +72,7 @@ class Reminder:
     stopped: str = ''      # cancel, reply, off, new
     stopped_at: float = 0.0
     had_answer: object = None  # its turn that had answered when the reply came
+    unheard: bool = False  # the database was locked when the reply came
     spares: object = None  # the one turn that may still speak: the one that cancelled it
     was_off: bool = False
     paused: bool = False
@@ -71,7 +81,7 @@ class Reminder:
     put_offs: int = 0
     unanswered: int = 0
     added: bool = False      # set with /pulse add ...
-    adopted: bool = False    # ... and then moved by the agent because the owner asked
+    adopted: str = ''        # why HeartBeat no longer takes it for the owner's, though the owner asked for the change
     owners: bool = True    # until the agent changes it in a turn of its own
     told: list = field(default_factory=list)     # when it spoke, and the summary the agent gave
     scripts: list = field(default_factory=list)  # what the agent will do in each of its turns
@@ -116,11 +126,19 @@ class Oracle:
         """Open faults and open questions. Each exemption is as narrow as its cause; the runner counts it and keeps an example."""
         if rule == 'lost' and 'ended as interrupted:no_session_end' in text and any(d.leapt for d in r.dues): return 'the clock was set hours ahead while its turn ran, so the turn was given up'
         if rule == 'lost' and r.due.turn and r.due.at <= r.due.turn.began and text.startswith('never said'): return 'moved in its own turn, and then the clock was set back to before that turn began'
-        if rule == 'lost' and r.adopted and text.startswith(('its turn was cut off', 'it ended as')): return ADOPTED
-        if rule == 'lost' and r.adopted and r.unanswered and text.startswith(('never said', 'the agent never answered')): return ADOPTED
+        if rule == 'lost' and text.startswith('the agent answered') and turn.due.leapt: return 'the clock was set hours ahead while its turn ran, so the turn was given up'
+        if rule == 'lost' and r.adopted and text.startswith(('its turn was cut off', 'it ended as')): return r.adopted
+        if rule == 'lost' and r.adopted and r.unanswered and text.startswith(('never said', 'the agent never answered')): return r.adopted
+        if rule == 'lost' and text.startswith('the chat refused') and any(d.refused is not None and (d.deaf or d.unstarted) for d in r.dues): return 'the database was locked when its turn began or ended, so nothing recorded that the chat refused the reply'
+        if rule == 'lost' and r.due.cut == 'limit' and r.unanswered and text.startswith('its turn was cut off'): return 'a turn cut off before its answer brought it back while the provider was down, and the notice leaves that second try out'
+        if rule == 'lost' and r.due.closed == 'cut off' and r.chat.untold: return 'Hermes died just as a turn had taken the notice about it'
         if rule == 'lost' and 'ended as interrupted:provider_error' in text and any(MISSED_MORE.search(line) for line in r.chat.told): return 'more than five were missed while the provider was down, and the notice does not name the rest'
         if rule == 'late' and r.due.old_quiet and text.startswith('sent'): return 'the settings changed quiet hours or the time zone while they held it, and it still waited for the old end'
-        if rule == 'twice' and r.due.unstarted: return 'its turn began while the database was locked, so it seemed never to have started, and was said again'
+        if rule == 'late' and r.due.deaf and text.startswith('sent'): return r.due.deaf
+        if rule == 'late' and r.due.turned and text.startswith('sent'): return 'the clock was set back, and what held it or the last wake counted by the old time'
+        if rule == 'stopped' and r.stopped == 'reply' and r.unheard: return 'the database was locked when the reply came, so HeartBeat never saw it'
+        if rule in ('early', 'stopped') and (turn.unseen or turn.unheard) or rule == 'twice' and turn.void and turn.unheard: return 'the database was locked when its queued turn began or answered, so HeartBeat could not silence it'
+        if rule == 'twice' and turn.due.unstarted: return 'its turn began while the database was locked, so it seemed never to have started, and was said again'
         if rule == 'twice' and any(d.unwritten for d in r.dues): return 'said while the database was locked, so nothing recorded it, and said again after a restart'
         return ''
 
@@ -135,11 +153,14 @@ class Oracle:
         self.reminders[ref] = Reminder(ref, wid, chat, now, [Due(at)], **more)
         self.note('reminders')
 
-    def moved(self, r, at, turn=None):
+    def moved(self, r, at, turn=None, steered=False):
         r.dues.append(Due(at, turn=turn))
         if turn: r.owners = False
-        elif r.added: r.adopted = True
+        else: r.adopted = ADOPTED if r.added else STEERED if steered else ''
         self.note('moved')
+
+    def resumed(self, r):
+        if not r.added: r.adopted = RESUMED
 
     def put_off(self, r, at):
         r.dues.append(Due(at)); r.put_offs += 1; self.note('put off')
@@ -154,6 +175,7 @@ class Oracle:
             if r.chat is chat and r.on_reply and now >= r.armed_at:
                 turn = chat.turn
                 if not r.stopped and turn and turn.reminder is r and turn.answer: r.had_answer = turn
+                if not r.stopped: r.unheard = self.world.locked_out
                 self.stop(r, 'reply')
 
     def stirred(self, chat, now):
@@ -163,6 +185,7 @@ class Oracle:
 
     def sent(self, chat, wid, now):
         self.stirred(chat, now); r = self.by_wid(wid)
+        if r and now >= r.due.at: r.due.reached = True
         if r: r.due.waited_s = 0.0 if r.due.freed is None else self.world.clock.passed - r.due.freed
         if r and self.is_quiet(chat, now, strict=True): self.note('sent in quiet hours')
 
@@ -174,7 +197,10 @@ class Oracle:
 
     def quiet_changes(self, now):
         for r in self.reminders.values():
-            if r.due.reached and not r.due.closed and self.is_quiet(r.chat, now): r.due.old_quiet = True
+            if r.due.reached and not r.due.closed and (self.is_quiet(r.chat, now) or now < r.due.at): r.due.old_quiet = True  # Or the clock was set back meanwhile.
+
+    def turned_back(self):
+        for r in self.reminders.values(): r.due.turned = r.due.turned or r.due.reached and not r.due.closed
 
     def quiet_end(self, chat, now):
         """The minute quiet hours end, so that a tick falls right after it."""
@@ -187,7 +213,7 @@ class Oracle:
         c, w = r.chat, self.world
         if r.paused and r.pause_end is not None and now >= r.pause_end: r.paused, r.pause_end = False, None
         return ('down' if w.down else 'locked' if w.locked else 'stop' if w.estop else 'off' if c.off else 'paused' if r.paused else
-                'busy' if c.busy else 'quiet' if self.is_quiet(c, now) else 'spacing' if c.last_wake is not None and 0 <= now - c.last_wake < SPACING_S else
+                'busy' if c.busy else 'quiet' if self.is_quiet(c, now) else 'spacing' if any(0 <= now - t < SPACING_S for t in c.wakes[-3:]) else
                 'hermes' if now < c.hermes_until else 'provider' if w.provider or w.provider_bad else
                 'burst' if sum(0 <= now - t < 60 for t in w.injections) >= 5 else '')
 
@@ -198,10 +224,15 @@ class Oracle:
             d = r.due
             if d.closed or r.stopped: continue
             if r.chat.off: r.was_off = True
-            if now < d.at and not d.reached: continue
+            if now < d.at:  # Not yet; or no longer, after the clock was set back.
+                d.freed = None
+                continue
             d.reached = True
             if self.held(r, now): d.freed = None
             elif d.freed is None: d.freed = self.world.clock.passed
+            if d.freed is not None and r.chat.deaf and (r.chat.deaf[0].alive or self.world.second): d.deaf = r.chat.deaf[1]
+            if d.freed is not None and self.world.clock.passed < r.chat.claimed: d.deaf = LOCKED
+            if d.freed is not None and any(t > now for t in r.chat.wakes[-3:]): d.turned = True
             waiting = waiting or d.freed is not None and self.world.clock.passed - d.freed < WATCH_S
         return waiting
 
@@ -221,7 +252,7 @@ class Oracle:
         """A turn ended with nothing done. True: the reminder has to come back."""
         r.unanswered += 1
         if not r.owners or r.adopted or r.stopped or r.unanswered > UNANSWERED: return False
-        r.dues.append(Due(now + UNANSWERED_S, boots=boots, retry=True, soft=soft)); self.note('asked again after a turn without an answer')
+        r.dues.append(Due(now + UNANSWERED_S, boots=boots, retry=True, soft=soft, deaf=LOCKED if self.world.locked_out else '')); self.note('asked again after a turn without an answer')
         return True
 
     def cut_off(self, r, turn, now, how):
@@ -232,8 +263,10 @@ class Oracle:
         d.closed, d.cut = 'cut off', how
         self.note('cut off: ' + how + ('' if turn.worked else ', before the model answered'))
         if turn.put_off and not r.stopped and r.due is d: self.comes_back(r, turn)  # The tool said so, whatever the end of the turn.
-        elif turn.answer and not turn.answer['notify'] and not turn.put_off: d.closed = 'silent'
-        elif how in ('crash', 'restart', 'fail') and not turn.worked and r.due is d: self.ask_again(r, now, boots=how == 'crash', soft=not turn.known)
+        elif (answer := turn.answer or turn.trying) and not answer['notify'] and not turn.put_off and not answer.get('next_check'): d.closed = 'silent'  # Also if it died on just this answer.
+        elif how in ('crash', 'restart', 'fail') and not turn.worked and r.due is d:
+            unseen = how == 'crash' and self.world.down or how == 'restart' and self.world.locked_out  # The next start finds it.
+            self.ask_again(r, now, boots=unseen, soft=not turn.known or d.unstarted or turn.paused)
 
     def comes_back(self, r, turn):
         """At the time the agent was told when it put the reminder off, however long the turn or a restart took."""
@@ -260,25 +293,25 @@ class Oracle:
         elif d.refused is not None: self.note('refused by the chat')
         elif turn.void: pass
         elif answer and answer['notify'] and not (r.stopped or r.chat.off or r.was_off or self.world.estop):
-            self.breach('lost', r, 'the agent answered and told the owner, but nothing reached the chat', turn)
+            d.muted = turn
         if turn.void or d.closed: return
         if turn.put_off and not posted and not r.stopped and r.due is d: self.comes_back(r, turn)
-        elif not answer and not posted and not turn.folded and r.due is d: self.ask_again(r, now)
+        elif not answer and not posted and not turn.folded and r.due is d: self.ask_again(r, now, soft=d.unstarted)
         if posted or answer and answer['notify']: d.closed = 'said'
         elif answer and not answer['notify']: d.closed = 'silent'
-        elif not answer: d.closed = 'unanswered'
+        elif not answer: d.closed = 'silent' if turn.folded and turn.denied else 'unanswered'  # Hermes shows the owner that their reply failed.
 
     def said(self, r, turn, now):
         d = turn.due
         if r.stopped == 'reply' and r.had_answer is turn and not r.chat.off: self.note('had answered before the reply it was to wait for')  # By design.
         elif (r.stopped or r.chat.off) and r.spares is not turn:
             self.breach('stopped', r, f'spoke after it was stopped ({r.stopped or "off"})', turn)
-        elif not d.reached and not d.soft: self.breach('early', r, 'spoke before its due time')
+        elif not d.reached and not d.soft: self.breach('early', r, 'spoke before its due time', turn)
         d.said += 1
         r.told.append((now, turn.summary))
         if d.said > 1:
             if d.unknowable: self.note('sent again after a crash between the message and its record')
-            else: self.breach('twice', r, f'{d.said} messages for one due time')
+            else: self.breach('twice', r, f'{d.said} messages for one due time', turn)
 
     # The end
     def listed(self, now, wakes):
@@ -298,9 +331,11 @@ class Oracle:
             for old in r.dues:
                 if old.refused is None or old.unclear: continue
                 if 'delivered no (' not in text: self.breach('lost', r, 'the chat refused the reply, and /pulse why does not say so')
+            told = any(r.wid in line or f'of {r.ref}.' in line for line in r.chat.told)
+            for old in r.dues:
+                if old.muted and not told: self.breach('lost', r, 'the agent answered and told the owner, but nothing reached the chat', old.muted)
             if d.closed in ('said', 'silent'): self.note(d.closed); continue
             if r.stopped: self.note('stopped: ' + r.stopped); continue
-            told = any(r.wid in line or f'of {r.ref}.' in line for line in r.chat.told)
             if d.closed == 'unanswered':
                 if r.owners and not told: self.breach('lost', r, 'the agent never answered, and the owner is not told')
                 else: self.note('the agent never answered' + (', and the owner is told' if told else ''))
@@ -308,6 +343,7 @@ class Oracle:
             if d.closed == 'cut off':
                 if told: self.note('cut off, and the owner is told')
                 elif not r.owners: self.note("cut off; the agent had made it its own")
+                elif shown == 'orphaned' or shown == 'paused' and r.paused or shown == 'cancelled' and r.was_off: self.note(f'cut off, then parked: {shown} ({reason})')
                 elif d.cut == 'stop': self.note('the owner stopped its turn')  # Their own choice, and /pulse why shows it.
                 else: self.breach('lost', r, f'its turn was cut off ({d.cut}) and ended as {reason}, and only /pulse why ID shows it')
                 continue
@@ -315,7 +351,7 @@ class Oracle:
                 if told: self.note('cut off, and the owner is told')
                 else: self.breach('lost', r, f'it ended as {reason}, did not come back, and only /pulse why ID shows it')
                 continue
-            if d.reached or now >= d.at: self.overdue(r, shown, reason)
+            if now >= d.at or d.reached and shown != 'active': self.overdue(r, shown, reason)
             elif shown == 'active': self.note('still scheduled')
             elif shown in ('paused', 'proposed') and r.paused: self.note('paused')
             else: self.overdue(r, shown, reason)
