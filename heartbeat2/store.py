@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from .clock import Clock
@@ -698,18 +699,17 @@ class Store:
         day = local_day(self.clock.now(), timezone)
         # Keep-warm pings are silent cache reads, not wake turns or messages (#163).
         from .policy import is_keep_warm
-        pings = set()
-        for w in self.list_wakes(key):
-            if is_keep_warm(w):
-                pings.add(w.id)
-                continue
-            row = self.get_ledger(day, w.id) or {}
-            for k in totals: totals[k] += row.get(k, 0)
-        for o in self.list_occurrences(session_key=key):
-            if o.wake_id in pings: continue
-            if o.state in {'claimed', 'started'}:
-                if o.state == 'claimed': totals['model_turns'] += 1
-                if not o.force_silent: totals['delivered'] += 1
+        mine = f"w.session_key=? AND {self._host_filter('w.session_key')}"
+        with self._lock:
+            # Every waiting wake asks at every tick: today's ledger and the running turns, never the chat's history.
+            rows = self.connection.execute(
+                f"""SELECT w.trigger_json, l.model_turns, l.delivered FROM ledger l JOIN wakes w ON w.id=l.wake_id WHERE l.day=? AND {mine}
+                UNION ALL SELECT w.trigger_json, o.state='claimed', NOT o.force_silent FROM occurrences o JOIN wakes w ON w.id=o.wake_id
+                WHERE o.state IN ('claimed','started') AND {mine}""", (day, key, key)).fetchall()
+        for trigger, turns, delivered in rows:
+            if is_keep_warm(SimpleNamespace(trigger_json=json.loads(trigger))): continue
+            totals['model_turns'] += turns
+            totals['delivered'] += delivered
         # A send that crosses midnight is charged on completion, so reserve its slot on the current day too.
         if self.notice_reserved(key):
             totals['delivered'] += 1
