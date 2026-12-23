@@ -111,3 +111,43 @@ def test_only_change_state_carries_the_mark_and_json_keeps_its_capacity(tmp_path
     result = check(wake(fire_on='json'), tmp_path)
     assert 'error' not in result and result['fire']
     assert len(json.dumps(result['state']).encode()) == probes.MAX_STATE
+
+
+def test_output_limit_preserves_value_error_when_killpg_raises_permission_error(tmp_path, monkeypatch):
+    """On macOS, killpg() can raise PermissionError on a just-exited process group (#370)."""
+    monkeypatch.setattr(probes, 'MAX_BODY', 64)
+    fake_gh(monkeypatch, 'x' * 40, stderr='y' * 40)
+
+    def raise_eperm(pgid, sig):
+        raise PermissionError(1, 'Operation not permitted')
+
+    monkeypatch.setattr(probes.os, 'killpg', raise_eperm)
+    assert check(wake(fire_on='success'), tmp_path).get('error') == 'ValueError'
+
+
+def test_kill_group_bounds_wait_when_fallback_kill_raises_permission_error(monkeypatch):
+    """When both killpg and proc.kill raise PermissionError, wait is bounded."""
+    import subprocess
+    from heartbeat2 import probes
+
+    wait_timeouts = []
+
+    class FakeProc:
+        pid = 12345
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            raise PermissionError("Operation not permitted")
+
+        def wait(self, timeout=None):
+            wait_timeouts.append(timeout)
+            raise subprocess.TimeoutExpired(cmd="fake", timeout=timeout)
+
+    def raise_eperm(_pid, _sig):
+        raise PermissionError("Operation not permitted")
+
+    monkeypatch.setattr(probes.os, "killpg", raise_eperm)
+    probes._kill_group(FakeProc())
+    assert wait_timeouts == [0.5]
