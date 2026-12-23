@@ -138,6 +138,7 @@ class Oracle:
 
     def known(self, rule, r, text, turn):
         """Open faults and open questions. Each exemption is as narrow as its cause; the runner counts it and keeps an example."""
+        if rule == 'told' and text.endswith('some set after it began') and r.chat.unreported: return 'set after a /resume or a reset by Hermes that nobody reported, and announced as moved'
         if rule == 'lost' and 'ended as interrupted:no_session_end' in text and any(d.leapt for d in r.dues): return 'the clock was set hours ahead while its turn ran, so the turn was given up'
         if rule == 'lost' and r.due.turn and r.due.at <= r.due.turn.began and text.startswith('never said'): return 'moved in its own turn, and then the clock was set back to before that turn began'
         if rule == 'lost' and text.startswith('the agent answered') and turn.due.leapt: return 'the clock was set hours ahead while its turn ran, so the turn was given up'

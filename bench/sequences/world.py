@@ -41,6 +41,7 @@ class Chat:
         self.claimed = 0.0   # until then, ten quiet minutes, HeartBeat takes a wake whose start it never saw for still on its way
         self.moving = set()  # the wakes that go along to the new conversation, until it is told
         self.lost = self.left = False  # Hermes lost a prompt; the chat went to another conversation, and HeartBeat has not seen it yet
+        self.unreported = False  # the last change of conversation was a /resume or a reset nobody told HeartBeat of
         self.hushed = False  # HeartBeat was off here meanwhile: the new conversation may hear of the moves later, or never
         self.home = self.sid # the conversation HeartBeat knows this chat to be in
         self.visited = False # a reminder's turn has run elsewhere since, and only that reminder went along
@@ -640,7 +641,7 @@ class World:
             if compact == 'after': self.tips[old] = f'{old}+'
             first['sid'], chat.lost = self.tip(old), True
         self.drop(chat, first)
-        self.leave_for(chat, f'{chat.name}-{len(self.trace)}')
+        self.leave_for(chat, f'{chat.name}-{len(self.trace)}', reported=not self.locked_out and not self.down)
         with self.inside(self.front, chat) as engine: engine.intake.on_session_reset(old_session_id=old, new_session_id=chat.sid)
         if not self.locked_out and not self.down: chat.home = chat.sid
         if chat.lost and not self.locked_out and not self.down: chat.hermes_until, chat.lost, chat.left = self.now + 660, False, False
@@ -660,12 +661,13 @@ class World:
     def open(self, chat):
         return {wid for wid, w in (self.listed(chat) or {}).items() if w['status'] in ('active', 'paused', 'proposed') and w['kind'] in ('at', 'every', 'cron') and not w['role']}
 
-    def leave_for(self, chat, sid):
+    def leave_for(self, chat, sid, reported=False):
         """Reminders go along to the conversation the chat moves to."""
         chat.moving |= self.open(chat)
         chat.hushed = chat.hushed or self.locked  # The list can't say what there is to move.
         chat.past.append(chat.sid)
         chat.sid, chat.left = sid, True
+        chat.unreported = not reported  # Only /new is reported to HeartBeat before the next turn.
         if self.tip(sid) == self.tip(chat.home): chat.moving, chat.left, chat.hushed = set(), False, chat.hushed or chat.visited  # Back before HeartBeat could notice.
 
     def do_switch(self, chat='c0'):
