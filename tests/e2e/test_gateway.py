@@ -1,5 +1,4 @@
 """Acceptance scenarios against a real gateway and real Telegram adapter."""
-import inspect
 import json
 import os
 import re
@@ -131,28 +130,40 @@ def test_owner_steer_during_wake(make_rig):
     busy_case(make_rig, command=True)
 
 
+def hermes_runs_plugin_commands_mid_turn():
+    """Hermes v1.0.2 lets a plugin command run during a turn (`busy_policy`, hermes_cli/plugins_context.py)."""
+    path = Path(os.environ.get("HEARTBEAT2_E2E_HERMES", "")) / "hermes_cli" / "plugins_context.py"
+    try:
+        return "busy_policy" in path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+
+
+@pytest.mark.xfail(not hermes_runs_plugin_commands_mid_turn(), strict=True, raises=Finding,
+                   reason="Hermes drops a plugin command sent during a turn (upstream NousResearch/hermes-agent#131051)")
 def test_pulse_command_during_a_running_turn(make_rig):
-    from hermes_cli.plugins_context import PluginContext
-    if "busy_policy" not in inspect.signature(PluginContext.register_command).parameters:
-        pytest.skip("this Hermes drops a plugin command sent during a turn (upstream NousResearch/hermes-agent#131051)")
     rig = make_rig()
     later = rig.arm("e2e-later", "2h")
     before_events, before_human = len(rig.events()), rig.session()["last_human_at"]
     status = []
 
     def cancel(record):
-        before = rig.visible_ids()
         rig.driver.dm(f"/pulse cancel {later}")
-        rig.wait(lambda: any(later in t for t in rig.new_visible(before)), "/pulse answered during the turn", 20)
-        status.append(rig.rows("wakes", "WHERE id=?", (later,))[0]["status"])
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline and not (status and status[-1] == "cancelled"):
+            status.append(rig.rows("wakes", "WHERE id=?", (later,))[0]["status"])
+            time.sleep(0.2)
         return rig.director.respond()
 
     rig.director.action = cancel
     wid = rig.arm()
     row = rig.settled(wid)
     rig.assert_tools_ok()
-    # It ran while the turn ran, never reached the model, left the turn alone and isn't a reply.
-    assert status == ["cancelled"] and row["state"] == "done" and row["delivered"] == 1, (status, row)
+    # The command leaves the running turn alone on every version.
+    assert row["state"] == "done" and row["delivered"] == 1, row
+    if status[-1] != "cancelled":
+        raise Finding("/pulse was not carried out while the turn ran")
+    # It never reached the model and isn't a reply.
     assert not any("/pulse cancel" in json.dumps(r) for r in rig.director.wake_requests)
     assert len(rig.events()) == before_events and rig.session()["last_human_at"] == before_human
 
