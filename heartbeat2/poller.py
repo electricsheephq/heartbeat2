@@ -687,7 +687,7 @@ class Poller:
                 s.set_meta('last_tick_monotonic',str(self.clock.monotonic()))
             if not self.eligible(): return  # Probes can block; the home may be unserved by now.
             with s.atomic():
-                for w in s.list_wakes(): self.terminal_one_shot(w)
+                for w in s.list_wakes(status='active'): self.terminal_one_shot(w)
                 self.own_time()
                 self.spans()
                 self.intake.reap_postcards()
@@ -779,7 +779,7 @@ class Poller:
             limit=provider_limit if provider_limit is not None and s.get_meta('provider_error:'+o.id) else ttl
             if now-activity<limit: continue
             self.interrupt(o,'no_session_end')
-        for session in s.list_sessions():
+        for session in s.list_sessions(busy=True):
             # A reload retires the hook epoch, but the PID still owns its abandoned mark.
             if own_only and not self._own_backend_epoch(session.busy_epoch): continue
             if (session.busy_since is not None and now-max(session.busy_since,session.last_activity_at or 0)>=ttl
@@ -1364,7 +1364,7 @@ class Poller:
         return self.store.get_wake(w.id)
 
     def cancel_non_gateway_builtins(self, *, own_time=False):
-        for w in self.store.list_wakes():
+        for w in self.store.list_wakes(status='active')+self.store.list_wakes(status='proposed'):
             # Only live built-ins: a paused one doesn't fire and keeps the owner's or governor's pause.
             if (not w.trigger_json.get('builtin') or bool(w.trigger_json.get('own_time')) != own_time
                     or w.status not in {'active','proposed'}): continue
@@ -1399,14 +1399,14 @@ class Poller:
     def own_time(self):
         s,now=self.store,self.clock.now()
         hours=self.policy.own_time_hours
-        for w in s.list_wakes():
+        for w in s.list_wakes(own_time=True):
             if w.trigger_json.get('own_time') and not hours and (w.status != 'cancelled' or w.status_reason != 'settings'):
                 if s.cas_wake(w.id,w.status,expected_version=w.version,status='cancelled',status_reason='settings'):
                     self.close_wake_span(w.id, 'own_time_off')
                     self.cancel_occurrences(w.id,'settings',preserve_started=True)
         if not hours: return
         self.cancel_non_gateway_builtins(own_time=True)
-        for w in s.list_wakes():
+        for w in s.list_wakes(own_time=True):
             # A paused wake is left paused (a governor pause outlasts off and on); dispatch refuses its turns meanwhile.
             if not w.trigger_json.get('own_time') or w.status not in {'active','proposed'}: continue
             session=s.get_session(w.session_key)
@@ -1628,7 +1628,7 @@ class Poller:
         if not self.policy.source_silence: return
         if self.policy.owner_silent_checkin:
             self.cancel_non_gateway_builtins()
-            for session in s.list_sessions():
+            for session in s.list_sessions(platforms=MESSAGING_PLATFORMS):
                 if not deliverable_platform(session.platform) or session.platform in LOCAL_SURFACES: continue
                 if session.last_human_at is None or not session.episode_id: continue
                 identity=hashlib.sha1(session.session_key.encode()).hexdigest()[:16]

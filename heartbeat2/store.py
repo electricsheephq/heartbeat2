@@ -541,8 +541,11 @@ class Store:
             return _record(Wake, self.connection.execute(
                 f"SELECT * FROM wakes WHERE id=? AND {self._host_filter('wakes.session_key')}", (wake_id,)).fetchone())
 
-    def list_wakes(self, session_key: str | None = None, *, status: str | None = None) -> list[Wake]:
+    def list_wakes(self, session_key: str | None = None, *, status: str | None = None,
+                   own_time: bool = False) -> list[Wake]:
         clauses, values = [self._host_filter('wakes.session_key')], []
+        if own_time:
+            clauses.append("json_extract(trigger_json,'$.own_time')")
         if session_key is not None:
             clauses.append("session_key=?")
             values.append(session_key)
@@ -1364,10 +1367,18 @@ class Store:
                     self._backfill_wake_threads(session)
             return updated
 
-    def list_sessions(self) -> list[Session]:
+    def list_sessions(self, *, platforms=None, busy: bool = False) -> list[Session]:
+        """Every tick calls this inside a write. Each row stepped gives up the GIL, so in a busy gateway a full
+        scan holds the write lock for seconds: callers that need few chats must filter here, not in Python."""
+        clauses, values = [self._host_filter('sessions.session_key')], []
+        if platforms is not None:
+            values.extend(sorted(platforms))
+            clauses.append(f"platform IN ({','.join('?' * len(values))})")
+        if busy:
+            clauses.append("busy_since IS NOT NULL")
         with self._lock:
             return [_record(Session, row) for row in self.connection.execute(
-                f"SELECT * FROM sessions WHERE {self._host_filter('sessions.session_key')} ORDER BY session_key")]
+                "SELECT * FROM sessions WHERE " + " AND ".join(clauses) + " ORDER BY session_key", values)]
 
     def add_event(self, kind: str, dedupe_key: str, payload: Any, *,
                   session_key: str | None = None, chat_id: str | None = None) -> bool:
