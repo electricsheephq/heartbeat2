@@ -2182,6 +2182,15 @@ class Poller:
         """Whether this one-time wake got a new time since its turn started; the time it already had isn't one."""
         return w.next_due_at is not None and w.next_due_at>(o.started_at or 0)
 
+    def said_already(self,w,o):
+        """The message of this wake from the last 24 hours that said the same as this turn's summary: its reply isn't sent again."""
+        # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
+        # A one-time wake speaks twice only if it was moved, so the second time is wanted (#408). So is every time of a
+        # repeating reminder the owner set, whatever its words (#425).
+        if not o.notify or not o.summary.strip() or w.kind=='at' or w.trigger_json.get('report_back') or is_owner(w) and w.kind in RECURRING_KINDS: return None
+        return next((x for x in self.store.list_occurrences(w.id,state='done') if x.delivered and x.summary_hash==o.summary_hash
+                     and x.ended_at is not None and 0<=self.clock.now()-x.ended_at<=86400),None)
+
     def later(self,w,o,args):
         """Put a one-time wake off from its own turn: (seconds until it comes back, a note for the agent).
 

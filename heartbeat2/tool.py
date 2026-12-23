@@ -1061,6 +1061,11 @@ class Tool:
             return dict(NOT_IN_FLIGHT)
         if scratch is not None: flight.scratch=scratch
         result={'ok':True,'clamped':clamps}
+        o=e.store.get_occurrence(o.wake_id,o.dedupe_key)
+        if not o.force_silent and not flight.owner_replied and (said:=e.said_already(w,o)):
+            result['not_sent']=(f"Your reply won't be sent: this summary is the same as at {datetime.fromtimestamp(said.ended_at,zone(e.policy.resolved_timezone())):%a %H:%M}, "
+                                'and the owner got that message. If they should hear it again, respond again with a summary that says what is new, or which time this is.')
+            if w.platform in LOCAL_SURFACES: result['not_sent']+=' Otherwise reply with exactly [SILENT]: this app window shows anything you write.'
         if w.kind=='at' and changes['next_check_s']:
             due,quiet=e.comes_back(w,changes['next_check_s'])
             e.store.set_meta('back_at:'+o.id,str(due))  # What the agent is told is what happens, however long the turn still runs.
