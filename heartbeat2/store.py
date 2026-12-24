@@ -541,8 +541,15 @@ class Store:
             return _record(Wake, self.connection.execute(
                 f"SELECT * FROM wakes WHERE id=? AND {self._host_filter('wakes.session_key')}", (wake_id,)).fetchone())
 
-    def list_wakes(self, session_key: str | None = None, *, status: str | None = None) -> list[Wake]:
+    def list_wakes(self, session_key: str | None = None, *, status: str | None = None,
+                   own_time: bool = False, kinds=None, where: str = '') -> list[Wake]:
         clauses, values = [self._host_filter('wakes.session_key')], []
+        if own_time:
+            clauses.append("json_extract(trigger_json,'$.own_time')")
+        if kinds is not None:
+            values.extend(sorted(kinds))
+            clauses.append(f"kind IN ({','.join('?' * len(kinds))})")
+        if where: clauses.append(where)
         if session_key is not None:
             clauses.append("session_key=?")
             values.append(session_key)
@@ -611,12 +618,16 @@ class Store:
                 + self._host_filter('w.session_key'), (wake_id, dedupe_key)).fetchone())
 
     def list_occurrences(self, wake_id: str | None = None, *, state: str | None = None,
-                         session_key: str | None = None) -> list[Occurrence]:
+                         session_key: str | None = None, unanswered_for: float | None = None) -> list[Occurrence]:
         clauses, values = [self._host_filter('w.session_key')], []
         for column, value in (("o.wake_id", wake_id), ("o.state", state), ("w.session_key", session_key)):
             if value is not None:
                 clauses.append(f"{column}=?")
                 values.append(value)
+        if unanswered_for is not None:  # Delivered longer ago than this, and not yet counted as engaged or ignored.
+            clauses.append("o.delivered AND ?-o.ended_at>? AND NOT EXISTS (SELECT 1 FROM meta WHERE value<>'' AND key IN "
+                           "('engaged:'||o.wake_id||'/'||o.dedupe_key,'ignored:'||o.wake_id||'/'||o.dedupe_key))")
+            values.extend((self.clock.now(), float(unanswered_for)))  # A huge setting doesn't fit SQLite's integers.
         with self._lock:
             return [_record(Occurrence, row) for row in self.connection.execute(
                 "SELECT o.* FROM occurrences o JOIN wakes w ON w.id=o.wake_id WHERE " +
@@ -1364,10 +1375,18 @@ class Store:
                     self._backfill_wake_threads(session)
             return updated
 
-    def list_sessions(self) -> list[Session]:
+    def list_sessions(self, *, platforms=None, busy: bool = False) -> list[Session]:
+        """Every tick calls this inside a write. Each row stepped gives up the GIL, so in a busy gateway a full
+        scan holds the write lock for seconds: callers that need few chats must filter here, not in Python."""
+        clauses, values = [self._host_filter('sessions.session_key')], []
+        if platforms is not None:
+            values.extend(sorted(platforms))
+            clauses.append(f"platform IN ({','.join('?' * len(values))})")
+        if busy:
+            clauses.append("busy_since IS NOT NULL")
         with self._lock:
             return [_record(Session, row) for row in self.connection.execute(
-                f"SELECT * FROM sessions WHERE {self._host_filter('sessions.session_key')} ORDER BY session_key")]
+                "SELECT * FROM sessions WHERE " + " AND ".join(clauses) + " ORDER BY session_key", values)]
 
     def add_event(self, kind: str, dedupe_key: str, payload: Any, *,
                   session_key: str | None = None, chat_id: str | None = None) -> bool:

@@ -329,6 +329,7 @@ class Policy:
             "max_lifetime_days": 3650,
             "max_reminder_days": 3650,
             "checkin_after_hours": 8760,
+            "engagement_window_hours": 8760,
             "own_time_hours": 168,
             "own_time_span_minutes": 180,
             "own_time_span_turns": 8,
