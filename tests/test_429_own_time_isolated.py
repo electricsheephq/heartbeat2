@@ -29,7 +29,12 @@ def test_a_fault_in_a_side_feature_does_not_hold_up_a_reminder(e, monkeypatch, c
     assert len(e.ctx.calls) == n + 1 and e.store.list_occurrences(r.id)[-1].state == 'claimed'
     assert e.store.get_meta('last_error') == 'ValueError'  # /pulse status shows it while it lasts
     assert sum('ValueError' in m for m in caplog.messages) == 1
-    monkeypatch.undo(); e.tick(); assert not e.store.get_meta('last_error')
+    with monkeypatch.context() as healthy:
+        def fine(): pass
+        fine.__name__ = part
+        healthy.setattr(e.intake if part == 'reap_postcards' else e, part, fine); e.tick(); assert not e.store.get_meta('last_error')
+    with caplog.at_level(logging.WARNING, 'heartbeat2'): e.tick()
+    assert sum('ValueError' in m for m in caplog.messages) == 2  # it came back, so it is logged again
 
 
 def test_two_faults_are_each_logged_once(e, monkeypatch, caplog):
@@ -39,6 +44,7 @@ def test_two_faults_are_each_logged_once(e, monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, 'heartbeat2'):
         for _ in range(3): e.tick(); e.clock.advance(5)
     assert [r.getMessage() for r in caplog.records if ' failed (' in r.getMessage()] == ['heartbeat2 own_time failed (ValueError)', 'heartbeat2 keep_warm failed (KeyError)']
+    assert e.store.get_meta('last_error') == 'ValueError'  # the first of them
     assert all(r.exc_info for r in caplog.records if ' failed (' in r.getMessage())
 
 

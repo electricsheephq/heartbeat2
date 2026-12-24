@@ -1543,9 +1543,8 @@ class Poller:
                            if item.trigger_json.get('own_time') and item.status_reason!='folded_own_time']
                 fallback=w if w is not None and w.status_reason!='folded_own_time' else next(iter(schedules),None)
                 w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
-            folded=s.get_wake(wid) if w is None else None  # Folded, and nothing else is left: take it up again (#429).
-            w=w or folded
             if w is None:
+                while s.get_wake(wid) is not None: wid+='_'  # Its old wake stayed with the chat it was folded into (#429).
                 s.create_wake(Wake(session.session_key,note,'self',id=wid,
                     platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
                     armed_session_id=session.current_session_id,creator='user',title='Own time',reason='Own time.',
@@ -1555,7 +1554,7 @@ class Poller:
             updates={}
             if w.note!=note: updates['note']=note
             # Every reason own time stops on its own comes back here, once this chat may have it again ('not_dm' is 0.4.1's).
-            reactivate=folded is not None or w.status in {'done','orphaned'} or w.status=='cancelled' and w.status_reason in {'settings','non_gateway','not_dm','dm_only','chat_off','not_opted_in'}
+            reactivate=w.status in {'done','orphaned'} or w.status=='cancelled' and w.status_reason in {'settings','non_gateway','not_dm','dm_only','chat_off','not_opted_in'}
             if w.trigger_json.get('hours')!=hours or w.trigger_json.get('floor',floor)!=floor or reactivate:
                 updates.update(base_interval_s=interval,eff_interval_s=interval,pacing_min_s=floor,
                                pacing_max_s=maximum,next_due_at=now+interval,

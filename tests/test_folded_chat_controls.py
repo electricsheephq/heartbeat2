@@ -91,28 +91,37 @@ def test_own_time_rearms_the_younger_fold_survivor(hosts, lineage, monkeypatch):
     assert store.get_wake(root.id).status_reason == 'folded_own_time'
 
 
-def test_a_folded_schedule_is_taken_up_again_when_no_other_is_left(hosts, lineage, monkeypatch):
+@pytest.mark.parametrize('root_on', [True, False])
+def test_a_chat_that_is_its_own_again_gets_its_own_schedule(hosts, lineage, monkeypatch, root_on):
+    """Its old wake stayed with the chat it was folded into. A second one under the same id failed on every tick (#429)."""
     engine, _ = hosts
     engine.ctx._manager.has_tui_message_injector = True
     monkeypatch.setattr(policy, 'local_injection_supported', lambda: True)
     store = engine.store
-    for key in (K0, K1):
+    def enter(key):
         bind(monkeypatch, engine, key, platform='desktop')
         assert engine.tool.identity().session_key == key
         assert store.cas_session(key, {'episode_id': ''}, episode_id=key, last_human_at=engine.clock.now())
         assert 'on in this chat' in pulse(engine, 'owntime on')
-    engine.own_time()
-    root, = store.list_wakes(K0)
-    younger, = store.list_wakes(K1)
-    governor.pause(engine, younger, 'fixture_rule')
-    lineage.child(K0, K1)
-    engine.reconcile()
-    engine.own_time()
-    assert store.get_wake(root.id).status_reason == 'folded_own_time'
-    assert store.get_wake(younger.id).status == 'paused'
+    enter(K0); enter(K1); engine.own_time()
+    root, = store.list_wakes(K0); child, = store.list_wakes(K1)
+    lineage.child(K0, K1); engine.reconcile(); engine.own_time()
+    assert store.get_wake(child.id).session_key == K0 and store.get_wake(child.id).status_reason == 'folded_own_time'
+    if not root_on:
+        bind(monkeypatch, engine, K0, platform='desktop'); assert 'off in this chat' in pulse(engine, 'owntime off'); engine.own_time()
 
-    store.connection.execute('DELETE FROM occurrences WHERE wake_id=?', (younger.id,))
-    store.connection.execute('DELETE FROM wakes WHERE id=?', (younger.id,))
-    for _ in range(2): engine.own_time()  # It inserted a second wake under the same id, on every tick (#429).
-    got, = store.list_wakes(K0)
-    assert got.id == root.id and (got.status, got.status_reason) == ('active', '') and got.next_due_at > engine.clock.now()
+    lineage.next_key.pop(K0); lineage.rows[K1] = {'parent_session_id': None}  # Hermes lost the link between the two.
+    engine._chat_keys.clear(); engine._missing_chat_keys.clear()
+    enter(K1)
+    versions = []
+    for _ in range(3):
+        engine.own_time(); versions.append([(w.id, w.version) for w in store.list_wakes(K0) + store.list_wakes(K1)])
+    assert versions[0] == versions[1] == versions[2]
+    assert [w.id for w in store.list_wakes(K0, status='active')] == ([root.id] if root_on else [])
+    own, = store.list_wakes(K1, status='active')
+    assert own.id != child.id and own.trigger_json['own_time'] and own.next_due_at > engine.clock.now()
+    assert store.get_wake(child.id).status_reason == 'folded_own_time'
+    assert 'off in this chat' in pulse(engine, 'owntime off'); engine.own_time()
+    assert not store.list_wakes(K1, status='active')
+    assert 'on in this chat' in pulse(engine, 'owntime on'); engine.own_time()
+    assert [w.id for w in store.list_wakes(K1, status='active')] == [own.id]

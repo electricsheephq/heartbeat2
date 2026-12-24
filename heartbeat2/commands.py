@@ -1038,7 +1038,7 @@ def _owntime(engine, key, rest):
             engine.store.set_meta('own_time_off:'+key, '1' if rest == 'off' else '')
             engine.store.set_meta('own_time_on:'+key, '1' if rest == 'on' else '')
         wid = 'owntime_'+hashlib.sha256(key.encode()).hexdigest()[:16]
-        if rest == 'on' and (wake := engine.store.get_wake(wid)) is not None:
+        if rest == 'on' and (wake := engine.store.get_wake(wid)) is not None and wake.session_key == key:
             _bind_builtin_destination(engine,wake,chat)
         if rest == 'off':
             # Off takes effect now, not at the next check: a turn queued or handed to the gateway but not yet started never
