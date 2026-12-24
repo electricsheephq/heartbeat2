@@ -538,6 +538,23 @@ class Poller:
             text=str(1+sum(int(line.split()[0]) for line in rest))+more
         self.notice(key,text)
 
+    def never_began(self,w,o,why='did not confirm its turn after three attempts'):
+        """Name the wake whose turn Hermes never began, once, on the owner's next turn (#436, #442)."""
+        chat=self.store.get_session(w.session_key)
+        if chat is None or not chat.enabled: return  # /pulse off ended it on purpose
+        if self.store.backend and one_shot(w) and (owner_class(w) or w.urgent): return  # The app's own failure notice says it.
+        from .wake_text import escape_text
+        mine=owner_class(w) or agreed_watcher(w)
+        asked=' the owner asked for' if mine else ''
+        if one_shot(w):
+            when=datetime.fromtimestamp(self.due_at(w,o),zone(self.policy.resolved_timezone()))
+            what,after=f'A one-time wake ({w.id}){asked}, due {when:%a %d %b %H:%M},',', and it will not run again'
+        else: what,after=f'A run of a {"watcher" if is_watcher(w) else "repeating wake"} ({w.id}){asked}',''
+        self.notice_first(99 if mine else 5,' never began: Hermes ',w.session_key,
+                          f'{what} never began: Hermes {why}{after}: "{escape_text(" ".join((w.title or w.note).split())[:120])}". '
+                          f'Tell the owner{"" if mine else " if it still matters"}.',
+                          ' more wake(s) never got their turn; pulse list shows them.')
+
     def ledger(self,wake,**counts):
         self.store.add_ledger(local_day(self.clock.now(),self.policy.resolved_timezone()),wake.id,**counts)
 
@@ -881,7 +898,7 @@ class Poller:
                     self._hold_awaiting_owner(w,o,since=o.claimed_at)
                     continue
                 s.cas_occurrence(o.wake_id,o.dedupe_key,'claimed','dead',attempt=o.attempt,error='ack_timeout')
-                self.notice(w.session_key,'A wake was not acknowledged after three attempts.')
+                self.never_began(w,o)
                 self.terminal_one_shot(w)
                 governor.error(self,s.get_wake(o.wake_id))
             else: self.refund_claimed(o,'ack_timeout')
@@ -2007,7 +2024,7 @@ class Poller:
             return
         if timeout=='ack_timeout':
             s.cas_occurrence(w.id,o.dedupe_key,'pending','dead',error='ack_timeout')
-            self.notice(w.session_key,'A wake was not acknowledged after three attempts.')
+            self.never_began(w,o)
             self.terminal_one_shot(s.get_wake(w.id))
             governor.error(self,s.get_wake(w.id))
             return
@@ -2172,6 +2189,7 @@ class Poller:
             if count>=5:
                 if self.supersede_claimed(o): return
                 s.cas_occurrence(w.id,o.dedupe_key,'claimed','dead',attempt=o.attempt,error='inject_failed')
+                if one_shot(w) or is_watcher(w): self.never_began(w,o,'refused it five times')  # A repeating wake just runs again.
                 self.terminal_one_shot(s.get_wake(w.id))
                 governor.error(self,s.get_wake(w.id))
             else: self.refund_claimed(o,'inject_failed')
