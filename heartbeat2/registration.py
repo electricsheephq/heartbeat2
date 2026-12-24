@@ -417,14 +417,14 @@ class Runtime:
                 inherited=policy.inherited_timezone()[0]
                 follow='' if policy.timezone or zone==inherited else zone or ''
                 wakes,now=engine.store.list_wakes(status='active'),self.clock.now()
-                with self._policy_lock:  # A refresh that read the old zone must not note it after this.
+                with self._policy_lock,engine.store.atomic():  # A refresh that read the old zone must not note it after this.
                     engine.store.set_followed_zone({'zone':follow,'inherited':{'app' if engine.store.backend else 'gateway':inherited},'at':float(now)} if follow else {})
                     # From here on it is stored, so the answer is ok. Another thread's refresh can't bring back the old zone here.
                     self._last_good=engine.policy=policy=replace(policy,followed_timezone=follow)
                     name,source=policy.timezone_source()
                     engine.store.zone_in_use(name)
                 off={key for key in {w.session_key for w in wakes} if (chat:=engine.store.get_session(key)) is not None and not chat.enabled}
-                moved=[] if policy.timezone else engine.move_to_zone(wakes,policy.resolved_timezone())
+                moved=[] if policy.timezone else engine.move_to_zone(wakes,policy.resolved_timezone(),name)
                 return {'ok':True,'zone':name,'source':source,'pinned':bool(policy.timezone),'moved':len(moved),'wakes':sorted(moved,key=lambda w:w['next'])[:10],
                         'one_time_waiting':sum(w.kind=='at' and owner_class(w) and (w.next_due_at or 0)>now and w.session_key not in off for w in wakes)}
         except Exception:

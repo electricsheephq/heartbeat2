@@ -601,3 +601,21 @@ def test_both_hosts_remember_the_zone_each_for_itself(hosts):
     assert rt.get_engine().store.zone_in_use()['before'] == SEOUL and app.get_engine().store.zone_in_use()['name'] == SEOUL
     app.policy(); assert app.get_engine().store.zone_in_use()['before'] == SEOUL
 
+
+def test_an_error_while_storing_leaves_nothing_behind(rt, monkeypatch):
+    e = rt.get_engine(); w = daily(e); home = due(e, w); rt.policy()
+    note = e.store.zone_in_use
+    monkeypatch.setattr(e.store, 'zone_in_use', lambda name='': 1 / 0 if name == BANGKOK else note(name))
+    assert rt.follow_timezone(BANGKOK)['ok'] is False and stored(e) is None and due(e, w) == home
+
+
+def test_a_later_call_wins_over_one_that_is_still_moving(rt, monkeypatch):
+    """Two callers at once: the first has stored its zone, the second runs in full, then the first goes on."""
+    e = rt.get_engine(); wakes = [daily(e), cron(e)]; move, inside = e.move_to_zone, []
+    def late(*args):
+        if not inside: inside.append(1); assert rt.follow_timezone(LONDON)['moved'] == 2
+        return move(*args)
+    monkeypatch.setattr(e, 'move_to_zone', late)
+    assert rt.follow_timezone(BANGKOK)['moved'] == 0
+    assert due(e, *wakes) == [at(LONDON, 2025, 10, 13, 18, 5)] * 2 and stored(e)['zone'] == LONDON
+

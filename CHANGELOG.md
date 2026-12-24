@@ -22,7 +22,7 @@
   - If you write just as a report-back turn starts, you can hear a held result twice.
   - Many of the agent's one-time wakes that can speak can still delay a reminder of yours, or an alert you asked for. If your recurring reminders alone need more than three quarters of the day's turns, they can lose up to a quarter to those wakes.
   - After a move, a cron wake due within about a day of a clock change in the new zone comes at its old time first and can come again at the new one that day; `every … at` wakes don't.
-  - After a long flight west, almost two days can lie between two daily reminders: each calendar day gets one. With several times a day, one can repeat or be left out on the travel day.
+  - After a long flight west, almost two days can lie between two daily reminders: each calendar day gets one. With several times a day, one can repeat or be left out on the travel day, and after a very long flight east a daily one can come twice on the day you land.
   - The limits listed for 0.7.1 and 0.7.0 still apply, except those about `/new` (#417) and changed quiet hours (#415).
 - Going back to 0.7.1 drops the agent's waiting one-time wakes on its first tick, as before, and loses the result of a silent turn that had answered but not ended.
 

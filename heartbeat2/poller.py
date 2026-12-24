@@ -1434,11 +1434,12 @@ class Poller:
         self.log.info('heartbeat2 wake %s: next time %.0f is off its local schedule in this zone, now %.0f',w.id,due,target)
         return self.store.get_wake(w.id)
 
-    def move_to_zone(self,wakes,tz):
-        """Move these wakes at once to a zone that was just stored, in a tick's short steps, and say which moved. A tick may get
+    def move_to_zone(self,wakes,tz,name):
+        """Move these wakes at once to the zone `name` that was just stored, in a tick's short steps, and say which moved. A tick may get
         to one first. An error here only leaves the rest to the next tick."""
         moved,listed=[],{w.id:w for w in wakes}
         def move(w):
+            if self.store.zone_in_use().get('name')!=name: return  # A later call went elsewhere.
             was=listed[w.id]
             w=self.follow_zone(w,tz,self.clock.now())
             if w.next_due_at not in (None,was.next_due_at) and local_neighbours(was,was.next_due_at,tz):
