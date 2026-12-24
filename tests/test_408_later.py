@@ -448,7 +448,7 @@ def test_quiet_hours_do_not_carry_a_put_off_past_the_limit_for_reminders(engine)
 
 @pytest.mark.parametrize('status, key, said', [
     ('cancelled', None, 'next_check ignored: this wake is already cancelled and does not come back'),
-    ('paused', 'later', 'Put off, but this wake is paused: it comes back only once it is resumed, about Sun 12:10 at the earliest. Nothing is sent now.'),
+    ('paused', 'later', 'Put off, but this wake is paused: it comes back only once it is resumed. Nothing is sent now.'),
     ('active', 'later', 'Put off: this same wake comes back about Sun 12:10. Nothing is sent now.')])
 def test_a_put_off_after_a_cancel_or_a_pause_in_the_same_turn_says_what_happens(engine, status, key, said):
     """#430: the answer promised a return that a cancel had already ruled out."""
