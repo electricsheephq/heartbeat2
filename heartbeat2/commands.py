@@ -736,7 +736,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                             target[name]=target.get(name,0)+value
                 active = [w for w in engine.store.list_wakes(key) if w.status in {'active','proposed','paused'}]
                 role_today = {w.id: _role_today(engine,w) for w in active if w.role}  # read once: header and rows agree
-                silent = engine.store.silent_promise_turns_today(key,engine.policy.resolved_timezone())
+                silent = min(engine.store.silent_promise_turns_today(key,engine.policy.resolved_timezone()),daily['model_turns'])
                 silent = f' ({silent} silent follow-up{"s" if silent!=1 else ""})' if silent else ''
                 next_due = min((x for w in active if w.status=='active' and not is_keep_warm(w) and not _resting(engine,w,role_today.get(w.id)) and not _sleeping(engine,w)
                                 for x in (w.next_due_at,w.deadline_at) if x is not None),default=None)

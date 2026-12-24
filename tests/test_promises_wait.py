@@ -720,6 +720,15 @@ def errs(e, turn_id='turn'):
     e.intake.on_session_end(session_id='sid', turn_id=turn_id, completed=False, failed=True, interrupted=False)
 
 
+def test_a_silent_turn_the_provider_refused_is_not_counted(engine, monkeypatch):
+    """Its model turn was given back, so the status doesn't name it either."""
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    e = engine; line = lambda: next(x for x in commands.handle('status', SimpleNamespace(get_engine=lambda: e)).split('\n') if x.startswith('Today:'))
+    mute(e); w = arm(e); e.tick(); start(e); errs(e)
+    assert row(e, w).held_reason.startswith('message_held:') and 'model wakes 0/24 ·' in line()
+    assert e.store.silent_promise_turns_today(KEY, e.policy.resolved_timezone()) == 0
+
+
 def works_again(e):
     e.intake.human(KEY, 'telegram'); e.intake.pre_llm_call(session_id='sid', turn_id='again', user_message='Hi', platform='telegram')
     e.intake.post_api_request(session_id='sid', turn_id='again', usage={}); e.intake.on_session_end(session_id='sid', turn_id='again', completed=True, failed=False, interrupted=False)

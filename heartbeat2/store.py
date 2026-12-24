@@ -749,7 +749,8 @@ class Store:
         now = self.clock.now(); day = local_day(now, timezone)
         with self._lock:
             rows = self.connection.execute("SELECT w.*, o.started_at AS began FROM occurrences o JOIN wakes w ON w.id=o.wake_id WHERE w.session_key=? AND o.started_at>? "
-                                           f"AND (o.held_reason LIKE 'message_held:%' OR o.held_reason LIKE 'reported:%') AND {self._host_filter('w.session_key')}", (key, now - 90000)).fetchall()
+                                           f"AND (o.held_reason LIKE 'message_held:%' OR o.held_reason LIKE 'reported:%') AND {self._host_filter('w.session_key')} "
+                                           "AND NOT EXISTS (SELECT 1 FROM meta r WHERE r.key='model_refunded:'||o.wake_id||'/'||o.dedupe_key AND r.value='1')", (key, now - 90000)).fetchall()
         return sum(local_day(row['began'], timezone) == day and is_promise(_record(Wake, row)) for row in rows)
 
     def add_fallback_message(self, key, timezone):
