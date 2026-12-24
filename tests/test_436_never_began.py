@@ -103,8 +103,30 @@ def test_many_of_the_agents_own_become_one_count_and_the_owners_are_all_named(e)
     assert sum('"Theirs ' in line for line in told) == 8
 
 
-@pytest.mark.parametrize('creator, lines', [('user', 0), ('agent', 1)])
-def test_the_app_names_only_what_it_has_no_failure_notice_for(e, creator, lines):
+@pytest.mark.parametrize('creator, via, lines', [('user', 'plugin:chat', 0), ('user', '', 1), ('agent', 'plugin:chat', 1)])
+def test_the_app_names_only_what_it_has_no_failure_notice_for(e, creator, via, lines):
+    e.policy = replace(e.policy, notify_via=via)
     w = reminder(e, creator=creator); e.store.set_meta('host:' + KEY, 'backend'); e.store.backend = True
     e.never_began(w, None)
     assert len(notices(e)) == lines
+
+
+@pytest.mark.parametrize('trigger', [{'report_back': True}, {'keep_warm': True}, {'own_time': True}])
+def test_heartbeats_own_wakes_are_not_named(e, trigger):
+    """They come again by themselves: the report-back with the next held result, the others on their own rhythm."""
+    w = arm(e, 'at' if 'report_back' in trigger else 'every', trigger_json={'builtin': True, 'at': e.clock.now(), 'every': '1h', **trigger})
+    e.never_began(w, None); assert not notices(e)
+
+
+def test_a_role_and_a_silence_check_are_named_for_what_they_are(e):
+    role, silent = arm(e, 'every', role='Gardener'), arm(e, 'owner_silent', trigger_json={'after': '3h'})
+    e.never_began(role, None); e.never_began(silent, None)
+    assert notices(e)[0].startswith(f'A run of a role ({role.id}) never began') and notices(e)[1].startswith(f'A run of a silence check ({silent.id}) never began')
+
+
+def test_a_refused_silence_check_is_named(e):
+    """It has no second run while the owner stays silent."""
+    session(e, episode_id='e1', last_human_at=e.clock.now() - 4 * 3600)
+    w = arm(e, 'owner_silent', trigger_json={'after': '3h'}, note='Ask how the exam went.')
+    refused(e, 8); assert [o.state for o in e.store.list_occurrences(w.id)] == ['dead']
+    line, = notices(e); assert line.startswith(f'A run of a silence check ({w.id}) never began') and '"Ask how the exam went."' in line

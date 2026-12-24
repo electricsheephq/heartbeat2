@@ -542,14 +542,17 @@ class Poller:
         """Name the wake whose turn Hermes never began, once, on the owner's next turn (#436, #442)."""
         chat=self.store.get_session(w.session_key)
         if chat is None or not chat.enabled: return  # /pulse off ended it on purpose
-        if self.store.backend and one_shot(w) and (owner_class(w) or w.urgent): return  # The app's own failure notice says it.
+        if w.trigger_json.get('builtin'): return  # HeartBeat's own wakes, such as the report-back, come again by themselves.
+        if self.store.backend and self.policy.notify_via and one_shot(w) and (owner_class(w) or w.urgent): return  # Its failure notice says it.
         from .wake_text import escape_text
         mine=owner_class(w) or agreed_watcher(w)
         asked=' the owner asked for' if mine else ''
         if one_shot(w):
             when=datetime.fromtimestamp(self.due_at(w,o),zone(self.policy.resolved_timezone()))
             what,after=f'A one-time wake ({w.id}){asked}, due {when:%a %d %b %H:%M},',', and it will not run again'
-        else: what,after=f'A run of a {"watcher" if is_watcher(w) else "repeating wake"} ({w.id}){asked}',''
+        else:
+            kind='role' if w.role else 'watcher' if is_watcher(w) else 'silence check' if w.kind=='owner_silent' else 'repeating wake'
+            what,after=f'A run of a {kind} ({w.id}){asked}',''
         self.notice_first(99 if mine else 5,' never began: Hermes ',w.session_key,
                           f'{what} never began: Hermes {why}{after}: "{escape_text(" ".join((w.title or w.note).split())[:120])}". '
                           f'Tell the owner{"" if mine else " if it still matters"}.',
@@ -2189,7 +2192,7 @@ class Poller:
             if count>=5:
                 if self.supersede_claimed(o): return
                 s.cas_occurrence(w.id,o.dedupe_key,'claimed','dead',attempt=o.attempt,error='inject_failed')
-                if one_shot(w) or is_watcher(w): self.never_began(w,o,'refused it five times')  # A repeating wake just runs again.
+                if w.kind not in RECURRING_KINDS: self.never_began(w,o,'refused it five times')  # A repeating wake just runs again.
                 self.terminal_one_shot(s.get_wake(w.id))
                 governor.error(self,s.get_wake(w.id))
             else: self.refund_claimed(o,'inject_failed')
