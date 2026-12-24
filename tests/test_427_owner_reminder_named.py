@@ -77,6 +77,7 @@ def test_older_messages_do_not_pause_it_again(e, added, go_on):
     while e.store.get_wake(w.id).status == 'active':
         e.clock.advance(600); before = len(e.ctx.calls); e.tick()
         if len(e.ctx.calls) > before: start(e); respond(e, outcome='progress', notify=True, summary='Stretch!'); close(e)
+    assert e.store.get_wake(w.id).status_reason == 'governor:ignored'
     pulse(e, f'{go_on} {w.id}'); e.policy = replace(e.policy, max_messages_per_day=0)
     for _ in range(40): e.clock.advance(600); e.tick()
     got = e.store.get_wake(w.id); assert (got.status, got.ignored_streak) == ('active', 0)
@@ -118,6 +119,7 @@ def test_a_turn_the_owner_did_not_start_gets_neither_line(e, added):
     e.intake.pre_llm_call(session_id='sid', turn_id='last', user_message='hello', platform='telegram')
     e.store.set_meta('card:' + w.id, 'ignored'); e.store.set_meta('limit_skip:' + other.id, before)
     e.intake.gateway_platform_event(platform='telegram', event_type='reaction', payload={'chat_id': 'unit', 'emoji': 'ok'})
+    assert e.store.get_meta('human_context:' + KEY)
     told = str(e.intake.pre_llm_call(session_id='sid', turn_id='auto', user_message='go on', platform='telegram'))
     assert w.id not in told and other.id not in told
     told = hears(e, 'owner'); assert w.id in told and other.id in told
@@ -169,6 +171,12 @@ def test_only_the_owners_own_recurring_reminders_are_named(e, added):
     assert e.store.get_wake(agents.id).gated_skips and e.store.get_wake(theirs.id).gated_skips
     line, = [line for line in hears(e).splitlines() if 'skipped' in line]
     assert theirs.id in line
+
+
+def test_runs_skipped_before_a_pause_are_named_once_it_goes_on(e, added):
+    e.policy = replace(e.policy, max_messages_per_day=0); w = added(DAILY); assert not runs(e, w)
+    pulse(e, 'pause ' + w.id); assert w.id not in hears(e, 'one')
+    pulse(e, 'resume ' + w.id); assert '1 run of the owner' in hears(e, 'two')
 
 
 def test_a_cancelled_reminder_is_not_named(e, added):
