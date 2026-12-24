@@ -61,7 +61,8 @@ EVENTS={'kanban_task_completed':'kanban_completed','kanban_task_blocked':'kanban
 
 JOB_CHANGE_REFUSED=('Nothing was saved. In a turn you started yourself, Hermes would show the owner a card for this and hold the chat '
                     'until they tap it. Do not retry, and do not remove a job to replace it. If this matters, ask the owner in your '
-                    'reply (respond with notify=true) and do it when they answer.')
+                    'reply (respond with notify=true), and put the question in the summary too: while messages are held, only '
+                    'the summary reaches them. Do it when they answer.')
 
 
 @lru_cache(maxsize=1)
