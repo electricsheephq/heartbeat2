@@ -2288,6 +2288,7 @@ class Poller:
             if w.kind not in RECURRING_KINDS and not (asked(w) and (w.kind=='owner_silent' or o.payload_json)) or s.get_meta(mark): return
             s.set_meta(mark,'1')
             what,again,once='watcher' if is_watcher(w) else 'repeating wake','',' You are told this once, until a run of it is answered.'
+            if w.max_fires is not None and w.fires>=w.max_fires: again,once=' and will not run again',''  # end_max_fires retires it next.
         from .wake_text import escape_text
         when=datetime.fromtimestamp(o.started_at or self.clock.now(),zone(self.policy.resolved_timezone()))
         text=(f'A {what} ({w.id}){" the owner asked for" if asked(w) else ""} ran {when:%a %d %b %H:%M} and ended without an answer: '

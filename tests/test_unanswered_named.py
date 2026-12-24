@@ -280,3 +280,17 @@ def test_the_owners_one_time_wake_keeps_its_own_notice_only(engine):
 def test_a_message_that_waits_behind_the_turn_does_not_answer_it(engine):
     e = engine; w = arm(e); begin(e, w); e.intake.human(KEY, 'telegram'); close(e)
     assert told(e).count(w.id) == 1
+
+
+def test_a_spent_max_fires_wake_says_that_it_will_not_run_again(engine):
+    """Its last run was the last chance: the agent must not wait for another one."""
+    e = engine; w = make(e, 'agreed watcher', max_fires=1); unanswered(e, w)
+    assert e.store.get_wake(w.id).status == 'done'
+    text = told(e)
+    assert w.id in text and 'will not run again' in text and 'until a run of it is answered' not in text
+
+
+def test_a_max_fires_wake_with_runs_left_does_not_say_so(engine):
+    e = engine; w = make(e, 'agreed watcher', max_fires=2); unanswered(e, w)
+    text = told(e)
+    assert w.id in text and 'will not run again' not in text and 'until a run of it is answered' in text
