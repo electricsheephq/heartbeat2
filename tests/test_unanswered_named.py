@@ -119,7 +119,7 @@ def test_a_repeating_one_is_named_once_until_a_run_is_answered(engine, between, 
     e = engine; w = make(e, kind)
     for _ in range(3): unanswered(e, w); e = between(e)
     first = told(e); assert first.count(w.id) == 1 and 'without an answer' in first and '"Check the task."' in first
-    assert 'will not run again' not in first
+    assert 'will not run again' not in first and 'told this once' in first
     unanswered(e, w); e = between(e); assert w.id not in told(e)
     answered(e, w); e = between(e); assert w.id not in told(e)
     for _ in range(2): unanswered(e, w); e = between(e)
@@ -167,7 +167,7 @@ def test_many_wakes_leave_room_for_other_notices(engine):
     e = engine; e.policy = replace(e.policy, max_model_wakes_per_day=100); e.notice(KEY, 'Something else.')
     wakes = [arm(e, id=f'w_{n:02}', next_due_at=e.clock.now() + 700 * n) for n in range(30)]
     for w in wakes: unanswered(e, w)
-    waiting = json.loads(e.store.get_meta('notice:' + KEY)); assert len(waiting) == 7
+    waiting = json.loads(e.store.get_meta('notice:' + KEY)); assert sum('without an answer' in n for n in waiting) == 6
     out = told(e); assert 'Something else.' in out and all(out.count(w.id) == 1 for w in wakes[:5] + wakes[10:])
     assert told(e).count('w_') == 0
 

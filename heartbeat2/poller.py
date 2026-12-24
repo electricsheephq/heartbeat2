@@ -40,6 +40,8 @@ EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 # An owner's one-time wake whose turn never answered comes back this soon, and this often.
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
+# So many turns that ended without an answer are named one by one until the owner writes; the rest only by id.
+UNANSWERED_NAMED, UNANSWERED_MORE = 5, 'More wakes ended without an answer; check what they did, and tell the owner if it still matters: '
 CUT_OFF = {'restart': 'A restart', 'failed': 'An error'}  # a turn's end that nobody chose
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
@@ -2269,6 +2271,32 @@ class Poller:
         self.notice(w.session_key,f'A one-time wake ({w.id}) ended without an answer and will not be tried again: '
                     f'"{escape_text(" ".join(w.note.split())[:120])}". Tell the owner if it still matters.')
         return False
+
+    def name_unanswered(self,w,o):
+        """Leave the agent one notice about a turn that ended without `respond`; for a repeating wake, one until a run is answered.
+
+        Only its own one-time wakes, and what the owner set or asked for; nothing where the wake or the chat was stopped meanwhile."""
+        s,chat,mark=self.store,self.store.get_session(w.session_key),'unanswered:'+w.id
+        if s.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS or not chat.enabled or w.status!='active': return
+        if one_shot(w):
+            if owner_class(w) or w.role or self.put_offs_left(w) is None: return
+            what,again,once='one-time wake',' and will not run again',''
+        else:
+            watcher=is_watcher(w) and bool(o.payload_json) and (owner_class(w) or agreed_watcher(w))
+            if not (watcher or owner_class(w) and w.kind in {'every','cron'}) or s.get_meta(mark): return
+            s.set_meta(mark,'1')
+            what,again,once='watcher' if watcher else 'repeating wake','',' You are told this once, until a run of it is answered.'
+        from .wake_text import escape_text
+        when=datetime.fromtimestamp(o.started_at or self.clock.now(),zone(self.policy.resolved_timezone()))
+        text=(f'A {what} ({w.id}){"" if one_shot(w) else " the owner asked for"} ran {when:%a %d %b %H:%M} and ended without an answer: '
+              f'"{escape_text(" ".join(w.note.split())[:120])}". Its final reply was not sent. It may have done its work{again}: '
+              f'check what is already done, and tell the owner if it still matters.{once}')
+        waiting=json.loads(s.get_meta('notice:'+w.session_key) or '[]')
+        if sum('ended without an answer: "' in n for n in waiting)>=UNANSWERED_NAMED:  # Many of them must not push other notices out.
+            more=next((n for n in waiting if n.startswith(UNANSWERED_MORE)),UNANSWERED_MORE)
+            s.set_meta('notice:'+w.session_key,json.dumps([n for n in waiting if n!=more]))
+            text=UNANSWERED_MORE+', '.join([i for i in more[len(UNANSWERED_MORE):].split(', ') if i not in {'',w.id}][-19:]+[w.id])
+        self.notice(w.session_key,text)
 
     def end_max_fires(self,w):
         """Retire a spent cap once the last running turn has settled. A one-time wake ends by itself, so a cap says nothing more."""
