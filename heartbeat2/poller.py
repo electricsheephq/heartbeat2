@@ -525,7 +525,7 @@ class Poller:
     def notice(self,key,text):
         name='notice:'+key
         current=json.loads(self.store.get_meta(name) or '[]')
-        if text not in current: self.store.set_meta(name,json.dumps((current+[text])[-20:]))
+        if text not in current: self.store.set_meta(name,json.dumps((current+[text])[-30:]))
 
     def notice_first(self,most,alike,key,text,more):
         """The first of these by name, and one line with the count of the rest: the list of notices is short, and others need it too."""
@@ -2243,11 +2243,13 @@ class Poller:
                 return
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
-            told=not self._nothing_done(o) if owner_class(w) else is_promise(w) and (chat:=self.store.get_session(w.session_key)) is not None and bool(chat.enabled)  # /pulse off ended it on purpose
+            chat=self.store.get_session(w.session_key); on=chat is not None and bool(chat.enabled)  # /pulse off ended it on purpose
+            told=not self._nothing_done(o) if owner_class(w) else is_promise(w) and on
+            cut=o.error in CUT_OFF or o.error in {'interrupted','no_session_end'}  # The last two: nobody said why, or that it ended.
             # A provider error has its own notice (interrupt), and so has an urgent wake in an app, unless the app itself ended the turn.
-            silent=(self._silent_promise(w,o) and not o.error.startswith('provider_error:')
+            silent=(on and self._silent_promise(w,o) and not o.error.startswith('provider_error:')
                     and not (self.store.backend and w.urgent and o.error!='app_invalidation'))
-            if ended and o.state=='interrupted' and not o.delivered and (silent or told and o.error in CUT_OFF and not self.store.backend):
+            if ended and o.state=='interrupted' and not o.delivered and (silent or told and cut and not self.store.backend):
                 if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
                     from .wake_text import escape_text
                     # Nothing mutes a wake whose turns all fail, so there can be many; the owner's own are all named.
@@ -2470,7 +2472,7 @@ class Poller:
             more=next((n for n in waiting if n.startswith(UNANSWERED_MORE)),UNANSWERED_MORE)
             ids=[i for i in more[len(UNANSWERED_MORE):].split(', ') if i not in {'',named[out]}]+[named[out]]
             waiting=[n for n in waiting if n not in {out,more}]+[UNANSWERED_MORE+', '.join(sorted(ids,key=lambda i:asked(s.get_wake(i)))[-20:])]
-        s.set_meta('notice:'+w.session_key,json.dumps(waiting[-20:]))
+        s.set_meta('notice:'+w.session_key,json.dumps(waiting[-30:]))
 
     def end_max_fires(self,w):
         """Retire a spent cap once the last running turn has settled. A one-time wake ends by itself, so a cap says nothing more."""

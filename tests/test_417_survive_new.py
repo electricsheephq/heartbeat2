@@ -209,10 +209,10 @@ def test_stop_and_then_new_at_once_leaves_it_stopped(engine, first):
     engine.clock.advance(2); new(engine); assert (status(engine, w), engine.store.get_wake(w.id).status_reason) == ('failed', 'interrupted:owner_interrupted')
 
 
-def test_new_in_a_group_ends_the_running_turn_as_before(engine):
+def test_new_in_a_group_ends_the_running_turn_and_it_is_named(engine):
     engine.policy = replace(engine.policy, dm_only=False); session(engine, chat_type='group'); w = arm(engine, creator='user')
     engine.tick(); start(engine); cut(engine, 'stop hook'); got = engine.store.get_wake(w.id)
-    assert (got.status, got.status_reason, got.armed_session_id) == ('failed', 'interrupted:interrupted', 'sid') and 'cut off' not in owner(engine)
+    assert (got.status, got.status_reason, got.armed_session_id) == ('failed', 'interrupted:interrupted', 'sid') and owner(engine).count('cut off a one-time wake (' + w.id) == 1
 
 
 def test_a_reminder_that_opens_the_new_conversation_itself_is_said_there(engine):

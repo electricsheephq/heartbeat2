@@ -833,13 +833,13 @@ def test_a_silent_turn_that_ends_in_any_other_way_is_named_once_too(engine, betw
 
 @pytest.mark.parametrize('how', ['owner_interrupted', 'interrupted', 'no_session_end'])
 @pytest.mark.parametrize('case', ['answered', 'chose silence', 'could speak'])
-def test_one_that_answered_or_could_speak_is_not_named(engine, how, case):
+def test_one_that_answered_or_that_the_owner_stopped_while_it_could_speak_is_not_named(engine, how, case):
     e = engine
     if case != 'could speak': mute(e)
     w = arm(e); e.tick(); start(e)
     if case != 'could speak': respond(e, notify=case == 'answered')
     ends(e, how); told = owner_writes(e) + owner_writes(e)
-    assert 'cut off' not in told and told.count('The parcel is at the depot.') == (case == 'answered')
+    assert told.count('cut off') == (case == 'could speak' and how != 'owner_interrupted') and told.count('The parcel is at the depot.') == (case == 'answered')
 
 
 CUT_BY = {'failed': 'An error', 'restart': 'A restart', 'shutdown': 'A restart'}
@@ -961,3 +961,28 @@ def test_in_an_app_chat_a_result_it_gave_is_all_that_is_told(app, how):
     assert a.e.tool.handle({'action': 'respond', 'outcome': 'done', 'notify': True, 'summary': 'The parcel is at the depot.'}, session_id=CHAT)['ok']
     a.e.interrupt(a.e.store.list_occurrences(a.wid)[-1], how); told = a.told(1)
     assert told.count('The parcel is at the depot.') == 1 and 'cut off' not in told and a.sent() == [] and a.wid not in a.told(2)
+
+
+@pytest.mark.parametrize('whose', ["the agent's", "the owner's"])
+@pytest.mark.parametrize('error', ['interrupted', 'no_session_end'])
+def test_a_turn_that_nobody_reported_the_end_of_is_named(engine, whose, error):
+    """An interruption without a reason, or a turn whose end never came: neither is run again, so somebody has to say so."""
+    e = engine; w = arm(e, owner_requested=whose == "the owner's"); e.tick(); start(e)
+    e.intake.pre_api_request(session_id='sid', turn_id='turn', conversation_history=[]); e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    o, = e.store.list_occurrences(w.id, state='started'); e.interrupt(o, error); e.tick(); assert status(e, w) == 'failed'
+    told = owner_writes(e); assert told.count(w.id) == 1 and f'An interruption cut off a one-time wake ({w.id})' in told
+    assert w.id not in owner_writes(e)
+
+
+def test_pulse_off_says_nothing_about_a_silent_turn_either(engine, monkeypatch):
+    e = engine; limit(e, max_messages_per_day=0); w = arm(e); e.tick(); start(e)
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    pulse = lambda word: commands.handle(word, SimpleNamespace(get_engine=lambda: e))
+    pulse('off'); e = cut(e, 'failed'); pulse('on'); e.tick(); assert status(e, w) != 'active' and w.id not in owner_writes(e)
+
+
+def test_the_owners_own_stays_named_beside_every_other_kind_of_notice(engine):
+    """Cut off, unanswered and expired ones each have a bound of their own; together they must not push the owner's line out."""
+    e = engine; e.notice(KEY, 'A restart cut off a one-time wake (w_owner) the owner asked for: "The passport."')
+    for n in range(23): e.notice(KEY, f'Another line, number {n}.')
+    assert 'w_owner' in owner_writes(e)

@@ -178,3 +178,13 @@ def test_quiet_off_does_not_hurry_a_prompt_that_hermes_refused(e, monkeypatch, t
     for _ in range(2):  # The first tick after it gives the row another reason.
         commands.handle('quiet off', SimpleNamespace(get_engine=lambda: e)); assert e.store.get_meta('not_before:' + o.id) == later
         e.tick()
+
+
+def test_quiet_off_frees_one_held_until_the_end_of_quiet_for(e, monkeypatch):
+    """`/pulse quiet for 1h` inside the usual quiet hours holds a reminder asked for then until that hour is over."""
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    run = lambda word: commands.handle(word, SimpleNamespace(get_engine=lambda: e))
+    e.clock.wall = at('14T23:00'); run('quiet for 1h'); w = arm(e); e.tick(); o, = e.store.list_occurrences(w.id)
+    until = json.loads(e.store.get_meta('quiet:' + KEY))['until']; e.store.set_meta('not_before:' + o.id, str(until))
+    session(e, paused_until=e.clock.now() + 60); e.tick(); assert e.store.list_occurrences(w.id)[-1].error == 'session_paused'
+    run('quiet off'); assert not e.store.get_meta('not_before:' + o.id)

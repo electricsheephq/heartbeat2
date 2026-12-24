@@ -1358,7 +1358,7 @@ class Store:
         before, child = pair('notice:')
         if child:
             notices = list(dict.fromkeys(json.loads(before or '[]')+json.loads(child)))
-            self.set_meta('notice:'+root,_json(notices[-20:]))
+            self.set_meta('notice:'+root,_json(notices[-30:]))
         before, child = pair('switched_notice:')
         if child: self.set_meta('switched_notice:'+root,str(int(before or 0)+int(child)))
 
