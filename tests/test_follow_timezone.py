@@ -95,6 +95,7 @@ def test_there_and_back(rt):
         'ok': True, 'zone': BANGKOK, 'source': 'another plugin', 'pinned': False, 'moved': 2, 'one_time_waiting': 0,
         'wakes': [{'id': wakes[0].id, 'title': 'Tablets', 'next': there[0]}, {'id': wakes[1].id, 'title': 'Walk the dog.', 'next': there[1]}]}
     assert due(e, *wakes) == there and stored(e) == {'zone': BANGKOK, 'inherited': SEOUL, 'at': NOON}
+    assert rt.wake_status([wakes[0].id])[wakes[0].id]['due'] == '2025-10-13T18:05:00+07:00'
     e.tick()
     assert due(e, *wakes) == there
     back = call(SEOUL)
@@ -399,6 +400,16 @@ def test_a_tick_between_the_steps_moves_nothing_twice(rt, monkeypatch):
     finally: runner.close()
     assert answer['moved'] == 3 and [w['next'] for w in answer['wakes']] == due(e, *wakes) == [at(BANGKOK, 2025, 10, 13, 18, 5)] * 3
     assert [fires(e, w) for w in wakes] == [0] * 3
+
+
+def test_an_error_while_moving_leaves_the_rest_to_the_next_tick(rt, monkeypatch):
+    e = rt.get_engine(); wakes = [daily(e), daily(e)]; step, calls = e.step, []
+    with monkeypatch.context() as m:
+        m.setattr(e, 'step', lambda fn: step(fn) if not calls.append(1) and len(calls) < 2 else 1 / 0)
+        answer = rt.follow_timezone(BANGKOK)
+    assert (answer['ok'], answer['zone'], answer['moved']) == (True, BANGKOK, 1)
+    e.tick()
+    assert due(e, *wakes) == [at(BANGKOK, 2025, 10, 13, 18, 5)] * 2
 
 
 def test_a_tick_that_began_before_the_call_does_not_move_them_back(rt):

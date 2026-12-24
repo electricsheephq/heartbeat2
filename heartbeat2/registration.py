@@ -393,6 +393,7 @@ class Runtime:
         wins (`pinned`). Cron and `every … at` wakes move to their local time there, one-time reminders keep their moment.
         `ok` false: nothing was stored. `moved`, `wakes` (the next ten) and `one_time_waiting` cover only the wakes of this host
         (gateway or app backend); the profile's other host moves its own on its next tick."""
+        from dataclasses import replace
         from .policy import known_zone
         refuse=lambda error: {'ok':False,'error':error}
         try:
@@ -402,15 +403,17 @@ class Runtime:
             with home_scope(self.home):
                 engine=self.get_engine()
                 if not engine.eligible(): return refuse(serving.REASONS[serving.NO_GATEWAY])
-                engine.refresh()
-                if not (self.zone_read or engine.policy.timezone): return refuse("Hermes' time zone could not be read")
-                inherited=engine.policy.inherited_timezone()[0]
-                wakes=engine.store.list_wakes(status='active')
-                engine.store.set_followed_zone('' if engine.policy.timezone or zone==inherited else zone or '',inherited)
-                moved=engine.move_to_zone(wakes)
-                name,source=engine.policy.timezone_source()
-                now=self.clock.now()
-                return {'ok':True,'zone':name,'source':source,'pinned':bool(engine.policy.timezone),'moved':len(moved),'wakes':sorted(moved,key=lambda w:w['next'])[:10],
+                policy=self.policy()
+                if not (self.zone_read or policy.timezone): return refuse("Hermes' time zone could not be read")
+                inherited=policy.inherited_timezone()[0]
+                follow='' if policy.timezone or zone==inherited else zone or ''
+                wakes,now=engine.store.list_wakes(status='active'),self.clock.now()
+                engine.store.set_followed_zone(follow,inherited)
+                # From here on it is stored, so the answer is ok. Another thread's refresh can't bring back the old zone here.
+                self._last_good=engine.policy=policy=replace(policy,followed_timezone=follow)
+                name,source=policy.timezone_source()
+                moved=[] if policy.timezone else engine.move_to_zone(wakes,policy.resolved_timezone())
+                return {'ok':True,'zone':name,'source':source,'pinned':bool(policy.timezone),'moved':len(moved),'wakes':sorted(moved,key=lambda w:w['next'])[:10],
                         'one_time_waiting':sum(w.kind=='at' and not w.trigger_json.get('builtin') and (w.next_due_at or 0)>now for w in wakes)}
         except Exception:
             LOG.warning('heartbeat2 could not follow the time zone',exc_info=True)
