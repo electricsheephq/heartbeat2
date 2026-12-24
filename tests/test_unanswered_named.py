@@ -26,6 +26,7 @@ def respond(e, **args):
 
 def begin(e, w):
     """The wake's next run, up to the start of its turn."""
+    if w.kind == 'owner_silent': e.intake.human(KEY, 'telegram')  # once per silence
     n = len(e.ctx.calls); due = e.store.get_wake(w.id).next_due_at
     e.clock.advance(max(601, (due or 0) - e.clock.now() + 1)); e.tick()
     assert len(e.ctx.calls) == n + 1; start(e)
@@ -89,14 +90,15 @@ def always_matches(e):
 
 
 def make(e, kind, **changes):
-    always_matches(e)
-    trigger = {'every': {}, 'cron': {'cron': '0 * * * *'}}.get(kind, {'path': 'build.log'})
+    always_matches(e); agents = kind.startswith("agent's "); kind = kind.removeprefix("agent's ")
+    trigger = {'every': {}, 'self': {}, 'cron': {'cron': '0 * * * *'}, 'owner_silent': {'after': '10m'}}.get(kind, {'path': 'build.log'})
     if kind == 'agreed watcher': changes = {'owner_requested': True, **changes}
-    elif kind != 'own': changes = {'creator': 'user', **changes}
-    return arm(e, kind if kind in {'every', 'cron'} else 'file', trigger_json=trigger, **changes)
+    elif not agents: changes = {'creator': 'user', **changes}
+    return arm(e, kind if kind in {'every', 'cron', 'self', 'owner_silent'} else 'file', trigger_json=trigger, **changes)
 
 
-REPEATING = ['every', 'cron', 'agreed watcher', "owner's watcher"]
+AGENTS = ["agent's every", "agent's cron", "agent's self"]  # nothing says whether the owner asked for one of these
+REPEATING = ['every', 'cron', 'agreed watcher', "owner's watcher", 'owner_silent', *AGENTS]
 
 
 # --- named -----------------------------------------------------------------------------------------------------------
@@ -120,6 +122,7 @@ def test_a_repeating_one_is_named_once_until_a_run_is_answered(engine, between, 
     for _ in range(3): unanswered(e, w); e = between(e)
     first = told(e); assert first.count(w.id) == 1 and 'without an answer' in first and '"Check the task."' in first
     assert 'will not run again' not in first and 'told this once' in first
+    assert ('the owner asked for' in first) == (kind not in AGENTS)
     unanswered(e, w); e = between(e); assert w.id not in told(e)
     answered(e, w); e = between(e); assert w.id not in told(e)
     for _ in range(2): unanswered(e, w); e = between(e)
@@ -172,6 +175,36 @@ def test_many_wakes_leave_room_for_other_notices(engine):
     assert told(e).count('w_') == 0
 
 
+def lines(e): return [n for n in json.loads(e.store.get_meta('notice:' + KEY)) if 'without an answer' in n]
+
+
+def test_a_wake_that_answers_only_now_and_then_leaves_room_for_others(engine):
+    e = engine; e.policy = replace(e.policy, max_model_wakes_per_day=100); w = make(e, "agent's every")
+    for n in range(8):
+        unanswered(e, w); assert len(lines(e)) == min(n + 1, 6)
+        answered(e, w); assert len(lines(e)) == min(n + 1, 6)
+    other = make(e, "agent's every", note='The daily one.'); unanswered(e, other)
+    assert len(lines(e)) == 6 and '"The daily one."' in told(e)
+
+
+@pytest.mark.parametrize('kind', ['every', 'cron', 'agreed watcher', "owner's watcher", 'owner_silent'])
+def test_what_the_owner_asked_for_comes_first(engine, kind):
+    e = engine; e.policy = replace(e.policy, max_model_wakes_per_day=100)
+    for n in range(7): unanswered(e, arm(e, id=f'w_{n:02}'))
+    w = make(e, kind, note="The owner's."); unanswered(e, w); e.store.cas_wake(w.id, 'active', status='paused')
+    for n in range(10, 12): unanswered(e, arm(e, id=f'w_{n:02}'))
+    waiting = lines(e); assert len(waiting) == 6 and sum('"The owner\'s."' in n for n in waiting) == 1
+    out = told(e); assert all(out.count(f'w_{n:02}') == 1 for n in [*range(7), 10, 11])
+
+
+def test_many_of_the_agents_wakes_push_out_no_id_of_the_owners(engine):
+    e = engine; e.policy = replace(e.policy, max_model_wakes_per_day=100); mine = []
+    for n in range(8):
+        w = make(e, 'every', id=f'w_owner{n}'); unanswered(e, w); mine.append(w.id); e.store.cas_wake(w.id, 'active', status='paused')
+    for n in range(25): unanswered(e, arm(e, id=f'w_{n:02}'))
+    out = told(e); assert all(out.count(i) == 1 for i in mine) and 'w_24' in out and 'w_00' not in out
+
+
 # --- not named -------------------------------------------------------------------------------------------------------
 
 OWNERS = dict(creator='user')
@@ -179,12 +212,12 @@ OWNERS = dict(creator='user')
 
 @pytest.mark.parametrize('named, kind, changes', [
     (True, 'at', {}), (True, 'every', OWNERS), (True, 'cron', OWNERS), (True, 'file', OWNERS), (True, 'file', dict(owner_requested=True)),
-    (False, 'every', {}), (False, 'cron', {}), (False, 'self', {}), (False, 'file', {}), (False, 'reaction', {}),
-    (False, 'every', dict(owner_requested=True)),  # a repeating wake of the agent's stays its own work
-    (False, 'every', dict(OWNERS, agent_edited=True)), (False, 'file', dict(OWNERS, agent_edited=True)),
+    (True, 'every', {}), (True, 'cron', {}), (True, 'self', {}), (True, 'every', dict(OWNERS, agent_edited=True)), (True, 'every', dict(babysit=True)),
+    (True, 'owner_silent', OWNERS), (False, 'owner_silent', {}), (False, 'owner_silent', dict(OWNERS, agent_edited=True)),
+    (False, 'file', {}), (False, 'reaction', {}), (False, 'file', dict(OWNERS, agent_edited=True)),
     (False, 'file', dict(owner_requested=True, parent_wake_id='w_parent')),
     (False, 'every', dict(role=True)), (False, 'every', dict(OWNERS, role=True)), (False, 'at', dict(role=True)),
-    (False, 'every', dict(trigger_json={'builtin': True, 'own_time': True})), (False, 'every', dict(OWNERS, trigger_json={'builtin': True})),
+    (False, 'self', dict(role=True)), (False, 'self', dict(trigger_json={'builtin': True, 'own_time': True})), (False, 'every', dict(OWNERS, trigger_json={'builtin': True})),
     (False, 'at', dict(trigger_json={'builtin': True, 'keep_warm': True})), (False, 'at', dict(trigger_json={'builtin': True, 'report_back': True})),
     (False, 'owner_silent', dict(trigger_json={'builtin': True, 'after': '24h'})),
 ])
