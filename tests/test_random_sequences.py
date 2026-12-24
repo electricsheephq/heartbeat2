@@ -575,3 +575,45 @@ def test_no_rule_of_the_agents_own_promises_is_left_out():
         parts = [part.strip(" '\"") for part in re.sub(r'\{.*?\}', '\0', text).split('\0')]
         assert any(rule == r and any(len(part) > 5 and (part in t or t in part) for part in parts) for r, t, *_ in OWN_FAULTS.values()), (rule, text)
     assert len(lines) == len(OWN_FAULTS)
+
+
+# What forty thousand found: the test knew too little. The shortest forms are clean now, and the same symptom from another cause is still seen.
+ON_REPLY = {**OWN, 'on_reply': True}
+SOON = {'first': [{'do': 'move', 'ref': 'self', 'in': 1}]}
+INTO_QUIET = {'quiet': '10:00-12:05', 'steps': own({**OWN, 'turns': [{'answer': [{'outcome': 'progress', 'notify': False, 'next_check': 79200}]}]})[:1]}
+UNTOLD = (Poller, '_silent_promise', lambda wake, occurrence: False)
+
+
+def gives_way(due):
+    """The reminder the agent moved can't speak at 1860 s, and lets one of the owner's go first that is due soon; at 2000 s the owner writes."""
+    return [['add', {'ref': 'r2', 's': due}], ['write', {'asks': [{**ARM, 'turns': [SOON, SOON]}]}], ['wait', {'s': 1940}], ['stop', {}], ['wait', {'s': 600}]]
+
+
+def waits_for_all(self, chat, soon, first=Poller.owner_first): return first(self, chat, soon + 7200)
+
+
+KNEW_TOO_LITTLE = {  # the shortest form; and what is broken when something else causes it: the rule, the text, a plan that is clean too, and the faults
+    'the reply it was to wait for is /new, and cuts its silent turn off': (
+        {'limits': NO_MESSAGES, 'steps': own(ON_REPLY)[:1] + [['wait', {'s': 610}], ['new', {}]]},
+        'lost', 'its silent turn was cut off (fail), and the owner was told of it 0 times', {'limits': NO_MESSAGES, 'steps': own({**ON_REPLY, 'turns': [{'end': 'fail'}]})}, [UNTOLD]),
+    'the reply it was to wait for interrupts its silent turn': (
+        {'limits': NO_MESSAGES, 'steps': own({**ON_REPLY, 'turns': [{'end': 'stop'}]})[:1] + [['wait', {'s': 610}], ['write', {}]]},
+        'lost', 'its silent turn was cut off (stop), and the owner was told of it 0 times', {'limits': NO_MESSAGES, 'steps': own({**ON_REPLY, 'turns': [{'end': 'stop'}]})}, [UNTOLD]),
+    'put off into quiet hours, and the test ends before they do': (
+        INTO_QUIET, 'lost', 'its time came, it never ran, and /pulse shows it as active (none)', INTO_QUIET, [(Poller, 'put_off_until', later(Poller.put_off_until, 3 * 86400))]),
+    'what /new drops is the second prompt of a time already said': (
+        {'limits': ONE_TURN, 'steps': [['inject', {'mode': 'late', 's': 900}], ['write', {'asks': [{**ARM, 'turns': [SOON]}]}], ['wait', {'s': 1300}], ['new', {}]]},
+        'late', 'its prompt went with the old conversation', {'steps': [['write', {'asks': [{**ARM, 'turns': [SOON]}]}], ['wait', {'s': 1100}], ['inject', {'mode': 'late', 's': 500}], ['wait', {'s': 200}], ['new', {}], ['wait', {'s': 6000}]]},
+        [(poller, 'ACK_TIMEOUT_S', 2400), (Poller, 'refund_claimed', leaves_a_dropped_prompt)]),
+    'muted, it lets a reminder of the owner go first': (
+        {'steps': gives_way(2200)}, 'late', LATE, {'steps': gives_way(8000)}, [(Poller, 'owner_first', waits_for_all)]),
+}
+
+
+@pytest.mark.parametrize('name', KNEW_TOO_LITTLE)
+def test_what_the_test_did_not_know_is_no_fault_and_the_same_symptom_still_is(tmp_path, monkeypatch, name):
+    small, rule, text, other, patches = KNEW_TOO_LITTLE[name]
+    for n, right in enumerate((small, other)): assert play(right, tmp_path / str(n)).oracle.broken == []
+    for where, attribute, wrong in patches: monkeypatch.setattr(where, attribute, wrong)
+    found = play(other, tmp_path / 'bad').oracle.broken
+    assert any(b.rule == rule and text in b.text and not b.known for b in found), found

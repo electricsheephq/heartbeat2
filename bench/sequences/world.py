@@ -296,7 +296,8 @@ class World:
             if kind == 'raise': raise RuntimeError('injector')
             return False
         self.injections.append(self.now); chat.wakes.append(self.now)
-        item = {'text': text, 'ready': self.clock.passed + mode.get('s', 0), 'process': Process.current, 'wake': True}
+        r = self.oracle.by_wid(marker(text)[0])
+        item = {'text': text, 'ready': self.clock.passed + mode.get('s', 0), 'process': Process.current, 'wake': True, 'due': r and r.due}
         if kind == 'lose': chat.hermes_until, chat.lost = self.now + 4260, True
         else: chat.queue.append(item)
         if kind == 'twice': chat.queue.append(dict(item))
@@ -381,7 +382,7 @@ class World:
             if not result.get('ok'): continue
             turn.answer, turn.put_off, turn.summary = answer, None, args['summary']
             if 'later' in result and turn.reminder: turn.put_off = self.oracle.promised(turn.reminder, self.now, min(max(answer['next_check'], 300), DAY_S), result['later'])
-            elif 'later' in result and turn.promise: turn.put_off = self.now + min(max(answer['next_check'], 600), DAY_S)
+            elif 'later' in result and turn.promise: turn.put_off = self.promises.put_off(chat, self.now + min(max(answer['next_check'], 600), DAY_S), result['later'])
 
     def finish(self, chat):
         turn = chat.turn
@@ -710,8 +711,7 @@ class World:
 
     def drop(self, chat, but=None):
         for item in chat.queue:
-            r = self.oracle.by_wid(marker(item['text'])[0]) if item.get('wake') else None
-            if r and item is not but: r.due.dropped = True
+            if item.get('due') and item is not but: item['due'].dropped = True  # The reminder may have a new time already.
         chat.queue = [but] if but else []
 
     def still_moving(self, chat):

@@ -265,13 +265,18 @@ class Oracle:
         while self.is_quiet(chat, now + step) and step < 86400: step += 600
         return next(now + s for s in range(step - 600, step + 61, 60) if s == step + 60 or not self.is_quiet(chat, now + s)) // 60 * 60
 
+    def gives_way(self, r, now):
+        """The agent's own wake that can't speak, or a reminder the agent changed, lets one of the owner's go first that is due within the spacing."""
+        return (not r.owners or r.adopted) and self.world.promises.silent(r.chat) and any(
+            x.chat is r.chat and x.owners and not (x.adopted or x.stopped or x.paused or x.due.closed) and now >= x.due.at - SPACING_S for x in self.reminders.values())
+
     def held(self, r, now):
         """What rightly keeps this reminder from starting now, as the owner can know it."""
         c, w = r.chat, self.world
         if r.paused and r.pause_end is not None and now >= r.pause_end: r.paused, r.pause_end = False, None
         return ('down' if w.down else 'locked' if w.locked else 'stop' if w.estop else 'off' if c.off else 'paused' if r.paused else
                 'busy' if c.busy else 'quiet' if self.is_quiet(c, now) and not self.tonight(r, now) else 'spacing' if any(0 <= now - t < SPACING_S for t in c.wakes[-3:]) else
-                'hermes' if now < c.hermes_until else 'provider' if w.provider or w.provider_bad else
+                'gives way' if self.gives_way(r, now) else 'hermes' if now < c.hermes_until else 'provider' if w.provider or w.provider_bad else
                 'burst' if sum(0 <= now - t < 60 for t in w.injections) >= 5 else '')
 
     def ticked(self, now):

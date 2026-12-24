@@ -5,7 +5,7 @@ Like the oracle of the owner's reminders it never imports heartbeat2 or reads it
 
 1. Not lost      It speaks; or its summary is handed to a turn that can tell the owner; or it still waits, and /pulse why says for
                  what; or the owner's next turn is told that it expired or was missed. A turn that could not speak and ended before
-                 its answer, in whatever way, is told of too, once.
+                 its answer, in whatever way, is told of too, once; unless the reply it was to wait for came while it ran.
 2. Not twice     Its work runs once for each due time, and its summary is handed over once.
 3. Limits        No message of it, or of the report about it, goes out over the mute or the daily message limit, and no turn of it
                  begins over the daily turn limit or in quiet hours.
@@ -15,7 +15,7 @@ from datetime import datetime
 import random
 from zoneinfo import ZoneInfo
 
-from .oracle import Broken
+from .oracle import Broken, SAYS_HELD
 
 MUTE = 2  # max_unanswered, by default
 GONE = ('expired while it waited', 'and was missed')  # how the owner's next turn hears of one that will not run
@@ -102,6 +102,11 @@ class Promises:
             if word == 'cancel' and ref: self.stop(p, 'cancel')
             else: p.parked = True
 
+    def put_off(self, chat, at, text):
+        """When one that was put off comes back: if the tool says that quiet hours hold it, as they end."""
+        oracle = self.world.oracle
+        return oracle.quiet_end(chat, at) if SAYS_HELD in text and oracle.is_quiet(chat, at) else at
+
     def owner_wrote(self, chat):
         for p in self.all.values():
             if p.chat is chat and p.on_reply: self.stop(p, 'reply')
@@ -141,14 +146,22 @@ class Promises:
 
     def run_of(self, turn): return next((run for run in turn.promise.runs if run.turn is turn), None) if turn.promise else None
 
+    def spoken(self, chat):
+        """How many messages of wakes nobody has answered, and how many went out today."""
+        before = self.posts.get(chat, ())
+        return sum(at > chat.wrote for at, _ in before), sum(self.day(one.ended) == self.day(self.world.now) for _, one in before)
+
+    def silent(self, chat):
+        """Whether the agent's own wakes can't speak there now."""
+        alone, today = self.spoken(chat)
+        return alone >= MUTE or today >= self.limit('max_messages_per_day', 6)
+
     def ending(self, turn, posted):
         """The reply is out, or not; HeartBeat has yet to hear that the turn ended."""
-        run, p, chat, now = self.run_of(turn), turn.promise, turn.chat, self.world.now
+        run, p, chat = self.run_of(turn), turn.promise, turn.chat
         if posted and turn.wake and not turn.folded:
-            before = self.posts.setdefault(chat, [])
-            alone = sum(at > chat.wrote for at, _ in before)
-            today = sum(self.day(one.ended) == self.day(now) for _, one in before)
-            before.append((turn.began, turn))
+            alone, today = self.spoken(chat)
+            self.posts.setdefault(chat, []).append((turn.began, turn))
             who = p or (turn.handed[0].turn.promise if turn.handed and not turn.reminder else None)
             if who and chat.wrote <= turn.began and chat not in self.unsure:
                 if alone >= MUTE: self.breach('limit', who, f'message {alone + 1} that nobody answered')
@@ -208,7 +221,8 @@ class Promises:
 
     def done(self, p, run, shown, reason):
         if self.lost(run):
-            if p.cut == 1: self.note(f'its silent turn was cut off ({run.end}), and the owner is told')
+            if p.stopped == 'reply' and run.turn.began <= p.stopped_at <= run.turn.ended: self.note(f'its silent turn was cut off ({run.end}), after the reply it was to wait for')
+            elif p.cut == 1: self.note(f'its silent turn was cut off ({run.end}), and the owner is told')
             elif p.chat.untold or p.parked: self.note('its silent turn was cut off; the turn that was told of it died, or it was parked')
             else: self.breach('lost', p, f'its silent turn was cut off ({run.end}), and the owner was told of it {p.cut} times')
         elif run.end != 'ok' and not run.held: self.note(f'KNOWN cut off ({run.end}) when it could speak; the agent\'s own work is neither repeated nor reported')
