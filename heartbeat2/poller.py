@@ -44,6 +44,7 @@ UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
 CUT_OFF = {'restart': 'A restart', 'failed': 'An error'}  # a turn's end that nobody chose
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
+IDLE_MARK_S = 60      # how often an app poller with nothing to do still writes a sign of life
 OUTAGE_GAP_S = 60     # a longer gap between ticks means the gateway or the poller was down (#230)
 OUTAGES_KEPT = 50
 # Neither the thread lock nor SQLite's is fair, so a long round of housekeeping steps pauses for a waiting hook after each second.
@@ -129,6 +130,8 @@ class Poller:
         # A gateway epoch carries the process nonce, so a reloaded module can still tell its own process's claims (#262).
         self.epoch=serving.backend_epoch(self.epoch if store.backend else f'{serving.process_nonce()}.{self.epoch}')
         self._app_closed_until={}
+        self._first_round_done=False
+        self._idle_mark=None  # Monotonic time of the last sign of life while idling.
         self._backend_missing={}
         self._round_began=time.monotonic()
         self._next_delivery_check=float('-inf')
@@ -656,16 +659,37 @@ class Poller:
             if w is not None and (w.status,w.kind)==(listed.status,listed.kind): fn(w)
         for listed in wakes: self.step(lambda: fresh(listed))
 
+    def idle_round(self):
+        """True for a round an app poller can skip: no chat of the profile is the app's, so nothing here can be its work.
+
+        Desktop services often run at background priority. On a busy machine such a process can lose the processor inside a
+        write and keep the gateway waiting for the lock, so it must not write for nothing."""
+        s,mono=self.store,self.clock.monotonic()
+        if not s.backend or s.has_app_chats(): return False
+        if self._lock_file is None: return True  # The holder gives the sign of life.
+        if not self._first_round_done: return False
+        if self._idle_mark is None or mono-self._idle_mark>=IDLE_MARK_S:
+            now=self.clock.now()
+            with s.atomic():
+                s.set_meta('last_tick_at',str(now))
+                s.set_meta('last_tick_monotonic',str(mono))
+                s.set_meta('idle_until',str(now+IDLE_MARK_S*1.5))
+            self._idle_mark=mono
+        return True
+
     def tick(self):
         if self.closed or not self.eligible(): return
         first_transaction=False
         try:
             self.refresh()
             if not self.acquire():
-                if self.store.backend and self.eligible() and self.policy.enabled and not self.paused():
+                if self.store.backend and self.eligible() and self.policy.enabled and not self.paused() and not self.idle_round():
                     first_transaction=True  # The non-holder's only transaction.
                     with self.store.atomic(): self.acks(own_only=True)
                 return
+            first_transaction=True
+            if self.idle_round(): return
+            first_transaction=False
             s,now=self.store,self.clock.now()
             self._tick_started_wall=now
             try: delivery.reconcile(self)
@@ -675,10 +699,13 @@ class Poller:
             stopped=self.paused()  # Once per tick, so the outage log and the gate agree (review). A Hermes call: not under the lock.
             with s.atomic():
                 previous=float(s.get_meta('last_tick_at') or now)
+                if self._idle_mark is not None:  # This process was here all along, with nothing to do.
+                    previous,self._idle_mark=now,None
+                    s.set_meta('idle_until','')
                 s.set_meta('last_tick_at',str(now))
                 s.set_meta('last_tick_monotonic',str(self.clock.monotonic()))
                 if now-previous>15:
-                    self.log.info('heartbeat2 wall gap %.1fs',now-previous)
+                    self.log.info('heartbeat2 wall gap %.1fs (%s)',now-previous,s.who)
                     # A clock gap alone is not proof that a wake was late.
                 # The gateway was down (#230). Within one process the monotonic clock must agree, so a wall-clock step
                 # is not downtime; after a restart the wall gap is all there is.
@@ -723,10 +750,11 @@ class Poller:
             if s.get_meta('last_error')!='': s.set_meta('last_error','')
             self.dispatch_pending()
             self.notifications.tick(self)
+            self._first_round_done=True
         except Exception as exc:
             if (first_transaction and isinstance(exc,sqlite3.OperationalError)
                     and (getattr(exc,'sqlite_errorcode',0)&0xff) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):
-                self.log.info('heartbeat2 tick deferred: database busy')
+                self.log.info('heartbeat2 tick deferred: database busy (%s)',self.store.who)
                 return
             self.log.warning('heartbeat2 tick failed',exc_info=True)
             try: self.store.set_meta('last_error',type(exc).__name__)
@@ -2394,7 +2422,7 @@ class Poller:
         until=float(s.get_meta('probing_until') or (float(probing)+40 if probing else 0))
         if probing and s.get_meta('probing_epoch')==s.get_meta('epoch') and float(probing)<=now<=until:
             return {'state':'alive','reason':'checking probes'}
-        if last and now-float(last)<=15 and s.get_meta('poller_pid') and s.get_meta('epoch'):
+        if last and (now-float(last)<=15 or now<=float(s.get_meta('idle_until') or 0)) and s.get_meta('poller_pid') and s.get_meta('epoch'):
             return {'state':'alive','reason':s.get_meta('last_error') or ''}
         runtime=getattr(self,'runtime_status',None)
         local=runtime() if runtime else None
