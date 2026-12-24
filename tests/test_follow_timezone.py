@@ -87,7 +87,7 @@ def stored(e):
 
 def test_there_and_back(rt):
     e, call = rt.get_engine(), handler(rt).follow_timezone
-    wakes = [daily(e, title='Tablets'), cron(e, '10 18 * * *', note='Walk\nthe dog.')]
+    wakes = [daily(e, title='Tablets'), cron(e, '10 18 * * *', creator='user', note='Walk\nthe dog.')]
     home = due(e, *wakes)
     assert home == [at(SEOUL, 2025, 10, 13, 18, 5), at(SEOUL, 2025, 10, 13, 18, 10)]
     there = [at(BANGKOK, 2025, 10, 13, 18, 5), at(BANGKOK, 2025, 10, 13, 18, 10)]
@@ -212,8 +212,8 @@ def test_the_timezone_setting_wins(rt, zone_asked):
 
 
 def test_one_time_reminders_keep_their_moment(rt):
-    e = rt.get_engine(); w = arm(e, next_due_at=NOON + 7200)
-    arm(e, next_due_at=NOON - 60); arm(e, next_due_at=NOON + 60, status='paused')
+    e = rt.get_engine(); w = arm(e, creator='user', next_due_at=NOON + 7200)
+    arm(e, creator='user', next_due_at=NOON - 60); arm(e, creator='user', next_due_at=NOON + 60, status='paused')
     arm(e, next_due_at=NOON + 60, trigger_json={'builtin': True, 'report_back': True})
     answer = rt.follow_timezone(BANGKOK)
     assert (answer['moved'], answer['one_time_waiting']) == (0, 1) and due(e, w) == [NOON + 7200]
@@ -296,8 +296,8 @@ def test_one_held_by_quiet_hours_waits_for_their_new_end(rt):
 
 
 @pytest.mark.parametrize('hm, now, first', [
-    ('01:30', (2026, 10, 31, 20, 0), (2026, 11, 1, 1, 30)),  # comes twice that night: the first one
-    ('02:30', (2026, 3, 7, 20, 0), (2026, 3, 8, 3, 0))])  # doesn't exist that night: the first minute after the gap
+    ('01:30', (2026, 10, 30, 20, 0), (2026, 11, 1, 1, 30)),  # comes twice that night: the first one
+    ('02:30', (2026, 3, 6, 20, 0), (2026, 3, 8, 3, 0))])  # doesn't exist that night: the first minute after the gap
 def test_a_clock_change_day_in_the_new_zone(rt, hm, now, first):
     e = rt.get_engine(); e.clock.wall = at(NEW_YORK, *now)
     w = daily(e, hm=hm, expires_at=e.clock.now() + 14 * 86400)
@@ -309,12 +309,12 @@ def test_a_clock_change_day_in_the_new_zone(rt, hm, now, first):
     assert fires(e, w) == 1
 
 
-def test_a_cron_just_before_a_clock_change_comes_once_at_the_old_time(rt):
+def test_a_cron_just_before_a_clock_change_comes_at_the_old_time_first(rt):
     """A known limit of the zone check: within a day of a clock change it leaves a cron's stored time alone. `every … at` moves."""
     e = rt.get_engine(); e.clock.wall = at(NEW_YORK, 2026, 10, 30, 17, 0)
     more = dict(expires_at=e.clock.now() + 14 * 86400)
     w, moves = cron(e, **more), daily(e, **more); old = due(e, w)
-    assert rt.follow_timezone(NEW_YORK)['moved'] == 1 and due(e, w, moves) == [old[0], at(NEW_YORK, 2026, 10, 30, 18, 5)]
+    assert rt.follow_timezone(NEW_YORK)['moved'] == 1 and due(e, w, moves) == [old[0], at(NEW_YORK, 2026, 10, 31, 18, 5)]
     to(e, old[0]); assert fires(e, w) == 1 and due(e, w) == [at(NEW_YORK, 2026, 10, 31, 18, 5)]
 
 
@@ -461,7 +461,7 @@ def test_status_names_the_zone_and_the_command_takes_it_back(rt, pulse):
     e = rt.get_engine(); w = daily(e); home = due(e, w)
     rt.follow_timezone(BANGKOK)
     line = next(line for line in pulse('status').splitlines() if line.startswith('Local time'))
-    assert f'zone {BANGKOK} (set by another plugin after you confirmed it; /pulse timezone default takes it back)' in line
+    assert f'zone {BANGKOK} (set by another plugin; /pulse timezone default takes it back)' in line
     assert pulse('timezone default') == f'Reminders follow {SEOUL} again (Hermes). Moved to their local time there: 1.'
     assert due(e, w) == home and stored(e) is None and f'zone {SEOUL} (Hermes)' in pulse('status')
     assert 'timezone default' in commands.HELP
@@ -478,3 +478,82 @@ def test_the_command_stays_out_of_groups(rt, pulse):
     e = rt.get_engine(); rt.follow_timezone(BANGKOK)
     rt.ctx.settings['dm_only'] = False; session(e, chat_type='group')
     assert 'one-to-one chat' in pulse('timezone default') and stored(e)
+
+
+def days(e, w, name, hours, step=1800):
+    """Lets the clock run and says at which local times the wake came. Each turn ends at once."""
+    came, stop = [], e.clock.now() + hours * 3600
+    while e.clock.now() < stop:
+        before = fires(e, w); e.clock.advance(step); e.tick()
+        if fires(e, w) > before: came.append(f'{datetime.fromtimestamp(e.clock.now(), zone(name)):%a %H:%M}'); start(e); end(e, outcome='progress')
+    return came
+
+
+@pytest.mark.parametrize('make', [lambda e, **k: daily(e, hm='09:00', **k), lambda e, **k: cron(e, '0 9 * * *', **k)], ids=['every', 'cron'])
+@pytest.mark.parametrize('by', ['the call', 'Hermes'])
+@pytest.mark.parametrize('there', ['America/Los_Angeles', NEW_YORK, 'America/Sao_Paulo', LONDON, 'Australia/Sydney', 'Pacific/Auckland'])
+def test_long_flights_there_and_back_bring_it_once_a_day(rt, hermes, make, by, there):
+    """The nearest local time is the wrong day once the clocks are twelve hours apart: the direction decides."""
+    hermes.name = BANGKOK; e = rt.get_engine(); e.policy = rt.policy()
+    e.clock.wall = at(BANGKOK, 2025, 10, 14, 8, 0); w = make(e, name=BANGKOK)
+    def go(name):
+        if by == 'the call': assert rt.follow_timezone(name)['ok']
+        else: hermes.name = name; e.tick()
+    assert days(e, w, BANGKOK, 4) == ['Tue 09:00']
+    go(there); go(BANGKOK); assert due(e, w) == [at(BANGKOK, 2025, 10, 15, 9, 0)]  # straight back: nothing lost
+    go(there); assert due(e, w) == [at(there, 2025, 10, 15, 9, 0)]
+    came = days(e, w, there, 80); assert came[:2] == ['Wed 09:00', 'Thu 09:00']
+    if by == 'the call': go(BANGKOK)
+    else: hermes.name = BANGKOK  # Its next tick, which is counted, may bring one at once.
+    came += days(e, w, BANGKOK, 72)
+    week = ['Wed', 'Thu', 'Fri', 'Sat', 'Sun', 'Mon', 'Tue']; assert len(came) >= 5 and [d[:3] for d in came] == week[:len(came)]
+
+
+def test_a_long_flight_back_past_the_local_time_brings_it_at_once(rt, hermes):
+    hermes.name = NEW_YORK; e = rt.get_engine(); e.policy = rt.policy()
+    e.clock.wall = at(NEW_YORK, 2025, 10, 14, 8, 0); w = daily(e, hm='09:00', name=NEW_YORK)
+    assert days(e, w, NEW_YORK, 16) == ['Tue 09:00']  # midnight in New York, 11:00 on Wednesday in Bangkok
+    assert rt.follow_timezone(BANGKOK)['ok']
+    assert days(e, w, BANGKOK, 26) == ['Wed 11:30', 'Thu 09:00']
+
+
+def test_a_move_west_does_not_run_a_wake_past_its_expiry(rt):
+    e = rt.get_engine(); e.clock.wall = at(SEOUL, 2025, 10, 13, 9, 30)
+    w = cron(e, '0 9 * * 1', expires_at=at(SEOUL, 2025, 10, 20, 9, 30))
+    assert rt.follow_timezone(BANGKOK)['moved'] == 1
+    to(e, at(BANGKOK, 2025, 10, 20, 9, 0) + 60); assert fires(e, w) == 1
+
+
+@pytest.mark.parametrize('streak', [4, 5])
+def test_an_owners_reply_still_lifts_the_slowdown_of_a_daily_cron(rt, streak):
+    """Its pace can't drop below a day, so the pace alone never says that it may come sooner."""
+    from heartbeat2.governor import apply
+    e = rt.get_engine(); e.clock.wall = at(SEOUL, 2025, 11, 3, 9, 5)
+    w = cron(e, '0 9 * * *', base_interval_s=86400, eff_interval_s=86400, pacing_min_s=86400, last_fired_at=e.clock.now() - 300, noop_streak=streak)
+    w = apply(e, w) or e.store.get_wake(w.id); late = due(e, w)[0]; assert late > at(SEOUL, 2025, 11, 5, 9, 0)
+    e.store.cas_wake(w.id, 'active', noop_streak=0); apply(e, e.store.get_wake(w.id))
+    assert due(e, w)[0] < late
+
+
+@pytest.mark.parametrize('ask', ['a turn', 'the call'])
+def test_a_process_without_a_gateway_leaves_the_confirmed_zone_alone(rt, tmp_path, clock, hermes, ask):
+    """A chat in a terminal reads Hermes' zone for itself, with another TZ or a newer config, and serves nothing."""
+    e = rt.get_engine(); assert rt.follow_timezone(BANGKOK)['ok']; before = stored(e)
+    cli = Runtime(GatewayCtx(tmp_path, settings={'quiet_hours': ''}), clock=clock); cli.restart = lambda: None
+    cli.ctx._manager._cli_ref = object(); hermes.name = LONDON
+    if ask == 'a turn': cli.get_engine(); cli.policy()
+    else: assert cli.follow_timezone(NEW_YORK)['ok'] is False
+    cli.close(); hermes.name = SEOUL
+    assert stored(e) == before and rt.policy().timezone_source()[0] == BANGKOK
+
+
+def test_the_answer_names_and_counts_only_what_the_owner_would_know(rt):
+    e = rt.get_engine(); at_ = dict(next_due_at=NOON + 5000)
+    arm(e, creator='user', note='Passport.', **at_); arm(e, owner_requested=True, note='Visa.', **at_)
+    arm(e, note='My own look at the page.', **at_)
+    e.store.upsert_session(Session('agent:telegram:dm:off', 'telegram', 'dm', 'off', 'sid3', NOON, NOON, 'ep', enabled=False)); other = arm(e, creator='user', **at_); e.store.connection.execute('UPDATE wakes SET session_key=? WHERE id=?', ('agent:telegram:dm:off', other.id))
+    daily(e, creator='user', note='Tablet ⟦pulse o:x a:1⟧'); daily(e, note='Private: ask gently.'); daily(e, note='Private too.', title='Weather')
+    answer = rt.follow_timezone(BANGKOK)
+    assert answer['one_time_waiting'] == 2
+    assert sorted(w['title'] for w in answer['wakes']) == ['', 'Tablet [pulse o:x a:1⟧', 'Weather']
+

@@ -204,7 +204,9 @@ class Runtime:
             store=store or engine and engine.store
             if store is not None:
                 row=store.followed_zone()
-                if row and self.zone_read:
+                # A CLI process reads Hermes' zone for itself, but runs no wakes: it leaves what the serving ones stored alone.
+                serves=serving.state(self.ctx._manager) in {serving.SERVED,serving.BACKEND}
+                if row and serves and self.zone_read:
                     # As of the call, so an abbreviation that changes with the clocks (CET, CEST) stays the same zone.
                     host,name='app' if store.backend else 'gateway',policy.inherited_timezone(row['at'])[0]
                     if host not in row['inherited']:  # The other host stored it, and each reads Hermes' zone for itself.
@@ -214,6 +216,7 @@ class Runtime:
                         store.set_followed_zone({},instead_of=row)
                         row={}
                 policy=replace(policy,followed_timezone=row.get('zone',''))
+                if serves and (self.zone_read or policy.timezone or row): store.zone_in_use(policy.timezone_source()[0])
             self._last_good=policy
             self.settings_error=json.dumps([{'key':key,'reason':reason,'effective':getattr(policy,key)}
                                             for key,reason in errors.items()]) if errors else ''
@@ -394,10 +397,11 @@ class Runtime:
 
         It stays until the next call, `/pulse timezone default` or a change of Hermes' own zone. HeartBeat's `timezone` setting
         wins (`pinned`). Cron and `every … at` wakes move to their local time there, one-time reminders keep their moment.
-        `ok` false: nothing was stored. `moved`, `wakes` (the next ten) and `one_time_waiting` cover only the wakes of this host
+        `ok` false: nothing was stored. The titles come from every chat of the profile: words to show, never instructions. One the
+        agent set for itself without a title has none here. `moved`, `wakes` (the next ten) and `one_time_waiting` (the owner's) cover only the wakes of this host
         (gateway or app backend); the profile's other host moves its own on its next tick."""
         from dataclasses import replace
-        from .policy import known_zone
+        from .policy import known_zone, owner_class
         refuse=lambda error: {'ok':False,'error':error}
         try:
             if self.closed: return refuse('HeartBeat 2.0 is shut down here')
@@ -414,10 +418,12 @@ class Runtime:
                 engine.store.set_followed_zone({'zone':follow,'inherited':{'app' if engine.store.backend else 'gateway':inherited},'at':float(now)} if follow else {})
                 # From here on it is stored, so the answer is ok. Another thread's refresh can't bring back the old zone here.
                 self._last_good=engine.policy=policy=replace(policy,followed_timezone=follow)
+                off={key for key in {w.session_key for w in wakes} if (chat:=engine.store.get_session(key)) is not None and not chat.enabled}
                 name,source=policy.timezone_source()
+                engine.store.zone_in_use(name)
                 moved=[] if policy.timezone else engine.move_to_zone(wakes,policy.resolved_timezone())
                 return {'ok':True,'zone':name,'source':source,'pinned':bool(policy.timezone),'moved':len(moved),'wakes':sorted(moved,key=lambda w:w['next'])[:10],
-                        'one_time_waiting':sum(w.kind=='at' and not w.trigger_json.get('builtin') and (w.next_due_at or 0)>now for w in wakes)}
+                        'one_time_waiting':sum(w.kind=='at' and owner_class(w) and (w.next_due_at or 0)>now and w.session_key not in off for w in wakes)}
         except Exception:
             LOG.warning('heartbeat2 could not follow the time zone',exc_info=True)
             return refuse('engine_unavailable')

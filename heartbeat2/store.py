@@ -245,7 +245,7 @@ OCCURRENCE_META_PREFIXES = ('accepted:', 'back_at:', 'engaged:', 'governed:', 'h
                             'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'last_gc_at', 'last_error',
-                         'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
+                         'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown', 'zone_in_use'})
 
 
 def prompt_digest(text, attempt):
@@ -484,6 +484,16 @@ class Store:
             if instead_of is not None and self.followed_zone() != instead_of: return
             self.connection.execute("DELETE FROM meta WHERE key='followed_zone'")
             if row: self.set_meta('followed_zone', json.dumps(row))
+
+    def zone_in_use(self, name: str = '') -> dict:
+        """The zone this host goes by, the one before it and when it changed. With `name`, that is the zone from now on."""
+        try: row = json.loads(self.get_meta('zone_in_use') or '{}')
+        except ValueError: row = {}
+        if not (isinstance(row, dict) and all(isinstance(row.get(k), t) for k, t in (('name', str), ('before', str), ('at', float)))): row = {}
+        if name and row.get('name') != name:
+            row = {'name': name, 'before': row.get('name', ''), 'at': float(self.clock.now())}
+            self.set_meta('zone_in_use', json.dumps(row))
+        return row
 
     def grant_count(self):
         with self._lock:

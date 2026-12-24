@@ -724,7 +724,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     quiet_label=(f'{window} ({source}), ' if window else 'off in settings, ')+state
                     if until is not None: quiet_label+=' (chat override)'
                 zone_name,zone_source=engine.policy.timezone_source()
-                if zone_source=='another plugin': zone_source='set by another plugin after you confirmed it; /pulse timezone default takes it back'
+                if zone_source=='another plugin': zone_source='set by another plugin; /pulse timezone default takes it back'
                 used,profile_used=cap_counts(engine.store,key)
                 daily = engine.daily(key)
                 counts={}

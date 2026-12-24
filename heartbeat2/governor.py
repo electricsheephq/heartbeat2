@@ -118,6 +118,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
         from .cache import interval
         eff=interval(w,eff,ttl,floor)
         updates['eff_interval_s']=eff
+        stale=[]
         if w.kind=='cron':
             expr=w.trigger_json['cron']
             now=engine.clock.now()
@@ -178,8 +179,10 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
                 anchor=w.trigger_json.get('at') if w.kind=='every' else None,
                 timezone=p.resolved_timezone(),jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),**engine.timing(w))
             if not_after is not None: updates['next_due_at']=min(updates['next_due_at'],not_after)
-        # Its local time can lie ahead again today after a move west (#443): without a faster pace the time already set stands.
-        if (w.kind=='cron' or w.trigger_json.get('at')) and eff>=(w.eff_interval_s or 0) and w.next_due_at is not None:
+        # After a move west its local time can lie ahead again on the day it already came (#443): then the time already set stands.
+        use=s.zone_in_use()
+        if (use.get('before') and w.last_fired_at is not None and use['at']>=w.last_fired_at and (w.kind=='cron' or w.trigger_json.get('at'))
+                and eff>=(w.eff_interval_s or 0) and not stale and w.next_due_at is not None):
             updates['next_due_at']=max(updates['next_due_at'],w.next_due_at)
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
