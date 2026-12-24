@@ -495,7 +495,6 @@ class Tool:
                     owner_lowered, changed = False, set()
                     # Asked for all of them, the owner keeps what was theirs; it doesn't make the agent's own wakes theirs too.
                     asked = args.get('owner_asked') is True and evidence and (not bulk or w.owner_requested or is_owner(w))
-                    fresh_start = governor.fresh_start(w) if action == 'resume' and asked else {}
                     gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
@@ -604,7 +603,8 @@ class Tool:
                             elif action == 'resume' or changed or gate_changed:
                                 candidate = replace(candidate,owner_requested=False)
                         if action == 'resume':
-                            candidate = replace(candidate,status='active',status_reason='resumed' if orphan else '',**fresh_start)
+                            candidate = replace(candidate,status='active',status_reason='resumed' if orphan else '',
+                                                **(governor.owner_replied(w) if asked else {}))
                             if orphan:  # the agent resumes only a wake that was active (orphan_refusal)
                                 candidate = replace(candidate,armed_session_id=s.current_session_id)
                         result = e.policy.clamp(candidate,cache_ttl=e.timing(candidate)['cache_ttl'])
@@ -633,7 +633,6 @@ class Tool:
                     elif action in {'resume','cancel'}:
                         e.store.set_meta('resume_after:'+w.id,'')
                     if action == 'resume': e.store.set_meta('card:'+w.id,'')
-                    if fresh_start: governor.started_afresh(e,w)
                     if orphan:
                         self.clear_orphan(w)
                         if late_due is not None: self.queue_late(w,late_due)

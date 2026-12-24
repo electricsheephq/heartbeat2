@@ -3,7 +3,7 @@
 ## Unreleased
 
 - **A recurring reminder you set never goes silent without a word.** This is for reminders set with `/pulse add`. When one pauses because nobody replied, or for another automatic reason, the agent now asks with your next message whether to keep it going; before, it only got a line listing commands. When a daily limit skips one, the agent tells you with your next message, once a day for each reminder; before, only `/pulse` showed it. The limits stay as they are, and no extra message is sent. (#427)
-- **A reminder you resume stays on.** After an automatic pause, `/pulse resume` or a yes to the agent brought a wake back for one run only, because the count of unanswered messages stayed at its limit. Now it starts from zero, as with `/pulse keep`. A wake the agent resumes on its own still gets no fresh count. (#450)
+- **A reminder you resume stays on.** After a pause because nobody replied, `/pulse resume`, `/pulse slow` or a yes to the agent brought a wake back for one run only: the count of unanswered messages stayed at its limit, so it paused again before you could reply. Your word now counts as the reply, and the count starts again. `/pulse keep` already did this. A wake the agent resumes on its own keeps its count. (#450)
 - **The agent's own one-time wake is postponed by a limit, not dropped.** A follow-up the agent promised by itself used to end as failed, and nobody was told, when a limit held it. Now:
   - While you haven't answered its last messages, or at the daily message limit, it does its work silently, and you hear the result after your next message.
   - At the daily turn or spend limit it waits for the next day. In a chat asleep after `sleep_after_days` it waits for your next message.

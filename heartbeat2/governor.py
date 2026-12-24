@@ -57,15 +57,10 @@ def pause(engine,wake,rule):
                 s.update_occurrence(o.wake_id,o.dedupe_key,'started',attempt=o.attempt,force_silent=True)
 
 
-def fresh_start(wake):
-    """What the owner's word to go on resets after an automatic pause. Otherwise the next run would pause the wake again (#450)."""
-    paused=wake.status=='paused' and wake.status_reason.startswith('governor:')
-    return {'noop_streak':0,'ignored_streak':0,'error_streak':0} if paused else {}
-
-
-def started_afresh(engine,wake):
-    """After a fresh start is stored: earlier runs no longer count for the share of useful ones."""
-    engine.store.set_meta('ratio_since:'+wake.id,str(engine.clock.now()))
+def owner_replied(wake):
+    """The owner's word to go on is the reply a wake paused as ignored was waiting for: its count starts again (#450). Without
+    this, its next run would pause it before anyone could reply. The other counts stay: a good run clears those itself."""
+    return {'ignored_streak':0} if wake.status=='paused' and wake.status_reason=='governor:ignored' else {}
 
 
 LIMIT_SETTINGS={'daily_message_cap':('max_messages_per_day','messages'),'daily_model_cap':('max_model_wakes_per_day','turns')}
@@ -118,10 +113,10 @@ def owner_answer(engine,wake,answer):
         if answer not in {'keep','slow'}: return {'error':'unknown_answer'}
         if answer=='slow' and w.kind not in RECURRING_KINDS|PROBE_KINDS:
             return {'error':'slow applies to recurring wakes and watchers'}
-        updates={'status':'active','status_reason':''}
+        updates={'status':'active','status_reason':'',**owner_replied(w)}
         interval=w.eff_interval_s or w.base_interval_s or p.interval_floor(w)
         if answer=='keep':
-            updates.update(fresh_start(w))
+            updates.update(noop_streak=0,ignored_streak=0,error_streak=0)
             interval=max(w.base_interval_s or p.interval_floor(w),p.interval_floor(w))
         else:
             interval*=2
@@ -140,7 +135,7 @@ def owner_answer(engine,wake,answer):
         candidate=engine.tool.feasible(replace(w,**updates))
         updates['expires_at']=candidate.expires_at
         if not s.cas_wake(w.id,'paused',expected_version=w.version,**updates): return {'error':'concurrent_change'}
-        if answer=='keep': started_afresh(engine,w)
+        if answer=='keep': s.set_meta('ratio_since:'+w.id,str(engine.clock.now()))
         s.set_meta('card:'+w.id,'')
         engine.signal()
         return {'ok':True,'cadence_s':interval,'cache':engine.cache_line(w,seconds=interval)} if answer=='slow' else {'ok':True}
