@@ -87,16 +87,16 @@ def stored(e):
 
 def test_there_and_back(rt):
     e, call = rt.get_engine(), handler(rt).follow_timezone
-    wakes = [daily(e, title='Tablets'), cron(e, note='Walk\nthe dog.')]
+    wakes = [daily(e, title='Tablets'), cron(e, '10 18 * * *', note='Walk\nthe dog.')]
     home = due(e, *wakes)
-    assert home == [at(SEOUL, 2025, 10, 13, 18, 5)] * 2
-    there = at(BANGKOK, 2025, 10, 13, 18, 5)
+    assert home == [at(SEOUL, 2025, 10, 13, 18, 5), at(SEOUL, 2025, 10, 13, 18, 10)]
+    there = [at(BANGKOK, 2025, 10, 13, 18, 5), at(BANGKOK, 2025, 10, 13, 18, 10)]
     assert call(BANGKOK) == {
         'ok': True, 'zone': BANGKOK, 'source': 'another plugin', 'pinned': False, 'moved': 2, 'one_time_waiting': 0,
-        'wakes': [{'id': wakes[0].id, 'title': 'Tablets', 'next': there}, {'id': wakes[1].id, 'title': 'Walk the dog.', 'next': there}]}
-    assert due(e, *wakes) == [there] * 2 and stored(e) == {'zone': BANGKOK, 'inherited': SEOUL, 'at': NOON}
+        'wakes': [{'id': wakes[0].id, 'title': 'Tablets', 'next': there[0]}, {'id': wakes[1].id, 'title': 'Walk the dog.', 'next': there[1]}]}
+    assert due(e, *wakes) == there and stored(e) == {'zone': BANGKOK, 'inherited': SEOUL, 'at': NOON}
     e.tick()
-    assert due(e, *wakes) == [there] * 2
+    assert due(e, *wakes) == there
     back = call(SEOUL)
     assert (back['zone'], back['source'], back['moved']) == (SEOUL, 'Hermes', 2)
     assert due(e, *wakes) == home and stored(e) is None
@@ -113,10 +113,8 @@ def test_none_goes_back_too(rt):
 def test_from_one_followed_zone_to_the_next_and_back(rt):
     e = rt.get_engine(); w = daily(e)
     rt.follow_timezone(BANGKOK); there = due(e, w)
-    assert rt.follow_timezone(LONDON)['moved'] == 1 and due(e, w) == [at(LONDON, 2025, 10, 12, 18, 5)]
-    assert rt.follow_timezone(BANGKOK)['moved'] == 1 and due(e, w) == [NOON]  # 18:05 passed there, not served: it fires now
-    e.tick()
-    assert fires(e, w) == 1 and due(e, w) == there
+    assert rt.follow_timezone(LONDON)['moved'] == 1 and due(e, w) == [at(LONDON, 2025, 10, 13, 18, 5)]
+    assert rt.follow_timezone(BANGKOK)['moved'] == 1 and due(e, w) == there
 
 
 def test_the_same_zone_twice_moves_nothing(rt):
@@ -241,15 +239,27 @@ def test_west_waits_for_the_local_time(rt):
 
 
 @pytest.mark.parametrize('make', [daily, cron])
+def test_one_left_unanswered_does_not_come_again_that_day(rt, make):
+    """Six hours after a message nobody answered, the wake is scheduled anew: not for 18:05 today in London too."""
+    e = rt.get_engine()
+    e.clock.wall = at(SEOUL, 2025, 10, 13, 18, 0); w = make(e)
+    to(e, at(SEOUL, 2025, 10, 13, 18, 5)); start(e); end(e, outcome='progress', notify=True)
+    rt.follow_timezone(LONDON); there = due(e, w)
+    assert there == [at(LONDON, 2025, 10, 14, 18, 5)]
+    to(e, e.clock.now() + 6 * 3600 + 60)
+    assert e.store.get_wake(w.id).ignored_streak == 1 and due(e, w) == there
+
+
+@pytest.mark.parametrize('make', [daily, cron])
 def test_a_wake_whose_turn_is_running(rt, make):
     e = rt.get_engine()
-    e.clock.wall = at(SEOUL, 2025, 10, 12, 18, 0); w = make(e)
-    to(e, at(SEOUL, 2025, 10, 12, 18, 5)); start(e)
+    e.clock.wall = at(SEOUL, 2025, 10, 13, 18, 0); w = make(e)
+    to(e, at(SEOUL, 2025, 10, 13, 18, 5)); start(e)
     assert e.store.list_occurrences(w.id)[0].state == 'started'
     assert rt.follow_timezone(BANGKOK)['moved'] == 1
     end(e, outcome='progress', notify=True); e.tick()
     # 18:05 in Bangkok, two hours after the one it just had in Seoul, is not a second one for that day.
-    assert [o.state for o in e.store.list_occurrences(w.id)] == ['done'] and due(e, w) == [at(BANGKOK, 2025, 10, 13, 18, 5)]
+    assert [o.state for o in e.store.list_occurrences(w.id)] == ['done'] and due(e, w) == [at(BANGKOK, 2025, 10, 14, 18, 5)]
 
 
 def held_by_quiet_hours(e):
@@ -261,13 +271,14 @@ def held_by_quiet_hours(e):
 
 
 @pytest.mark.parametrize('then', ['nothing else', 'the provider is down', 'the chat is paused'])
-@pytest.mark.parametrize('who', ['another plugin', 'Hermes'])
+@pytest.mark.parametrize('who', ['another plugin', 'Hermes', 'the settings'])
 def test_one_held_by_quiet_hours_follows_the_new_ones(rt, hermes, who, then):
     rt.ctx.settings['quiet_hours'] = '22:00-08:00'
     e = rt.get_engine(); w = held_by_quiet_hours(e)
     if then == 'the provider is down': e.provider_failure('quota'); e.tick()
     if then == 'the chat is paused': session(e, paused_until=e.clock.now() + 60); e.tick()
     if who == 'Hermes': hermes.name = LONDON
+    elif who == 'the settings': rt.ctx.settings['quiet_hours'] = '01:00-08:00'  # (#415)
     else: assert rt.follow_timezone(LONDON)['ok']  # 15:00 there
     e.provider_recovered(); e.clock.advance(60); e.tick(); e.tick()
     assert e.store.list_occurrences(w.id)[0].state == 'claimed'
@@ -295,6 +306,15 @@ def test_a_clock_change_day_in_the_new_zone(rt, hm, now, first):
     assert fires(e, w) == 1
     to(e, at(NEW_YORK, *first) + 3600)
     assert fires(e, w) == 1
+
+
+def test_a_cron_just_before_a_clock_change_comes_once_at_the_old_time(rt):
+    """A known limit of the zone check: within a day of a clock change it leaves a cron's stored time alone. `every … at` moves."""
+    e = rt.get_engine(); e.clock.wall = at(NEW_YORK, 2026, 10, 30, 17, 0)
+    more = dict(expires_at=e.clock.now() + 14 * 86400)
+    w, moves = cron(e, **more), daily(e, **more); old = due(e, w)
+    assert rt.follow_timezone(NEW_YORK)['moved'] == 1 and due(e, w, moves) == [old[0], at(NEW_YORK, 2026, 10, 30, 18, 5)]
+    to(e, old[0]); assert fires(e, w) == 1 and due(e, w) == [at(NEW_YORK, 2026, 10, 31, 18, 5)]
 
 
 def test_a_local_day_starts_at_the_new_midnight(rt):
@@ -404,7 +424,7 @@ def test_no_transaction_grows_with_the_wakes(rt, pulse, monkeypatch, how):
         held.clear(); e.store.connection.set_trace_callback(count)
         try:
             if how == 'the call': assert rt.follow_timezone(BANGKOK)['moved'] == wakes
-            else: assert f'{wakes} ' in pulse('timezone default')
+            else: assert pulse('timezone default').endswith(f': {wakes}.')
         finally: e.store.connection.set_trace_callback(None)
         e.store.connection.execute('DELETE FROM wakes'); rt.follow_timezone(None)
         return max(held)

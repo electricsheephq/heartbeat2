@@ -96,6 +96,7 @@ class Runtime:
         self.boot_at=self.clock.now()
         self.settings_error=''
         self._last_good=None
+        self.zone_read=False  # whether the last lookup of Hermes' zone worked
         self._policy_lock=threading.Lock()
         self.bootstrap_interval,self.tick_interval=bootstrap_interval,tick_interval
         self._engine=None
@@ -167,19 +168,21 @@ class Runtime:
         try: return self._voice_bridge.get()
         except Exception: return None
 
-    def policy(self):
-        from dataclasses import fields
+    def policy(self,store=None):
+        from dataclasses import fields, replace
         from .policy import Policy
         with self._policy_lock,home_scope(self.home):
             settings={f.name:(self._notify_via_setting if f.name=='notify_via' else
                               self._voice_bridge_setting if f.name=='voice_bridge' else
                               self.ctx.get_config(f.name,getattr(Policy(),f.name)))
-                      for f in fields(Policy) if f.name not in {'clock','profile_timezone'}}
+                      for f in fields(Policy) if f.name not in {'clock','profile_timezone','followed_timezone'}}
             profile=''
             try:
                 from hermes_time import get_timezone_name
                 profile=get_timezone_name()
+                self.zone_read=True
             except Exception:
+                self.zone_read=False
                 # A failed lookup keeps the zone in use: a passing error would move every cron time away and back (#170).
                 if self._last_good is not None: profile=self._last_good.profile_timezone
             errors={}
@@ -197,10 +200,20 @@ class Runtime:
                 try: policy=Policy.from_settings(settings,clock=self.clock,profile_timezone=profile)
                 except (ValueError,TypeError,OverflowError):
                     policy=self._last_good or Policy.from_settings({},clock=self.clock,profile_timezone=profile)
+            engine=self._engine
+            store=store or engine and engine.store
+            if store is not None:
+                row=store.followed_zone()
+                # The zone it replaced has changed since: that one is newer. Compared as of the call, so an abbreviation
+                # that changes with the clocks (CET, CEST) stays the same zone.
+                if row and self.zone_read and policy.inherited_timezone(row['at'])[0]!=row['inherited']:
+                    LOG.info('heartbeat2 no longer follows %s: the zone it replaced has changed',row['zone'])
+                    store.set_followed_zone('','',instead_of=row)
+                    row={}
+                policy=replace(policy,followed_timezone=row.get('zone',''))
             self._last_good=policy
             self.settings_error=json.dumps([{'key':key,'reason':reason,'effective':getattr(policy,key)}
                                             for key,reason in errors.items()]) if errors else ''
-            engine=self._engine
             if engine is not None and engine.store.get_meta('settings_error')!=self.settings_error:
                 engine.store.set_meta('settings_error',self.settings_error)
             return policy
@@ -232,7 +245,7 @@ class Runtime:
                 with home_scope(self.home):
                     store=Store(self.home/'plugin-data/heartbeat2/pulse.db',self.clock,backend=backend)
                     try:
-                        engine=Poller(self.ctx,store,self.policy(),self.clock,boot_at=self.boot_at)
+                        engine=Poller(self.ctx,store,self.policy(store),self.clock,boot_at=self.boot_at)
                         if store.get_meta('settings_error')!=self.settings_error:
                             store.set_meta('settings_error',self.settings_error)
                     except BaseException:
@@ -372,6 +385,36 @@ class Runtime:
             out[wid]={'status':status,'due':datetime.fromtimestamp(due,tz).isoformat() if due is not None else None,'reason':reason or None,
                       'running':status!='expired' and (row['state'] in {'claimed','started'} or bool((out[wid] or {}).get('running')))}
         return out
+
+    def follow_timezone(self,zone):
+        """For other plugins: the owner is in `zone` now, an IANA name they confirmed; None goes back to Hermes' zone. Never raises.
+
+        It stays until the next call, `/pulse timezone default` or a change of Hermes' own zone. HeartBeat's `timezone` setting
+        wins (`pinned`). Cron and `every … at` wakes move to their local time there, one-time reminders keep their moment.
+        `ok` false: nothing was stored. `moved`, `wakes` (the next ten) and `one_time_waiting` cover only the wakes of this host
+        (gateway or app backend); the profile's other host moves its own on its next tick."""
+        from .policy import known_zone
+        refuse=lambda error: {'ok':False,'error':error}
+        try:
+            if self.closed: return refuse('HeartBeat 2.0 is shut down here')
+            if reason:=self.inactive(): return refuse(reason)
+            if zone is not None and not known_zone(zone): return refuse('zone must be an IANA name such as Europe/Paris, or None')
+            with home_scope(self.home):
+                engine=self.get_engine()
+                if not engine.eligible(): return refuse(serving.REASONS[serving.NO_GATEWAY])
+                engine.refresh()
+                if not (self.zone_read or engine.policy.timezone): return refuse("Hermes' time zone could not be read")
+                inherited=engine.policy.inherited_timezone()[0]
+                wakes=engine.store.list_wakes(status='active')
+                engine.store.set_followed_zone('' if engine.policy.timezone or zone==inherited else zone or '',inherited)
+                moved=engine.move_to_zone(wakes)
+                name,source=engine.policy.timezone_source()
+                now=self.clock.now()
+                return {'ok':True,'zone':name,'source':source,'pinned':bool(engine.policy.timezone),'moved':len(moved),'wakes':sorted(moved,key=lambda w:w['next'])[:10],
+                        'one_time_waiting':sum(w.kind=='at' and not w.trigger_json.get('builtin') and (w.next_due_at or 0)>now for w in wakes)}
+        except Exception:
+            LOG.warning('heartbeat2 could not follow the time zone',exc_info=True)
+            return refuse('engine_unavailable')
 
     def command(self,raw_args,*,source=None):
         from .grants import PRIVATE_ACTIONS, PRIVATE_LOCAL_UNSUPPORTED, requested_action
@@ -535,6 +578,7 @@ def _register_surfaces(ctx,runtime):
         return runtime.tool(args,**kwargs) if runtime else json.dumps({'error':'engine_unavailable'})
     # Reached by other plugins of the profile: registry.get_entry('pulse').handler.wake_status(ids)
     tool.wake_status=lambda ids: runtime.wake_status(ids) if runtime else {}
+    tool.follow_timezone=lambda zone: runtime.follow_timezone(zone) if runtime else {'ok':False,'error':'engine_unavailable'}
     ctx.register_tool(name='pulse',toolset='heartbeat2',schema=SCHEMA,handler=tool,description=DESCRIPTION)
     for name in HOOKS:
         # Hermes blocks a tool when this hook is slow, so a version without the card doesn't get it at all.
