@@ -855,7 +855,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     override = {'range':rest}
                 if override is not None: engine.store.set_meta('quiet:'+key,json.dumps(override))
                 for occurrence in engine.store.list_occurrences(session_key=key,state='pending'):
-                    if occurrence.error=='quiet_hours':
+                    if occurrence.error not in {'inject_failed','app_closed','not_before'}:  # these wait after a refusal; anything else may hide the end of quiet hours
                         engine.store.set_meta('not_before:'+occurrence.id,'')
                 engine.signal()
                 if rest=='default': return 'Quiet hours follow your settings again: '+(engine.policy.quiet_hours or 'none')

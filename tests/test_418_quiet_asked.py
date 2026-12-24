@@ -150,3 +150,28 @@ def test_a_receipt_for_one_already_queued_goes_by_its_own_time(e):
     w, _ = ask(e, '14T15:00', '14T23:00'); assert not runs(e, w, '14T23:00')
     receipt = e.tool.receipt(e.store.get_wake(w.id), e.store.get_session(KEY))
     assert 'Already due' in receipt and 'Quiet hours hold it' in receipt
+
+
+@pytest.mark.parametrize('who', ["the owner's watcher", "the agent's wake"])
+@pytest.mark.parametrize('then', ['nothing else', 'the provider is down', 'the chat is paused'])
+def test_quiet_off_frees_what_quiet_hours_held_whatever_held_it_since(e, monkeypatch, who, then):
+    """The end of the hold is stored; another reason to wait must not keep it until the morning."""
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    e.clock.wall = at('14T23:00')
+    if who == "the agent's wake": w = arm(e)
+    else: w = arm(e, 'subagent_done', creator='user', next_due_at=None, note='The flight.'); e.store.add_occurrence(w.id, 'e:1')
+    held = lambda: e.store.list_occurrences(w.id)[-1].error
+    e.tick(); assert held() == 'quiet_hours'
+    if then == 'the provider is down': e.provider_failure('quota'); e.tick(); assert held() == 'provider_unavailable'
+    if then == 'the chat is paused': session(e, paused_until=e.clock.now() + 60); e.tick(); assert held() == 'session_paused'
+    assert commands.handle('quiet off', SimpleNamespace(get_engine=lambda: e)) == 'Quiet for this chat: off.'
+    e.provider_recovered(); assert runs(e, w, '15T00:00')
+
+
+def test_quiet_off_does_not_hurry_a_prompt_that_hermes_refused(e, monkeypatch):
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    e.clock.wall = at('14T12:00'); w = arm(e); monkeypatch.setattr(e.ctx, 'inject_message', lambda *a, **k: False)
+    e.tick(); o, = e.store.list_occurrences(w.id); later = e.store.get_meta('not_before:' + o.id); assert float(later) > e.clock.now()
+    for _ in range(2):  # The first tick after it gives the row another reason.
+        commands.handle('quiet off', SimpleNamespace(get_engine=lambda: e)); assert e.store.get_meta('not_before:' + o.id) == later
+        e.tick()
