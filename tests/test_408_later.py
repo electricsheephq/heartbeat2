@@ -444,3 +444,36 @@ def test_quiet_hours_do_not_carry_a_put_off_past_the_limit_for_reminders(engine)
     engine.store.cas_wake(w.id, 'active', expected_version=w.version, next_due_at=now, expires_at=bound + 14 * 86400)
     engine.clock.advance(now - engine.clock.now()); engine.policy = replace(engine.policy, quiet_hours='11:30-20:00'); engine.tick(); start(engine)
     result = respond(engine, next_check='50m'); assert 'later' not in result, result
+
+
+@pytest.mark.parametrize('status, key, said', [
+    ('cancelled', None, 'next_check ignored: this wake is already cancelled and does not come back'),
+    ('paused', 'later', 'Put off, but this wake is paused: it comes back only once it is resumed, about Sun 12:10 at the earliest. Nothing is sent now.'),
+    ('active', 'later', 'Put off: this same wake comes back about Sun 12:10. Nothing is sent now.')])
+def test_a_put_off_after_a_cancel_or_a_pause_in_the_same_turn_says_what_happens(engine, status, key, said):
+    """#430: the answer promised a return that a cancel had already ruled out."""
+    w = arm(engine); engine.tick(); start(engine)
+    if status != 'active': engine.store.cas_wake(w.id, 'active', status=status, status_reason='agent')
+    result = respond(engine, next_check='10m'); close(engine)
+    assert result.get('later') == (said if key else None) and result['clamped'].get('next_check') == (None if key else said)
+    assert engine.store.get_wake(w.id).status == status
+
+
+def test_a_paused_put_off_comes_back_once_it_is_resumed(engine):
+    w = arm(engine); engine.tick(); start(engine)
+    engine.store.cas_wake(w.id, 'active', status='paused', status_reason='agent'); respond(engine, next_check='10m'); close(engine)
+    n = len(engine.ctx.calls); engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == n
+    engine.store.cas_wake(w.id, 'paused', status='active', status_reason=''); engine.tick(); assert len(engine.ctx.calls) == n + 1
+
+
+def test_checks_from_its_time_as_a_repeating_wake_are_not_put_offs(engine):
+    """#430: after six of them, the first put-off as a one-time wake was refused."""
+    w = arm(engine, 'every', trigger_json={'every': '1h'}, base_interval_s=3600, eff_interval_s=3600, next_due_at=engine.clock.now())
+    for _ in range(LATER_MAX + 1):
+        engine.clock.advance(max(0, engine.store.get_wake(w.id).next_due_at - engine.clock.now()) + 1)
+        got, _, _ = fire(engine, w, next_check='2h')
+    engine.clock.advance(3600)
+    assert engine.store.cas_wake(w.id, 'active', kind='at', trigger_json={'at': engine.clock.now()}, next_due_at=engine.clock.now())
+    assert engine.put_offs_left(engine.store.get_wake(w.id)) == LATER_MAX
+    got, result, _ = fire(engine, w, next_check='10m')
+    assert 'later' in result and got.status == 'active' and engine.put_offs_left(got) == LATER_MAX - 1

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Putting a wake off tells the truth and counts right.** If the agent cancelled its one-time wake and then put it off in the same turn, it was told the wake would come back; now it hears that it won't, and for a paused wake that it comes back only once resumed. A repeating wake turned into a one-time one no longer starts with its put-offs used up. (#430)
 - **The agent's own one-time wake is postponed by a limit, not dropped.** A follow-up the agent promised by itself used to end as failed, and nobody was told, when a limit held it. Now:
   - While you haven't answered its last messages, or at the daily message limit, it does its work silently, and you hear the result after your next message.
   - At the daily turn or spend limit it waits for the next day. In a chat asleep after `sleep_after_days` it waits for your next message.
