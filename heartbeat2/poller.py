@@ -130,8 +130,7 @@ class Poller:
         # A gateway epoch carries the process nonce, so a reloaded module can still tell its own process's claims (#262).
         self.epoch=serving.backend_epoch(self.epoch if store.backend else f'{serving.process_nonce()}.{self.epoch}')
         self._app_closed_until={}
-        self._first_round_done=False
-        self._idle_mark=None  # Monotonic time of the last sign of life while idling.
+        self._idle_mark=None  # When this poller last wrote a sign of life while idling: (monotonic, wall).
         self._backend_missing={}
         self._round_began=time.monotonic()
         self._next_delivery_check=float('-inf')
@@ -664,17 +663,21 @@ class Poller:
 
         Desktop services often run at background priority. On a busy machine such a process can lose the processor inside a
         write and keep the gateway waiting for the lock, so it must not write for nothing."""
-        s,mono=self.store,self.clock.monotonic()
-        if not s.backend or s.has_app_chats(): return False
+        s=self.store
+        if not s.backend or s.has_app_chats():
+            self._idle_mark=None
+            return False
         if self._lock_file is None: return True  # The holder gives the sign of life.
-        if not self._first_round_done: return False
-        if self._idle_mark is None or mono-self._idle_mark>=IDLE_MARK_S:
-            now=self.clock.now()
+        mono,now=self.clock.monotonic(),self.clock.now()
+        last=self._idle_mark  # Both clocks: a sleeping computer or a clock step moves only one of them.
+        if (last is None or not (0<=mono-last[0]<IDLE_MARK_S and 0<=now-last[1]<IDLE_MARK_S)
+                or s.get_meta('last_error')):
             with s.atomic():
                 s.set_meta('last_tick_at',str(now))
                 s.set_meta('last_tick_monotonic',str(mono))
                 s.set_meta('idle_until',str(now+IDLE_MARK_S*1.5))
-            self._idle_mark=mono
+                s.set_meta('last_error','')
+            self._idle_mark=(mono,now)
         return True
 
     def tick(self):
@@ -683,9 +686,10 @@ class Poller:
         try:
             self.refresh()
             if not self.acquire():
-                if self.store.backend and self.eligible() and self.policy.enabled and not self.paused() and not self.idle_round():
+                if self.store.backend and self.eligible() and self.policy.enabled and not self.paused():
                     first_transaction=True  # The non-holder's only transaction.
-                    with self.store.atomic(): self.acks(own_only=True)
+                    if not self.idle_round():
+                        with self.store.atomic(): self.acks(own_only=True)
                 return
             first_transaction=True
             if self.idle_round(): return
@@ -699,8 +703,8 @@ class Poller:
             stopped=self.paused()  # Once per tick, so the outage log and the gate agree (review). A Hermes call: not under the lock.
             with s.atomic():
                 previous=float(s.get_meta('last_tick_at') or now)
-                if self._idle_mark is not None:  # This process was here all along, with nothing to do.
-                    previous,self._idle_mark=now,None
+                if idled:=s.get_meta('idle_until'):  # The app poller, this one or the one before it, had nothing to do until now.
+                    if now<=float(idled): previous=now
                     s.set_meta('idle_until','')
                 s.set_meta('last_tick_at',str(now))
                 s.set_meta('last_tick_monotonic',str(self.clock.monotonic()))
@@ -750,7 +754,6 @@ class Poller:
             if s.get_meta('last_error')!='': s.set_meta('last_error','')
             self.dispatch_pending()
             self.notifications.tick(self)
-            self._first_round_done=True
         except Exception as exc:
             if (first_transaction and isinstance(exc,sqlite3.OperationalError)
                     and (getattr(exc,'sqlite_errorcode',0)&0xff) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):

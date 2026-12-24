@@ -91,6 +91,56 @@ def test_the_gateway_keeps_cleaning_up_the_profile(app, hosts):
     assert gateway.store.get_meta('last_gc_at') == str(app.clock.now())
 
 
+def test_it_idles_too_when_heartbeat_is_off_from_the_start(hosts):
+    _, backend = hosts
+    backend.paused = lambda: True
+    assert writes(backend, rounds=12) == 2  # taking the lock, and one sign of life
+
+
+def test_the_time_before_the_first_app_chat_never_counts_as_its_downtime(app, monkeypatch):
+    writes(app, rounds=30)
+    app.clock.wall += 8 * 3600  # The computer slept: only the wall clock went on.
+    app.tick()
+    assert app.status()['state'] == 'alive'
+    app.clock.wall += 8 * 3600
+    bind(monkeypatch, app, CHAT)
+    assert app.tool.handle(ARM).get('armed')
+    wake, = app.store.list_wakes()
+    app.tick()
+    assert app.downtime_since(wake.created_at) == 0
+
+
+def test_an_outage_after_the_idling_is_still_recorded(app, monkeypatch):
+    writes(app, rounds=3)
+    bind(monkeypatch, app, CHAT)
+    assert app.tool.handle(ARM).get('armed')
+    wake, = app.store.list_wakes()
+    app.release()  # Gone before its next round, with the reminder already set.
+    app.clock.advance(7200)
+    app.tick()
+    assert app.downtime_since(wake.created_at) == 7200
+
+
+def test_a_poller_that_takes_over_ends_the_grace_of_the_one_before(app, monkeypatch, caplog):
+    writes(app, rounds=11)
+    app.release()
+    peer = Poller(app.ctx, app.store, app.policy, app.clock, paused=lambda: False)
+    bind(monkeypatch, app, CHAT)
+    assert app.tool.handle(ARM).get('armed')
+    caplog.set_level(logging.INFO, 'heartbeat2')
+    app.clock.advance(5)
+    peer.tick()
+    assert 'wall gap' not in caplog.text and not app.store.get_meta('outages')
+    app.clock.advance(20)
+    assert app.status()['state'] == 'stalled'
+
+
+def test_an_error_does_not_stick_while_idling(app):
+    app.store.set_meta('last_error', 'OperationalError')
+    writes(app)
+    assert app.status() == {'state': 'alive', 'reason': ''}
+
+
 @pytest.mark.parametrize('side,name', [(0, 'gateway'), (1, 'app')])
 def test_slow_lines_name_the_process(hosts, caplog, side, name):
     engine = hosts[side]

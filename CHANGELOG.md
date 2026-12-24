@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A desktop service without chats of its own no longer writes to the shared database all the time.** The app's background service runs a scheduler of its own beside the gateway's. Even with no app chat it took the database lock about ten times every five seconds. Where the system gives that service little processor time (on macOS, one that launchd runs as a background process), a busy machine could stop it in the middle of a write, and the gateway waited for seconds. Now it writes one sign of life a minute until the profile has an app chat. With app chats it works as before, so there the service still needs a normal priority. The log lines about slow writes, write waits, wall gaps and deferred ticks now name the process: `(gateway pid=…)` or `(app pid=…)`. (#447)
+- **A desktop service without chats of its own no longer writes to the shared database all the time.** The app's background service runs a scheduler of its own beside the gateway's. Even with no app chat it took the database lock about ten times every five seconds. Where the system gives that service little processor time (on macOS, one that launchd runs as a background process), a busy machine could stop it in the middle of a write, and the gateway waited for seconds. Now it writes one sign of life a minute until the profile has an app chat. With app chats it works as before, so there the service still needs a normal priority. The log lines about slow writes, write waits, wall gaps and deferred ticks now end with whose chats the work was for and the process: `(gateway pid=…)` or `(app pid=…)`. (#447)
 
 ## 0.7.0 — 2026-12-25
 
