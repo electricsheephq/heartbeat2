@@ -1184,7 +1184,7 @@ class Intake:
             for w in s.list_wakes(key):
                 card=s.get_meta('card:'+w.id)
                 if can_speak and owner_turn and (skipped:=governor.limit_notice(e,w)): lines.append(skipped)
-                if card and is_owner(w) and w.status=='paused' and w.kind in RECURRING_KINDS:
+                if card and is_owner(w) and w.kind in RECURRING_KINDS and w.status_reason=='governor:ignored':
                     if can_speak and owner_turn:  # Like the keep-warm line: only the owner can answer it.
                         lines.append(governor.paused_reminder(w))
                         s.set_meta('card:'+w.id,'')

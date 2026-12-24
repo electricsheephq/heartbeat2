@@ -64,8 +64,6 @@ def owner_replied(wake):
 
 
 LIMIT_SETTINGS={'daily_message_cap':('max_messages_per_day','messages'),'daily_model_cap':('max_model_wakes_per_day','turns')}
-PAUSED_WHY={'ignored':'nobody replied to its last messages','noop':'its last runs had nothing to say',
-            'ratio':'too few of its runs had something to say','error':'its last turns failed'}
 
 
 def reminder_name(wake):
@@ -74,10 +72,10 @@ def reminder_name(wake):
 
 
 def paused_reminder(wake):
-    """What the agent hears when a reminder the owner set was paused: it asks, and a yes brings the reminder back (#427)."""
-    why=PAUSED_WHY.get(wake.status_reason.removeprefix('governor:'),'it was stopped automatically')
-    return (f"The owner's reminder {reminder_name(wake)} is paused: {why}. Ask them in one short line whether to keep it going; "
-            'if they say yes, resume it with pulse and owner_asked=true.')
+    """What the agent hears when a reminder the owner set paused because nobody replied: it asks, and a yes brings it back (#427).
+    After the other automatic pauses the card offers more, such as a watcher instead."""
+    return (f"The owner's reminder {reminder_name(wake)} is paused: nobody replied to its last messages. Ask them in one short line "
+            'whether to keep it going; if they say yes, resume it with pulse and owner_asked=true.')
 
 
 def limit_skipped(engine,wake,reason):

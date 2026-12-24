@@ -86,9 +86,11 @@ def test_it_waits_for_a_turn_of_the_owners_in_which_it_may_speak(e, added):
     e.injection_allowed = lambda: True; assert w.id in hears(e, 'two')
 
 
-def test_the_agents_own_wakes_keep_their_card(e):
+def test_other_wakes_and_other_pauses_keep_their_card(e, added):
     w = arm(e, 'every'); governor.pause(e, w, 'ignored')
-    assert f'({w.id}) paused (ignored' in hears(e)
+    news, = [w for w in [added('every 15m Check for news.')] + e.store.list_wakes(KEY) if w.note == 'Check for news.'][:1]
+    governor.pause(e, news, 'noop'); told = hears(e)
+    assert f'({w.id}) paused (ignored' in told and f'({news.id}) paused (noop' in told and f'/pulse watch {news.id}' in told
 
 
 @pytest.mark.parametrize('limit, words', [('max_messages_per_day', '1 messages'), ('max_model_wakes_per_day', '1 turns')])
@@ -108,11 +110,14 @@ def test_a_run_a_daily_limit_dropped_is_named_once_that_day(e, added, limit, wor
     assert f'1 run of the owner\'s reminder "Drink water." ({w.id}) was skipped since Mon 13 Oct 14:00' in hears(e, 'tomorrow')
 
 
-def test_the_owner_sees_it_only_for_their_own_reminders(e, added):
-    e.policy = replace(e.policy, max_messages_per_day=0)
-    w, own = arm(e, 'every', next_due_at=e.clock.now()), added('in 1h Call.')
-    e.tick(); e.clock.advance(3700); e.tick()
-    assert not any('skipped' in line for line in hears(e).splitlines())
+def test_only_the_owners_own_recurring_reminders_are_named(e, added):
+    e.policy = replace(e.policy, max_model_wakes_per_day=0)
+    agents = arm(e, 'every', next_due_at=e.clock.now()); added('in 1h Call.'); added('every 1h Drink water.')
+    theirs, = [w for w in e.store.list_wakes(KEY) if w.note == 'Drink water.']
+    e.clock.advance(3700); e.tick()
+    assert e.store.get_wake(agents.id).gated_skips and e.store.get_wake(theirs.id).gated_skips
+    line, = [line for line in hears(e).splitlines() if 'skipped' in line]
+    assert theirs.id in line
 
 
 def test_a_cancelled_reminder_is_not_named(e, added):
