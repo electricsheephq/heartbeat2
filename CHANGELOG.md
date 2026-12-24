@@ -6,6 +6,7 @@
   - While you haven't answered its last messages, or at the daily message limit, it does its work silently, and you hear the result after your next message.
   - At the daily turn or spend limit it waits for the next day. In a chat asleep after `sleep_after_days` it waits for your next message.
   - If it expires while it waits, or its silent turn is cut off, you are told once (a Stop in the app says nothing). The turn isn't run again.
+  - In messaging chats you are also told once when an error or a restart cuts off its turn while it could speak. Before, only `/new` was named. If you stopped the turn yourself, nothing is said, as for your own reminders. After five such lines the rest are only counted.
   - While it can't speak, your own wakes and the alerts you asked for go first. One that can speak leaves your recurring reminders most of the turns they still need that day. No daily limit changes, but such a wake now uses a turn where it used none; `/pulse status` shows how many were silent today. The README has the exact shares.
   - A one-time reminder of yours that the agent edited on its own is postponed the same way. Built-in check-ins are still dropped at these limits.
 - **Other plugins can ask what became of a wake.** `registry.get_entry("pulse").handler.wake_status([ids])` answers for any chat of the profile with each wake's status, due time, the reason it is held or ended, and whether its turn is running. An active wake has the reason `session_paused` while its chat is paused and `paused_all` during Hermes' emergency stop, a one-time wake that is paused while it waits keeps its due time, and one whose queued turn no longer counted says `stale_turn`. `done` with the reason `message_held` means you haven't been told the result yet, and with `unreported` that its last turn gave no answer. It only reads. An id nobody has is `None`, one that belongs to the profile's other host is left out, and it raises when it can't tell.
@@ -15,7 +16,6 @@
 - Known limits:
   - If you write just as a report-back turn starts, you can hear a held result twice.
   - Many of the agent's one-time wakes that can speak can still delay a reminder of yours, or an alert you asked for. If your recurring reminders alone need more than three quarters of the day's turns, they can lose up to a quarter to those wakes.
-  - The agent's one-time wake that could speak and is cut off by an error, a stop or a gateway restart is still not named.
   - The limits listed for 0.7.1 and 0.7.0 still apply, except the one about `/new` (#417).
 - Going back to 0.7.1 drops the agent's waiting one-time wakes on its first tick, as before, and loses the result of a silent turn that had answered but not ended.
 

@@ -842,6 +842,67 @@ def test_one_that_answered_or_could_speak_is_not_named(engine, how, case):
     assert 'cut off' not in told and told.count('The parcel is at the depot.') == (case == 'answered')
 
 
+CUT_BY = {'failed': 'An error', 'restart': 'A restart', 'shutdown': 'A restart'}
+
+def stops(e, how):
+    """The turn that is running is cut off: by an error, by a crash that the next start finds, or by a gateway that stops."""
+    if how != 'shutdown': return cut(e, how)
+    e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, interrupted=True, turn_exit_reason='interrupted_during_api_call(gateway_shutdown)')
+    return e
+
+
+@pytest.mark.parametrize('how', CUT_BY)
+@pytest.mark.parametrize('worked', [False, True], ids=['', 'after a model answer'])
+def test_one_that_could_speak_and_is_cut_off_is_named_once_and_not_run_again(engine, between, how, worked):
+    e = engine; w = arm(e); e.tick(); start(e)
+    e.intake.pre_api_request(session_id='sid', turn_id='turn', conversation_history=[])
+    if worked: e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    e = between(stops(e, how)); e.tick(); assert status(e, w) == 'failed'
+    told = owner_writes(e); assert told.count(w.id) == 1 and f'{CUT_BY[how]} cut off a one-time wake ({w.id}): "' in told
+    e = between(e); assert w.id not in owner_writes(e)
+    for _ in range(3): e.clock.advance(3600); e.tick()
+    assert len(e.ctx.calls) == 1
+
+
+def test_one_that_could_speak_had_its_answer_ready_and_is_cut_off_is_named(engine):
+    e = engine; w = arm(e); e.tick(); start(e); respond(e); e = cut(e, 'failed')
+    assert owner_writes(e).count(w.id) == 1 and w.id not in owner_writes(e)
+
+
+@pytest.mark.parametrize('how', ['chose silence', 'stop', 'off', 'cancel', 'reply', 'provider'])
+def test_one_that_could_speak_is_not_named_when_it_ended_on_purpose_or_is_told_elsewhere(engine, monkeypatch, how):
+    """A stop of the owner's says nothing, as for a reminder of theirs: they saw that turn, and ended it."""
+    e = engine; w = arm(e, cancel_on_reply=how == 'reply'); e.tick(); start(e); act = lambda **args: e.tool.handle({'id': w.id, **args}, session_id='sid')
+    if how == 'chose silence': respond(e, notify=False)
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    pulse = lambda word: commands.handle(word, SimpleNamespace(get_engine=lambda: e))
+    if how == 'off': assert 'off for this chat' in pulse('off')
+    if how == 'cancel': assert act(action='cancel')['ok']
+    if how == 'reply': e.intake.human(KEY, 'telegram')
+    if how == 'provider': errs(e)
+    elif how in ('stop', 'reply'): ends(e, 'owner_interrupted')
+    else: e = cut(e, 'failed')
+    if how == 'off': pulse('on')
+    e.tick(); assert status(e, w) != 'active' and w.id not in owner_writes(e) + owner_writes(e)
+
+
+@pytest.mark.parametrize('n', [5, 6, 30])
+def test_many_that_are_cut_off_leave_room_for_other_notices(engine, n):
+    """Nothing mutes a wake whose turns all fail, so a day can bring 24 of them."""
+    e = engine; limit(e, max_model_wakes_per_day=99, max_active=99); e.notice(KEY, 'Something else to know.'); made = []
+    asked = arm(e, owner_requested=True, note='The passport.'); e.tick(); start(e); respond(e); cut(e, 'failed')
+    for _ in range(n): e.clock.advance(700); made.append(arm(e)); e.tick(); start(e); cut(e, 'failed')
+    told = owner_writes(e); named = [w.id for w in made if w.id in told]
+    assert 'Something else to know.' in told and asked.id in told and len(named) == min(n, 4)
+    assert [line for line in told.split('\n') if 'more one-time' in line] == ([f'{n - 4} more one-time wake(s) of yours were cut off, and will not run again; pulse list shows them.'])
+
+
+def test_a_report_back_turn_that_is_cut_off_is_not_named(engine):
+    """What it had to pass on is still held, and comes with the owner's next turn."""
+    e = engine; limit(e, max_messages_per_day=0); arm(e); e.tick(); turn(e); limit(e, max_messages_per_day=6); e.clock.advance(DAY); e.tick(); assert len(e.ctx.calls) == 2
+    start(e); cut(e, 'failed'); told = owner_writes(e); assert 'cut off' not in told and 'The parcel is at the depot.' in told
+
+
 @pytest.mark.parametrize('order', ['stop hook', 'stop first', 'reset first'])
 @pytest.mark.parametrize('chat', ['dm', 'group'])
 def test_new_during_a_silent_turn_is_told_in_one_line(engine, order, chat):

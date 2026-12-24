@@ -527,6 +527,15 @@ class Poller:
         current=json.loads(self.store.get_meta(name) or '[]')
         if text not in current: self.store.set_meta(name,json.dumps((current+[text])[-20:]))
 
+    def notice_first(self,most,alike,key,text,more):
+        """The first of these by name, and one line with the count of the rest: the list of notices is short, and others need it too."""
+        waiting=json.loads(self.store.get_meta('notice:'+key) or '[]')
+        if sum(alike in line for line in waiting)>=most:
+            rest=[line for line in waiting if line.endswith(more)]
+            self.store.set_meta('notice:'+key,json.dumps([line for line in waiting if line not in rest]))
+            text=str(1+sum(int(line.split()[0]) for line in rest))+more
+        self.notice(key,text)
+
     def ledger(self,wake,**counts):
         self.store.add_ledger(local_day(self.clock.now(),self.policy.resolved_timezone()),wake.id,**counts)
 
@@ -1300,14 +1309,7 @@ class Poller:
         whose="A one-time reminder of the owner's that you changed" if w.creator=='user' else 'A one-time wake of yours'
         text=(f'{whose} ({w.id}: "{escape_text(" ".join((w.title or w.note).split())[:120])}", due {when:%a %d %b %H:%M}) '
               'expired while it waited for its turn, and will not run. Tell the owner if it still matters.')
-        # The first ten by name, and one line with the count of the rest: the list of notices is short, and others need it too.
-        more=' more one-time wake(s) expired while they waited, and will not run; pulse list shows them.'
-        waiting=json.loads(self.store.get_meta('notice:'+w.session_key) or '[]')
-        if sum('expired while it waited for its turn' in line for line in waiting)>=10:
-            rest=[line for line in waiting if line.endswith(more)]
-            self.store.set_meta('notice:'+w.session_key,json.dumps([line for line in waiting if line not in rest]))
-            text=str(1+sum(int(line.split()[0]) for line in rest))+more
-        self.notice(w.session_key,text)
+        self.notice_first(10,'expired while it waited for its turn',w.session_key,text,' more one-time wake(s) expired while they waited, and will not run; pulse list shows them.')
 
     def due_at(self,w,o=None):
         """When a wake is due. A queued turn carries that time in its key: the wake itself then has no next time."""
@@ -2241,17 +2243,18 @@ class Poller:
                 return
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
-            # At /new the agent hears of its own cut-off wake too, since it used to hear of every wake that stopped there (#417).
-            told=not self._nothing_done(o) if owner_class(w) else o.error in {'session_reset','session_switched'}
+            told=not self._nothing_done(o) if owner_class(w) else is_promise(w) and (chat:=self.store.get_session(w.session_key)) is not None and bool(chat.enabled)  # /pulse off ended it on purpose
             # A provider error has its own notice (interrupt), and so has an urgent wake in an app, unless the app itself ended the turn.
             silent=(self._silent_promise(w,o) and not o.error.startswith('provider_error:')
                     and not (self.store.backend and w.urgent and o.error!='app_invalidation'))
             if ended and o.state=='interrupted' and not o.delivered and (silent or told and o.error in CUT_OFF and not self.store.backend):
                 if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
                     from .wake_text import escape_text
-                    self.notice(w.session_key,f'{CUT_OFF.get(o.error,"An interruption")} cut off a one-time wake ({w.id}){" the owner asked for" if owner_class(w) else ""}: '
+                    # Nothing mutes a wake whose turns all fail, so there can be many; the owner's own are all named.
+                    self.notice_first(99 if owner_class(w) else 5,' cut off a one-time wake (',w.session_key,f'{CUT_OFF.get(o.error,"An interruption")} cut off a one-time wake ({w.id}){" the owner asked for" if owner_class(w) else ""}: '
                                 f'"{escape_text(" ".join(w.note.split())[:120])}". Its reply may not have been sent, and it will not '
-                                'run again: check what is already done, and tell the owner'+('.' if owner_class(w) else ' if it still matters.'))
+                                'run again: check what is already done, and tell the owner'+('.' if owner_class(w) else ' if it still matters.'),
+                                ' more one-time wake(s) of yours were cut off, and will not run again; pulse list shows them.')
             if (ended and self.store.backend and (owner_class(w) or w.urgent)
                     and (o.state=='dead' or o.state=='interrupted' and o.error!='app_invalidation')):
                 data={'id':'failed:'+o.id,'attempts':0}

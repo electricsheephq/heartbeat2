@@ -348,9 +348,9 @@ def test_an_owners_reminder_cut_off_before_the_model_answered_comes_back(engine,
     engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == 2 and engine.store.get_wake(w.id).status == 'done'
 
 
-def test_the_agents_own_wake_cut_off_by_a_restart_still_ends(engine):
+def test_the_agents_own_wake_cut_off_by_a_restart_still_ends_and_is_named(engine):
     w = arm(engine); engine.tick(); start(engine); request(engine); cut(engine, w)
-    assert engine.store.get_wake(w.id).status == 'failed' and 'cut off' not in notices(engine)
+    assert engine.store.get_wake(w.id).status == 'failed' and f'A restart cut off a one-time wake ({w.id}): "' in notices(engine)
 
 
 @pytest.mark.parametrize('how', ['crash', 'stop', 'error'])
