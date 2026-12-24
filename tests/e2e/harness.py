@@ -217,12 +217,9 @@ class PulseRig:
             self.owner("hello [in:bootstrap]", "reply to bootstrap")
         else:
             # An empty prior session avoids onboarding sidecars without adding measured history.
-            from hermes_state import SessionDB
-            db = SessionDB(self.gateway.db_path)
-            try:
-                db.create_session("bench-prior", "test")
-            finally:
-                db.close()
+            from hermes_rows import hermes_rows
+            with hermes_rows(Path(self.gateway.db_path).parent) as db:
+                db.create("bench-prior", "test")
 
     def ctx(self):
         return f"Evidence: {self.root}\n{self.gateway.tail(3500)}"
