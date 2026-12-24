@@ -1819,7 +1819,8 @@ class Poller:
         now=self.clock.now()
         if span is not None and now>=span.ends_at:
             return 'span_ended',False,None
-        if o.state=='pending' and o.held_since is not None and o.error.startswith('held_'):
+        # Quiet hours are looked up anew below: their end may have moved with the zone or a setting since it was stored.
+        if o.state=='pending' and (o.error=='quiet_hours' or o.held_since is not None and o.error.startswith('held_')):
             self.store.set_meta('not_before:'+o.id,'')
         if w.kind=='owner_silent' and o.dedupe_key.startswith('s:') and (s is None or o.dedupe_key!='s:'+(s.episode_id or '')):
             return 'episode_ended',False,None
