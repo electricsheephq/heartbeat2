@@ -557,3 +557,47 @@ def test_the_answer_names_and_counts_only_what_the_owner_would_know(rt):
     assert answer['one_time_waiting'] == 2
     assert sorted(w['title'] for w in answer['wakes']) == ['', 'Tablet [pulse o:x a:1⟧', 'Weather']
 
+
+@pytest.mark.parametrize('make', [daily, cron])
+@pytest.mark.parametrize('to_zone', [BANGKOK, LONDON, 'America/Los_Angeles'])
+def test_one_queued_before_the_move_whose_turn_starts_after_it_comes_once(rt, make, to_zone):
+    """The owner says where they are while the reminder waits for the same busy chat."""
+    e = rt.get_engine(); e.clock.wall = at(SEOUL, 2025, 10, 15, 18, 0); w = make(e)
+    to(e, at(SEOUL, 2025, 10, 15, 18, 5)); assert fires(e, w) == 1
+    e.clock.advance(60); assert rt.follow_timezone(to_zone)['ok']; there = due(e, w)
+    assert there == [at(to_zone, 2025, 10, 16, 18, 5)]
+    e.clock.advance(60); start(e); end(e, outcome='progress', notify=True); e.tick()
+    assert due(e, w) == there
+
+
+def test_a_run_by_hand_after_the_move_brings_back_no_earlier_time(rt, pulse):
+    e = rt.get_engine(); e.clock.wall = at(SEOUL, 2025, 10, 15, 18, 0); w = daily(e, creator='user')
+    to(e, at(SEOUL, 2025, 10, 15, 18, 5)); start(e); end(e, outcome='progress')
+    rt.follow_timezone(LONDON); there = due(e, w); e.clock.advance(3600)
+    pulse(f'run {w.id}'); e.tick(); start(e); end(e, outcome='progress')
+    assert due(e, w) == there
+
+
+def test_a_second_app_backend_that_runs_no_wakes_leaves_the_zone_alone(hosts, hermes, monkeypatch):
+    """A terminal app beside the desktop app: only the one that holds the lock runs wakes."""
+    _, _, app, _ = hosts; e = app.get_engine()
+    assert app.follow_timezone(BANGKOK)['ok']; before, note = stored(e), e.store.get_meta('zone_in_use')
+    monkeypatch.setattr(Poller, 'other_backend_delivers', lambda self: True)
+    hermes.name = LONDON; app.policy()
+    assert stored(e) == before and e.store.get_meta('zone_in_use') == note
+
+
+def test_the_zone_before_counts_only_for_the_zone_in_use(rt):
+    """A note that is damaged or belongs to another zone gives no direction: then it is the nearest local time, as before."""
+    for note in ('no json', '[]', json.dumps({'name': SEOUL, 'before': NEW_YORK, 'at': NOON}), json.dumps({'name': BANGKOK, 'before': '+07', 'at': NOON})):
+        e = rt.get_engine(); e.policy = replace(rt.policy(), followed_timezone=BANGKOK); w = daily(e, name=SEOUL); e.store.set_meta('zone_in_use', note)
+        got = e.follow_zone(w, zone(BANGKOK), e.clock.now()); e.store.cas_wake(w.id, 'active', status='cancelled')
+        assert got.next_due_at == at(BANGKOK, 2025, 10, 13, 18, 5)
+
+
+def test_both_hosts_remember_the_zone_each_for_itself(hosts):
+    rt, _, app, _ = hosts
+    rt.policy(); app.policy(); rt.follow_timezone(BANGKOK)
+    assert rt.get_engine().store.zone_in_use()['before'] == SEOUL and app.get_engine().store.zone_in_use()['name'] == SEOUL
+    app.policy(); assert app.get_engine().store.zone_in_use()['before'] == SEOUL
+

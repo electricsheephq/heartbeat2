@@ -1428,7 +1428,7 @@ class Poller:
             # However late, like any overdue recurring time: the move is at most the zone shift, and waiting loses the day.
             target=after if served else now
         if target==due: return w
-        # One that would have come before its expiry still does.
+        # One that would have come before its expiry still does, up to the longest lifetime.
         expires=w.expires_at+target-due if w.expires_at is not None and due<=w.expires_at<target else w.expires_at
         if not self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=target,expires_at=expires): return w
         self.log.info('heartbeat2 wake %s: next time %.0f is off its local schedule in this zone, now %.0f',w.id,due,target)
