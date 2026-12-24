@@ -2185,11 +2185,14 @@ class Poller:
             ended=self.store.cas_wake(w.id,w.status,expected_version=w.version,
                 status='failed',status_reason=o.state+(':'+o.error if o.error else ''))
             # At /new the agent hears of its own cut-off wake too, since it used to hear of every wake that stopped there (#417).
-            told=not self._nothing_done(o) if owner_class(w) else self._silent_promise(w,o) or o.error in {'session_reset','session_switched'}
-            if ended and o.state=='interrupted' and o.error in CUT_OFF and told and not o.delivered and not self.store.backend:
+            told=not self._nothing_done(o) if owner_class(w) else o.error in {'session_reset','session_switched'}
+            # A provider error has its own notice (interrupt), and so has an urgent wake in an app, unless the app itself ended the turn.
+            silent=(self._silent_promise(w,o) and not o.error.startswith('provider_error:')
+                    and not (self.store.backend and w.urgent and o.error!='app_invalidation'))
+            if ended and o.state=='interrupted' and not o.delivered and (silent or told and o.error in CUT_OFF and not self.store.backend):
                 if o.outcome is None or o.notify:  # else its turn had already chosen to end without a message
                     from .wake_text import escape_text
-                    self.notice(w.session_key,f'{CUT_OFF[o.error]} cut off a one-time wake ({w.id}){" the owner asked for" if owner_class(w) else ""}: '
+                    self.notice(w.session_key,f'{CUT_OFF.get(o.error,"An interruption")} cut off a one-time wake ({w.id}){" the owner asked for" if owner_class(w) else ""}: '
                                 f'"{escape_text(" ".join(w.note.split())[:120])}". Its reply may not have been sent, and it will not '
                                 'run again: check what is already done, and tell the owner'+('.' if owner_class(w) else ' if it still matters.'))
             if (ended and self.store.backend and (owner_class(w) or w.urgent)
@@ -2201,7 +2204,7 @@ class Poller:
 
     @staticmethod
     def _silent_promise(w,o):
-        """Nobody saw this turn: when it is cut off before its answer, only a notice can say so. It is never run again."""
+        """Nobody saw this turn: when it ends before its answer, in whatever way, only a notice can say so. It is never run again."""
         return is_promise(w) and o.held_reason.startswith('message_held:')
 
     def keep_result(self,w,cause):

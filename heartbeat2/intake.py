@@ -722,7 +722,7 @@ class Intake:
         e,s=self.engine,self.engine.store
         if w.kind!='at' or w.status!='failed' or w.status_reason!='interrupted:owner_interrupted' or not self._moves(replace(w,status='active')): return
         o=s.list_occurrences(w.id)[-1]
-        if o.error!='owner_interrupted' or o.ended_at is None or o.started_at is None: return
+        if o.error!='owner_interrupted' or o.ended_at is None or o.started_at is None or e._silent_promise(w,o): return  # that one is named already
         if self.owner_stops.get(w.session_key,0)>=o.started_at: return  # they did, with /stop
         said=self.new_stops.get(w.session_key,0)  # Hermes says so right after it stops the turn, if it says so at all.
         if said-o.ended_at>5 if said>=o.ended_at else e.clock.now()-o.ended_at>NEW_STOP_S: return

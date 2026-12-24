@@ -328,6 +328,7 @@ class Runtime:
                 over=(w.expires_at is not None and w.expires_at<=now and wid not in started
                       and not (owner_class(w) and one_shot(w) and due is not None and due<=w.expires_at))
                 if row['state']=='pending' and row['error']: reason=row['error']
+                elif due is None and row['last_error']=='stale_turn': reason='stale_turn'
                 if over: status,reason='expired','expired'
                 elif not policy.enabled: status,reason='paused','setting_off'
                 elif row['enabled']==0: status,reason='paused','session_off'

@@ -273,7 +273,8 @@ def read_wake_status(path, ids, *, timeout=.5):
                     AND d.delivered=0 AND d.outcome IN ({','.join('?' for _ in held)}) AND trim(d.summary, ?)<>'') AS untold,
             (SELECT d.outcome FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' ORDER BY d.rowid DESC LIMIT 1) AS last_outcome,
             (SELECT CASE WHEN d.state='superseded' AND w.kind='at' AND w.status='paused' THEN d.dedupe_key END
-             FROM occurrences d WHERE d.wake_id=w.id ORDER BY d.rowid DESC LIMIT 1) AS paused_key
+             FROM occurrences d WHERE d.wake_id=w.id ORDER BY d.rowid DESC LIMIT 1) AS paused_key,
+            (SELECT d.error FROM occurrences d WHERE d.wake_id=w.id ORDER BY d.rowid DESC LIMIT 1) AS last_error
             FROM wakes w LEFT JOIN sessions s ON s.session_key=w.session_key
             LEFT JOIN occurrences o ON o.wake_id=w.id AND o.state IN ('pending','claimed','started')
             WHERE w.id IN ({','.join('?' for _ in ids)}) ORDER BY o.rowid""", [*held, _WHITESPACE, *ids]).fetchall()
