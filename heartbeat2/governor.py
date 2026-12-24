@@ -4,10 +4,12 @@ The no-op digest idea follows Hermes hermes_cli/loops.py::_digest_response;
 all value and pause decisions here use structured occurrence fields.
 """
 from dataclasses import replace
+from datetime import datetime
+import json
 import logging
 from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
-from .policy import cap_counts, is_keep_warm
-from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration
+from .policy import cap_counts, is_keep_warm, is_owner
+from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration, zone
 
 VALUABLE = {'progress','done','needs_attention'}
 
@@ -55,6 +57,57 @@ def pause(engine,wake,rule):
                 s.update_occurrence(o.wake_id,o.dedupe_key,'started',attempt=o.attempt,force_silent=True)
 
 
+def fresh_start(wake):
+    """What the owner's word to go on resets after an automatic pause. Otherwise the next run would pause the wake again (#450)."""
+    paused=wake.status=='paused' and wake.status_reason.startswith('governor:')
+    return {'noop_streak':0,'ignored_streak':0,'error_streak':0} if paused else {}
+
+
+def started_afresh(engine,wake):
+    """After a fresh start is stored: earlier runs no longer count for the share of useful ones."""
+    engine.store.set_meta('ratio_since:'+wake.id,str(engine.clock.now()))
+
+
+LIMIT_SETTINGS={'daily_message_cap':('max_messages_per_day','messages'),'daily_model_cap':('max_model_wakes_per_day','turns')}
+PAUSED_WHY={'ignored':'nobody replied to its last messages','noop':'its last runs had nothing to say',
+            'ratio':'too few of its runs had something to say','error':'its last turns failed'}
+
+
+def reminder_name(wake):
+    from .wake_text import escape_text
+    return f'"{escape_text(" ".join((wake.title or wake.note).split())[:80])}" ({wake.id})'
+
+
+def paused_reminder(wake):
+    """What the agent hears when a reminder the owner set was paused: it asks, and a yes brings the reminder back (#427)."""
+    why=PAUSED_WHY.get(wake.status_reason.removeprefix('governor:'),'it was stopped automatically')
+    return (f"The owner's reminder {reminder_name(wake)} is paused: {why}. Ask them in one short line whether to keep it going; "
+            'if they say yes, resume it with pulse and owner_asked=true.')
+
+
+def limit_skipped(engine,wake,reason):
+    """Keep that a daily limit dropped a run of a recurring reminder the owner set, unless they heard of it today."""
+    if reason not in LIMIT_SETTINGS or not is_owner(wake) or wake.kind not in RECURRING_KINDS: return
+    s,now=engine.store,engine.clock.now()
+    row=json.loads(s.get_meta('limit_skip:'+wake.id) or '{}')
+    if row.get('told')==local_day(now,engine.policy.resolved_timezone()): return
+    s.set_meta('limit_skip:'+wake.id,json.dumps({'since':row.get('since') or now,'runs':row.get('runs',0)+1,'limit':reason}))
+
+
+def limit_notice(engine,wake):
+    """The line about runs a daily limit dropped, once a day for each reminder; '' when there is none."""
+    s,tz=engine.store,engine.policy.resolved_timezone()
+    row=json.loads(s.get_meta('limit_skip:'+wake.id) or '{}')
+    if not row.get('runs'): return ''
+    today=local_day(engine.clock.now(),tz)
+    s.set_meta('limit_skip:'+wake.id,json.dumps({'told':today}))
+    if wake.status!='active': return ''
+    setting,what=LIMIT_SETTINGS[row['limit']]
+    n,since=row['runs'],datetime.fromtimestamp(row['since'],zone(tz))
+    return (f"{n} run{'s' if n>1 else ''} of the owner's reminder {reminder_name(wake)} {'were' if n>1 else 'was'} skipped since {since:%a %d %b %H:%M}: "
+            f"the daily limit of {getattr(engine.policy,setting)} {what} ({setting}) was used up. Tell the owner in one short line.")
+
+
 def owner_answer(engine,wake,answer):
     """User /pulse card-answer seam; ordinary tool resume never resets history."""
     s,p=engine.store,engine.policy
@@ -68,7 +121,7 @@ def owner_answer(engine,wake,answer):
         updates={'status':'active','status_reason':''}
         interval=w.eff_interval_s or w.base_interval_s or p.interval_floor(w)
         if answer=='keep':
-            updates.update(noop_streak=0,ignored_streak=0,error_streak=0)
+            updates.update(fresh_start(w))
             interval=max(w.base_interval_s or p.interval_floor(w),p.interval_floor(w))
         else:
             interval*=2
@@ -87,7 +140,7 @@ def owner_answer(engine,wake,answer):
         candidate=engine.tool.feasible(replace(w,**updates))
         updates['expires_at']=candidate.expires_at
         if not s.cas_wake(w.id,'paused',expected_version=w.version,**updates): return {'error':'concurrent_change'}
-        if answer=='keep': s.set_meta('ratio_since:'+w.id,str(engine.clock.now()))
+        if answer=='keep': started_afresh(engine,w)
         s.set_meta('card:'+w.id,'')
         engine.signal()
         return {'ok':True,'cadence_s':interval,'cache':engine.cache_line(w,seconds=interval)} if answer=='slow' else {'ok':True}

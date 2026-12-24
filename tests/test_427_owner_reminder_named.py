@@ -1,0 +1,128 @@
+"""A reminder the owner set never goes silent without a word (#427), and it stays on once they say so (#450)."""
+from dataclasses import replace
+from types import SimpleNamespace
+
+import pytest
+
+from heartbeat2 import commands, governor, policy
+from test_364_owner_stays import added
+from test_408_later import respond, close
+from test_engine import KEY, admit, arm, engine, start
+from test_v0113 import call, owner_turn
+from conftest import clock
+
+DAILY = 'every 1d at 09:00 Take the tablet.'
+
+
+@pytest.fixture
+def e(engine):
+    engine.policy = replace(engine.policy, quiet_hours='', timezone='UTC', max_unanswered=99, wake_spacing_minutes=0)
+    return engine
+
+
+def hears(e, mid='owner', text='hello'):
+    """What the agent is told with the owner's next message."""
+    admit(e, mid=mid)
+    told = e.intake.pre_llm_call(session_id='sid', turn_id=mid, user_message=text, platform='telegram') or {}
+    e.intake.on_session_end(session_id='sid', turn_id=mid, completed=True, failed=False, interrupted=False)
+    return told.get('context', '')
+
+
+def runs(e, w):
+    """Its next run is due. Whether its turn started; if so it speaks, and nobody replies."""
+    e.clock.advance(max(1, e.store.get_wake(w.id).next_due_at - e.clock.now() + 1))
+    before = len(e.ctx.calls); e.tick()
+    if len(e.ctx.calls) == before: return False
+    start(e); respond(e, outcome='progress', notify=True, summary='Tablet!'); close(e)
+    e.clock.advance(7 * 3600); e.tick()  # the reply window is over
+    return True
+
+
+def ignored(e, w):
+    while e.store.get_wake(w.id).status == 'active': assert runs(e, w)
+    assert e.store.get_wake(w.id).status_reason == 'governor:ignored'
+
+
+def pulse(e, text):
+    return commands.handle(text, SimpleNamespace(get_engine=lambda: e))
+
+
+def by_agent(e, w, **args):
+    owner_turn(e); assert call(e, {'action': 'resume', 'id': w.id, **args})['ok']
+
+
+@pytest.mark.parametrize('go_on', [lambda e, w: pulse(e, 'keep ' + w.id), lambda e, w: pulse(e, 'resume ' + w.id),
+                                   lambda e, w: pulse(e, 'resume all'), lambda e, w: by_agent(e, w, owner_asked=True)],
+                         ids=['keep', 'resume', 'resume all', 'asked in chat'])
+def test_a_reminder_the_owner_wants_to_go_on_gets_three_more_tries(e, added, go_on):
+    w = added(DAILY); ignored(e, w); go_on(e, w)
+    assert policy.is_owner(e.store.get_wake(w.id))
+    assert runs(e, w) and runs(e, w) and e.store.get_wake(w.id).status == 'active'
+    assert runs(e, w) and e.store.get_wake(w.id).status_reason == 'governor:ignored'
+
+
+def test_the_agent_alone_gets_no_fresh_start(e, added):
+    w = added(DAILY); ignored(e, w); by_agent(e, w)
+    assert runs(e, w) and e.store.get_wake(w.id).status_reason == 'governor:ignored'
+
+
+def test_only_an_automatic_pause_starts_afresh(e, added):
+    w = added(DAILY); assert runs(e, w) and runs(e, w)
+    pulse(e, 'pause ' + w.id); pulse(e, 'resume ' + w.id)
+    assert e.store.get_wake(w.id).ignored_streak == 2
+
+
+@pytest.mark.parametrize('rule', ['noop', 'ratio', 'error'])
+def test_resume_starts_afresh_after_every_automatic_pause(e, added, rule):
+    w = added(DAILY); e.store.cas_wake(w.id, 'active', noop_streak=9, error_streak=9); governor.pause(e, e.store.get_wake(w.id), rule)
+    pulse(e, 'resume ' + w.id); got = e.store.get_wake(w.id)
+    assert got.status == 'active' and not got.noop_streak and not got.error_streak
+    assert e.store.get_meta('ratio_since:' + w.id) == str(e.clock.now())
+
+
+def test_the_agent_asks_whether_a_paused_reminder_goes_on(e, added):
+    w = added(DAILY); ignored(e, w)
+    told, = [line for line in hears(e).splitlines() if w.id in line]
+    assert told.startswith(f'The owner\'s reminder "Take the tablet." ({w.id}) is paused: nobody replied to its last messages.')
+    assert 'Ask them' in told and 'owner_asked=true' in told and '/pulse watch' not in told
+    e.clock.advance(60); assert w.id not in hears(e, 'again')
+
+
+def test_it_waits_for_a_turn_of_the_owners_in_which_it_may_speak(e, added):
+    w = added(DAILY); ignored(e, w)
+    e.injection_allowed = lambda: False; assert w.id not in hears(e, 'one')
+    e.injection_allowed = lambda: True; assert w.id in hears(e, 'two')
+
+
+def test_the_agents_own_wakes_keep_their_card(e):
+    w = arm(e, 'every'); governor.pause(e, w, 'ignored')
+    assert f'({w.id}) paused (ignored' in hears(e)
+
+
+@pytest.mark.parametrize('limit, words', [('max_messages_per_day', '1 messages'), ('max_model_wakes_per_day', '1 turns')])
+def test_a_run_a_daily_limit_dropped_is_named_once_that_day(e, added, limit, words):
+    e.policy = replace(e.policy, **{limit: 1}); w = added('every 2h at 14:00 Drink water.')
+    def at(hours):
+        e.clock.advance(hours * 3600); before = len(e.ctx.calls); e.tick()
+        if len(e.ctx.calls) > before: start(e); respond(e, outcome='progress', notify=True, summary='Water!'); close(e)
+        return len(e.ctx.calls) - before
+    assert at(2.01) and not at(2) and not at(2)
+    told, = [line for line in hears(e).splitlines() if w.id in line]
+    assert told.startswith(f'2 runs of the owner\'s reminder "Drink water." ({w.id}) were skipped since Sun 12 Oct 16:00: ')
+    assert f'the daily limit of {words} ({limit}) was used up' in told
+    assert not at(2) and w.id not in hears(e, 'again')  # the same day
+    assert not at(2) and at(2) and not at(14)  # The new day has one run at midnight; the next is at 14:00.
+    assert f'1 run of the owner\'s reminder "Drink water." ({w.id}) was skipped since Mon 13 Oct 14:00' in hears(e, 'tomorrow')
+
+
+def test_the_owner_sees_it_only_for_their_own_reminders(e, added):
+    e.policy = replace(e.policy, max_messages_per_day=0)
+    w, own = arm(e, 'every', next_due_at=e.clock.now()), added('in 1h Call.')
+    e.tick(); e.clock.advance(3700); e.tick()
+    assert not any('skipped' in line for line in hears(e).splitlines())
+
+
+def test_a_cancelled_reminder_is_not_named(e, added):
+    e.policy = replace(e.policy, max_messages_per_day=0); w = added(DAILY)
+    assert not runs(e, w); pulse(e, 'cancel ' + w.id)
+    assert w.id not in hears(e)

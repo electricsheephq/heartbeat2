@@ -9,10 +9,10 @@ import logging
 import re
 import uuid
 
-from .model import Session, TIME_KINDS, reads_outside_text, span_id_from_key
+from .model import Session, RECURRING_KINDS, TIME_KINDS, reads_outside_text, span_id_from_key
 from .grants import PRIVATE_CLOSED, close_private_group, destination_changed, grant_scope, observed_thread, private_chat
 from . import delivery, fallback, governor, serving
-from .policy import LOCAL_SURFACES, is_direct_chat, is_keep_warm
+from .policy import LOCAL_SURFACES, is_direct_chat, is_keep_warm, is_owner
 from .wake_text import moved_line
 
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
@@ -1183,7 +1183,12 @@ class Intake:
             owner_turn=owner_seen and not agent_turn
             for w in s.list_wakes(key):
                 card=s.get_meta('card:'+w.id)
-                if card and is_keep_warm(w):
+                if can_speak and owner_turn and (skipped:=governor.limit_notice(e,w)): lines.append(skipped)
+                if card and is_owner(w) and w.status=='paused' and w.kind in RECURRING_KINDS:
+                    if can_speak and owner_turn:  # Like the keep-warm line: only the owner can answer it.
+                        lines.append(governor.paused_reminder(w))
+                        s.set_meta('card:'+w.id,'')
+                elif card and is_keep_warm(w):
                     # #234 review: only on the owner's own turn (a reaction or a queued message marks the chat, and an
                     # agent-started turn may come next) and while HeartBeat may speak here; otherwise the line waits.
                     if w.status=='active' and not (can_speak and owner_turn): continue

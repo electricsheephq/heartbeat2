@@ -951,12 +951,13 @@ def _transition(engine,session,wake,action,seconds):
             fresh=engine.tool.feasible(replace(wake,next_due_at=max(wake.next_due_at or now,now)),extend=True)
             changes={'expires_at':fresh.expires_at}
         else: changes={}
-        changes.update(status=status,status_reason='resumed' if orphan else '')
+        changes.update(status=status,status_reason='resumed' if orphan else '',**governor.fresh_start(wake))
         if orphan: changes['armed_session_id']=session.current_session_id
     elif action in {'cancel','stop'}: changes={'status':'cancelled','status_reason':'command'}
     else: changes={'status':'paused','status_reason':'watch_requested' if action=='watch' else 'command'}
     if not engine.store.cas_wake(wake.id,wake.status,expected_version=wake.version,**changes):
         raise ValueError('concurrent item change')
+    if action=='resume' and governor.fresh_start(wake): governor.started_afresh(engine,wake)
     pause_start = engine.clock.now() if action == 'pause' and seconds else None
     pause_until = pause_start + seconds if pause_start is not None else None
     engine.store.set_meta('resume_after:'+wake.id,str(pause_until) if pause_until is not None else '')

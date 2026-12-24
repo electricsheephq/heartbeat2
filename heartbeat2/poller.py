@@ -1998,6 +1998,7 @@ class Poller:
                 elif w.status=='active' and reason in FINAL_SKIP_REASONS:
                     self.terminal_one_shot(s.get_wake(w.id))
                 self.ledger(w,gated_skips=1)
+                governor.limit_skipped(self,w,reason)
             return
         # Check again at the claim barrier, not just at tick entry.
         if self.paused() or not self.policy.enabled: return
