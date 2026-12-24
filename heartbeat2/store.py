@@ -473,17 +473,17 @@ class Store:
                                     (key, str(value)))
 
     def followed_zone(self) -> dict:
-        """What Runtime.follow_timezone stored: the zone, the name of the zone it replaced, and when. Both hosts read it."""
+        """What Runtime.follow_timezone stored: the zone, the zone it replaced as each host reads it, and when."""
         try: row = json.loads(self.get_meta('followed_zone') or '{}')
         except ValueError: return {}
-        return row if isinstance(row, dict) and all(isinstance(row.get(k), str) for k in ('zone', 'inherited')) and isinstance(row.get('at'), float) else {}
+        return row if isinstance(row, dict) and all(isinstance(row.get(k), t) for k, t in (('zone', str), ('inherited', dict), ('at', float))) else {}
 
-    def set_followed_zone(self, zone: str, inherited: str, *, instead_of: dict | None = None):
-        """Store the zone to follow, or none for ''. With `instead_of`, only while that is still the stored one."""
+    def set_followed_zone(self, row: dict, *, instead_of: dict | None = None):
+        """Store that row, or none for {}. With `instead_of`, only while that is still the stored one."""
         with self.atomic():
             if instead_of is not None and self.followed_zone() != instead_of: return
             self.connection.execute("DELETE FROM meta WHERE key='followed_zone'")
-            if zone: self.set_meta('followed_zone', json.dumps({'zone': zone, 'inherited': inherited, 'at': float(self.clock.now())}))
+            if row: self.set_meta('followed_zone', json.dumps(row))
 
     def grant_count(self):
         with self._lock:

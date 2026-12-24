@@ -204,12 +204,15 @@ class Runtime:
             store=store or engine and engine.store
             if store is not None:
                 row=store.followed_zone()
-                # The zone it replaced has changed since: that one is newer. Compared as of the call, so an abbreviation
-                # that changes with the clocks (CET, CEST) stays the same zone.
-                if row and self.zone_read and policy.inherited_timezone(row['at'])[0]!=row['inherited']:
-                    LOG.info('heartbeat2 no longer follows %s: the zone it replaced has changed',row['zone'])
-                    store.set_followed_zone('','',instead_of=row)
-                    row={}
+                if row and self.zone_read:
+                    # As of the call, so an abbreviation that changes with the clocks (CET, CEST) stays the same zone.
+                    host,name='app' if store.backend else 'gateway',policy.inherited_timezone(row['at'])[0]
+                    if host not in row['inherited']:  # The other host stored it, and each reads Hermes' zone for itself.
+                        store.set_followed_zone({**row,'inherited':{**row['inherited'],host:name}},instead_of=row)
+                    elif name!=row['inherited'][host]:
+                        LOG.info('heartbeat2 no longer follows %s: the zone it replaced has changed',row['zone'])
+                        store.set_followed_zone({},instead_of=row)
+                        row={}
                 policy=replace(policy,followed_timezone=row.get('zone',''))
             self._last_good=policy
             self.settings_error=json.dumps([{'key':key,'reason':reason,'effective':getattr(policy,key)}
@@ -408,7 +411,7 @@ class Runtime:
                 inherited=policy.inherited_timezone()[0]
                 follow='' if policy.timezone or zone==inherited else zone or ''
                 wakes,now=engine.store.list_wakes(status='active'),self.clock.now()
-                engine.store.set_followed_zone(follow,inherited)
+                engine.store.set_followed_zone({'zone':follow,'inherited':{'app' if engine.store.backend else 'gateway':inherited},'at':float(now)} if follow else {})
                 # From here on it is stored, so the answer is ok. Another thread's refresh can't bring back the old zone here.
                 self._last_good=engine.policy=policy=replace(policy,followed_timezone=follow)
                 name,source=policy.timezone_source()

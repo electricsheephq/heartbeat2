@@ -94,7 +94,7 @@ def test_there_and_back(rt):
     assert call(BANGKOK) == {
         'ok': True, 'zone': BANGKOK, 'source': 'another plugin', 'pinned': False, 'moved': 2, 'one_time_waiting': 0,
         'wakes': [{'id': wakes[0].id, 'title': 'Tablets', 'next': there[0]}, {'id': wakes[1].id, 'title': 'Walk the dog.', 'next': there[1]}]}
-    assert due(e, *wakes) == there and stored(e) == {'zone': BANGKOK, 'inherited': SEOUL, 'at': NOON}
+    assert due(e, *wakes) == there and stored(e) == {'zone': BANGKOK, 'inherited': {'gateway': SEOUL}, 'at': NOON}
     assert rt.wake_status([wakes[0].id])[wakes[0].id]['due'] == '2025-10-13T18:05:00+07:00'
     e.tick()
     assert due(e, *wakes) == there
@@ -178,7 +178,7 @@ def test_a_clock_change_of_a_zone_known_by_its_abbreviation_is_no_change(rt, her
     e = rt.get_engine()
     hermes.name, hermes.tz = '', Paris()
     rt.follow_timezone(BANGKOK)
-    assert stored(e)['inherited'] == 'CEST'
+    assert stored(e)['inherited'] == {'gateway': 'CEST'}
     e.clock.advance(30 * 86400)
     assert rt.policy().inherited_timezone()[0] == 'CET' and rt.policy().timezone_source()[0] == BANGKOK and stored(e)
     hermes.tz = zone(SEOUL)
@@ -353,6 +353,19 @@ def test_both_hosts_follow_and_each_answers_for_its_own(hosts, caller):
     assert due(e, second[1]) == [at(BANGKOK, 2025, 10, 13, 18, 5)] and stored(e)
 
 
+@pytest.mark.parametrize('caller', ['gateway', 'app backend'])
+def test_a_host_that_reads_another_hermes_zone_keeps_the_confirmed_one(hosts, hermes, caller):
+    """Each host caches Hermes' zone: after a config change, one may still have the old one. That is no later change."""
+    rt, _, app, _ = hosts
+    first, second = (rt, app) if caller == 'gateway' else (app, rt)
+    hermes.name = LONDON; assert first.follow_timezone(BANGKOK)['ok']
+    for _ in range(2):
+        hermes.name = SEOUL; assert second.policy().timezone_source()[0] == BANGKOK
+        hermes.name = LONDON; assert first.policy().timezone_source()[0] == BANGKOK
+    hermes.name = NEW_YORK; assert second.policy().timezone_source() == (NEW_YORK, 'Hermes')  # A change either host sees is newer.
+    hermes.name = LONDON; assert first.policy().timezone_source() == (LONDON, 'Hermes')
+
+
 @pytest.mark.parametrize('bad', ['', 5, 'Mars/Base', 'America', '../etc/passwd', ['Asia/Seoul'], ' ' + SEOUL])
 def test_anything_but_a_zone_is_refused(rt, bad):
     e = rt.get_engine(); w = daily(e)
@@ -379,7 +392,7 @@ def test_a_host_that_can_not_do_it_says_so_and_never_raises(rt, monkeypatch):
     assert refused(rt)
 
 
-@pytest.mark.parametrize('text', ['not json', '[]', '{"zone": "Mars/Base", "inherited": "Asia/Seoul", "at": 1}', '{"zone": 5}'])
+@pytest.mark.parametrize('text', ['not json', '[]', '{"zone": "Mars/Base", "inherited": {"gateway": "Asia/Seoul"}, "at": 1.0}', '{"zone": "Asia/Bangkok", "inherited": "Asia/Seoul", "at": 1.0}', '{"zone": 5}'])
 def test_a_damaged_row_never_stops_a_tick(rt, text):
     e = rt.get_engine(); w = daily(e); e.store.set_meta('followed_zone', text)
     to(e, at(SEOUL, 2025, 10, 13, 18, 5))
