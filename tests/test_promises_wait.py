@@ -106,6 +106,20 @@ def test_at_the_message_limit_it_works_silently_and_is_reported_when_messages_ca
     assert 'parcel' not in owner_writes(e) and e.store.held_reports(KEY) == []
 
 
+def test_the_status_says_how_many_of_todays_turns_were_silent_follow_ups(engine, between, monkeypatch):
+    """What the waiting ones cost can be seen, in this chat and on this day only."""
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
+    e = engine; line = lambda e: next(x for x in commands.handle('status', SimpleNamespace(get_engine=lambda: e)).split('\n') if x.startswith('Today:'))
+    arm(e); e.tick(); turn(e); assert 'model wakes 1/24 ·' in line(e)  # it could speak
+    mute(e)
+    for n in range(3): arm(e, note=f'Promise {n}.'); e.clock.advance(3600); e.tick(); assert turn(e) == '[SILENT]'
+    e = between(e); assert 'model wakes 4/24 (3 silent follow-ups) ·' in line(e)
+    e.clock.advance(3600); w = arm(e, 'every', base_interval_s=DAY, eff_interval_s=DAY); e.tick(); turn(e, outcome='progress')
+    assert row(e, w).held_reason and 'model wakes 5/24 (3 silent follow-ups) ·' in line(e)  # recurring work isn't one
+    assert 'parcel' in owner_writes(e) and '(3 silent follow-ups)' in line(e)  # told by now, and still what they cost
+    e.clock.advance(DAY); assert 'silent' not in line(e)
+
+
 def test_at_the_message_limit_the_owner_writes_first(engine):
     e = engine; limit(e, max_messages_per_day=0); arm(e); e.tick(); turn(e)
     assert 'The parcel is at the depot.' in owner_writes(e)

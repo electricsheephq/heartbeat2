@@ -743,6 +743,15 @@ class Store:
                                            f"AND {self._host_filter('w.session_key')}", (local_day(self.clock.now(), timezone), key)).fetchall()
         return sum(row['turns'] for row in rows if is_promise(_record(Wake, row)))
 
+    def silent_promise_turns_today(self, key, timezone):
+        """Those of them that ran silently, because the owner couldn't be told at that moment."""
+        from .policy import is_promise
+        now = self.clock.now(); day = local_day(now, timezone)
+        with self._lock:
+            rows = self.connection.execute("SELECT w.*, o.started_at AS began FROM occurrences o JOIN wakes w ON w.id=o.wake_id WHERE w.session_key=? AND o.started_at>? "
+                                           f"AND (o.held_reason LIKE 'message_held:%' OR o.held_reason LIKE 'reported:%') AND {self._host_filter('w.session_key')}", (key, now - 90000)).fetchall()
+        return sum(local_day(row['began'], timezone) == day and is_promise(_record(Wake, row)) for row in rows)
+
     def add_fallback_message(self, key, timezone):
         """Charge one item to the destination on its first acknowledged part."""
         stamp = 'fallback_messages:' + key
