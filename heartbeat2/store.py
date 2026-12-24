@@ -12,6 +12,7 @@ from functools import wraps
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import secrets
 import sqlite3
@@ -244,7 +245,7 @@ OCCURRENCE_META_PREFIXES = ('accepted:', 'back_at:', 'engaged:', 'governed:', 'h
                             FIRST_ACCEPTED_PREFIX, OWNER_HOLDS_PREFIX, LONG_WAIT_PREFIX,
                             'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
-                         'probing_since', 'probing_epoch', 'probing_until', 'last_gc_at', 'last_error',
+                         'probing_since', 'probing_epoch', 'probing_until', 'idle_until', 'last_gc_at', 'last_error',
                          'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
 
 
@@ -373,6 +374,11 @@ class Store:
             self.connection.close()
 
     @property
+    def who(self):
+        """For log lines: two pollers can share this database, the gateway's and an app backend's."""
+        return f"{'app' if self.backend else 'gateway'} pid={os.getpid()}"
+
+    @property
     def thread_lock(self):
         """The in-process lock atomic() holds, for in-memory state that must never wait on SQLite."""
         return self._lock
@@ -430,13 +436,13 @@ class Store:
                         caller = _write_caller()
                         log = logging.getLogger('heartbeat2')
                         if wait_s > threshold:
-                            log.info('heartbeat2 write wait %s %.3fs', caller, wait_s)
+                            log.info('heartbeat2 write wait %s %.3fs (%s)', caller, wait_s, self.who)
                         if slow_write:
                             spent = getattr(_write_depth, 'spent', {})
                             top = sorted(spent.items(), key=lambda item: (-item[1], item[0]))[:3]
                             hermes = ''.join(f' {key}={seconds:.3f}s' for key, seconds in top)
-                            log.info('heartbeat2 slow write %s %.3fs hermes=%.3fs%s', caller, hold_s,
-                                     sum(spent.values()), hermes)
+                            log.info('heartbeat2 slow write %s %.3fs hermes=%.3fs%s (%s)', caller, hold_s,
+                                     sum(spent.values()), hermes, self.who)
                 except Exception:  # Timing and logging must never change what the caller sees.
                     pass
         for callback in callbacks:
@@ -513,6 +519,11 @@ class Store:
             self.connection.execute("INSERT OR IGNORE INTO meta(key,value) VALUES (?, 'backend')",
                                     ('host:' + session_key,))
             return self.get_meta('host:' + session_key) == 'backend'
+
+    def has_app_chats(self) -> bool:
+        """Whether any chat of this profile belongs to an app backend. Everything its poller handles hangs on one."""
+        with self._lock:
+            return self.connection.execute("SELECT 1 FROM meta WHERE key>='host:' AND key<'host;' AND value='backend' LIMIT 1").fetchone() is not None
 
     def _host_filter(self, session_key):
         match = f"EXISTS (SELECT 1 FROM meta host WHERE host.key='host:' || ({session_key}) AND host.value='backend')"
