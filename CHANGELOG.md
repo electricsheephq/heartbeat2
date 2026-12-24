@@ -1,8 +1,19 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 — 2026-12-26
 
+**Automatic updates stop at this version until you run `hermes plugins update heartbeat2` once** (answer `y` if it asks). HeartBeat now uses one more Hermes hook, `pre_tool_call`, and Hermes doesn't apply such an update by itself. Later releases wait too until you have done it.
+
+- **A job change in a wake no longer holds the chat on Hermes 1.1.0.** There, Hermes asks you on a card before the agent changes a scheduled job. In a wake nobody may be there to tap it, and the chat waited until the card timed out, five minutes by default. In turns HeartBeat started, creating, changing or resuming a job is now refused at once, and the agent asks you in its reply instead. In your own turns the card appears as before. Older Hermes versions have no such card, and nothing changes there. (#433, PR #434)
+- **A wake whose turn ends without an answer is no longer lost silently.** If the agent never got to call `respond`, for example because another plugin blocked the `pulse` tool, nothing was sent and only one-time reminders the owner asked for were tried again. Now, in messaging chats, the agent is told at the owner's next message about its own one-time wakes, every repeating wake (whoever set it), the owner's `when silent` wakes, and watchers the owner set or asked for: which wake, when it ran, and that its work may be done already. A one-time wake isn't run again; a repeating one is named once until one of its runs is answered. Roles, own time, built-in check-ins, and the agent's own watchers and `when silent` wakes aren't named.
+- **A watcher's pattern check ends by itself.** Patterns are matched in a separate process that HeartBeat stops after 5 seconds. If the gateway was killed in those seconds, the process could run on for hours and keep a CPU core busy. It now ends itself after a few seconds. (On Windows only the gateway's own limit applies.)
 - **A desktop service without chats of its own no longer writes to the shared database all the time.** The app's background service runs a scheduler of its own beside the gateway's. Even with no app chat it took the database lock about ten times every five seconds. Where the system gives that service little processor time (on macOS, one that launchd runs as a background process), a busy machine could stop it in the middle of a write, and the gateway waited for seconds. Now it writes one sign of life a minute until the profile has an app chat. With app chats it works as before, so there the service still needs a normal priority. The log lines about slow writes, write waits, wall gaps and deferred ticks now end with whose chats the work was for and the process: `(gateway pid=…)` or `(app pid=…)`. (#447)
+- Known limits:
+  - The agent also asks in the chat for a few job changes that Hermes would allow without a card, such as a plain new reminder job or a new name. On Desktop and the TUI this also applies while you are steering a running wake.
+  - A reminder that couldn't be answered isn't on time: the agent hears of it at your next message, and whether it passes it on is up to the model.
+  - With `max_fires` above 1, only the first unanswered run in a row is named, not that the last one was the last.
+  - The limits listed for 0.7.0 still apply.
+- Rolling back to 0.7.0 needs no database step.
 
 ## 0.7.0 — 2026-12-25
 
