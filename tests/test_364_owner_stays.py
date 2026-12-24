@@ -25,12 +25,14 @@ def added(engine, monkeypatch):
 
 
 def told_after_a_failed_turn(e, w):
-    """Its turn does some work and then the model fails. The agent only hears of it if the reminder is the owner's."""
+    """Its turn does some work and then the model fails. The agent hears of it, and whether it was the owner's."""
     e.clock.advance(3700); n = len(e.ctx.calls); e.tick(); assert len(e.ctx.calls) == n + 1
     start(e); e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
     e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=True, interrupted=False)
     e.clock.advance(60); admit(e, mid='later')
-    return w.id in str(e.intake.pre_llm_call(session_id='sid', turn_id='later', user_message='hello', platform='telegram'))
+    told = str(e.intake.pre_llm_call(session_id='sid', turn_id='later', user_message='hello', platform='telegram'))
+    assert told.count(f'cut off a one-time wake ({w.id})') == 1
+    return f'({w.id}) the owner asked for' in told
 
 
 @pytest.mark.parametrize('text, move', [('in 1h Take the pills.', LATER), ('every 1d at 09:00 Take the pills.', EVERY),
