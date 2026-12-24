@@ -135,6 +135,7 @@ class Poller:
         self._owner_reserve=None
         self._idle_mark=None  # When this poller last wrote a sign of life while idling: (monotonic, wall).
         self._backend_missing={}
+        self._faults={}  # by side feature, so each fault is logged once
         self._round_began=time.monotonic()
         self._next_delivery_check=float('-inf')
         self._delivery_cursor=0
@@ -664,6 +665,17 @@ class Poller:
             time.sleep(STEP_PAUSE_S)
             self._round_began=time.monotonic()
 
+    def aside(self,fn):
+        """Run a side feature. Its fault must not keep reminders from running: it is logged once and shown as the last error (#429)."""
+        fault=''
+        try: fn()
+        except sqlite3.OperationalError: raise  # A busy or full database concerns the whole tick.
+        except Exception as exc:
+            fault=type(exc).__name__
+            if self._faults.get(fn.__name__)!=fault: self.log.warning('heartbeat2 %s failed (%s)',fn.__name__,fault,exc_info=True)
+        self._faults[fn.__name__]=fault
+        return fault
+
     def step_wakes(self,wakes,fn):
         def fresh(listed):
             w=self.store.get_wake(listed.id)
@@ -751,19 +763,18 @@ class Poller:
             # Each step finds its work in the stored rows, so a crash between two leaves the rest to the next tick.
             self._round_began=time.monotonic()
             self.step_wakes(s.list_wakes(status='active',kinds={'at'},where='next_due_at IS NULL'),self.terminal_one_shot)
-            self.own_time()
-            self.spans()
-            with s.atomic():
-                self.intake.reap_postcards()
-                s.postcard_archive(now)
-            self.keep_warm()
+            def postcards():
+                with s.atomic():
+                    self.intake.reap_postcards()
+                    s.postcard_archive(now)
+            faults=[f for f in map(self.aside,(self.own_time,self.spans,postcards,self.keep_warm)) if f]
             self.times()
             self.silence()
             if now-float(s.get_meta('last_gc_at') or 0)>=3600:
                 with s.atomic():
                     s.gc(ledger_days=self.policy.ledger_days,timezone=self.policy.resolved_timezone())
                     s.span_gc(now)
-            if s.get_meta('last_error')!='': s.set_meta('last_error','')
+            if s.get_meta('last_error')!=(fault:=faults[0] if faults else ''): s.set_meta('last_error',fault)
             self._owner_reserve={}  # Every waiting promise asks: count once a tick for each chat.
             try: self.dispatch_pending()
             finally: self._owner_reserve=None
@@ -1532,6 +1543,8 @@ class Poller:
                            if item.trigger_json.get('own_time') and item.status_reason!='folded_own_time']
                 fallback=w if w is not None and w.status_reason!='folded_own_time' else next(iter(schedules),None)
                 w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
+            folded=s.get_wake(wid) if w is None else None  # Folded, and nothing else is left: take it up again (#429).
+            w=w or folded
             if w is None:
                 s.create_wake(Wake(session.session_key,note,'self',id=wid,
                     platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
@@ -1542,7 +1555,7 @@ class Poller:
             updates={}
             if w.note!=note: updates['note']=note
             # Every reason own time stops on its own comes back here, once this chat may have it again ('not_dm' is 0.4.1's).
-            reactivate=w.status in {'done','orphaned'} or w.status=='cancelled' and w.status_reason in {'settings','non_gateway','not_dm','dm_only','chat_off','not_opted_in'}
+            reactivate=folded is not None or w.status in {'done','orphaned'} or w.status=='cancelled' and w.status_reason in {'settings','non_gateway','not_dm','dm_only','chat_off','not_opted_in'}
             if w.trigger_json.get('hours')!=hours or w.trigger_json.get('floor',floor)!=floor or reactivate:
                 updates.update(base_interval_s=interval,eff_interval_s=interval,pacing_min_s=floor,
                                pacing_max_s=maximum,next_due_at=now+interval,

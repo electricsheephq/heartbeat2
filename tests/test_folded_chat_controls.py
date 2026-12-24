@@ -89,3 +89,30 @@ def test_own_time_rearms_the_younger_fold_survivor(hosts, lineage, monkeypatch):
     active, = store.list_wakes(K0, status='active')
     assert active.id == younger.id
     assert store.get_wake(root.id).status_reason == 'folded_own_time'
+
+
+def test_a_folded_schedule_is_taken_up_again_when_no_other_is_left(hosts, lineage, monkeypatch):
+    engine, _ = hosts
+    engine.ctx._manager.has_tui_message_injector = True
+    monkeypatch.setattr(policy, 'local_injection_supported', lambda: True)
+    store = engine.store
+    for key in (K0, K1):
+        bind(monkeypatch, engine, key, platform='desktop')
+        assert engine.tool.identity().session_key == key
+        assert store.cas_session(key, {'episode_id': ''}, episode_id=key, last_human_at=engine.clock.now())
+        assert 'on in this chat' in pulse(engine, 'owntime on')
+    engine.own_time()
+    root, = store.list_wakes(K0)
+    younger, = store.list_wakes(K1)
+    governor.pause(engine, younger, 'fixture_rule')
+    lineage.child(K0, K1)
+    engine.reconcile()
+    engine.own_time()
+    assert store.get_wake(root.id).status_reason == 'folded_own_time'
+    assert store.get_wake(younger.id).status == 'paused'
+
+    store.connection.execute('DELETE FROM occurrences WHERE wake_id=?', (younger.id,))
+    store.connection.execute('DELETE FROM wakes WHERE id=?', (younger.id,))
+    for _ in range(2): engine.own_time()  # It inserted a second wake under the same id, on every tick (#429).
+    got, = store.list_wakes(K0)
+    assert got.id == root.id and (got.status, got.status_reason) == ('active', '') and got.next_due_at > engine.clock.now()

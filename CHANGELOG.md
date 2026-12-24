@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A fault in own time no longer stops your reminders.** One broken own-time schedule in an app chat could end every scheduler round early, so no reminder in the profile came. We saw this only in made-up databases. That schedule is now taken up again, and a fault in own time, spans, postcards or keep-warm is logged and leaves reminders alone. (#429)
 - **The agent's own one-time wake is postponed by a limit, not dropped.** A follow-up the agent promised by itself used to end as failed, and nobody was told, when a limit held it. Now:
   - While you haven't answered its last messages, or at the daily message limit, it does its work silently, and you hear the result after your next message.
   - At the daily turn or spend limit it waits for the next day. In a chat asleep after `sleep_after_days` it waits for your next message.
