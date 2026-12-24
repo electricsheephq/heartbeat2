@@ -69,6 +69,13 @@ def test_one_paused_while_it_waits_keeps_its_time(rt, more):
     assert rt.wake_status([w.id])[w.id] == {'status': 'paused', 'due': '2025-10-12T19:00:00+07:00', 'reason': 'agent', 'running': False}
 
 
+@pytest.mark.parametrize('changes, reason', [({}, 'stale_turn'), (dict(next_due_at=NOON + 60), None), (dict(status='cancelled', status_reason='agent'), 'agent')])
+def test_one_whose_turn_was_void_says_so_while_nothing_is_ahead(rt, changes, reason):
+    e = rt.get_engine(); w = arm(e, **{'next_due_at': None, **changes}); pending(e, w, f't:{NOON}')
+    e.store.connection.execute("UPDATE occurrences SET state='superseded', error='stale_turn' WHERE wake_id=?", (w.id,))
+    assert rt.wake_status([w.id])[w.id]['reason'] == reason
+
+
 def test_one_paused_after_its_turn_has_no_time_left(rt):
     e = rt.get_engine(); w = arm(e); answered(e, w, notify=False)
     e.store.connection.execute("UPDATE wakes SET status='paused' WHERE id=?", (w.id,))

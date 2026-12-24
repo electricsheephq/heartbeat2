@@ -10,7 +10,11 @@ from heartbeat2 import commands
 from heartbeat2.model import Session
 from heartbeat2.poller import Poller
 from heartbeat2.store import Store
+import test_417_survive_new as test_417
+import test_watchdog_retry
+from test_backend_wakes import CHAT, hosts, notice_sends  # noqa: F401 (fixtures)
 from test_engine import admit, engine, session, arm, start, end, fold, KEY
+from test_watchdog_retry import reminder  # noqa: F401 (fixture)
 
 DAY = 86400
 
@@ -778,3 +782,98 @@ def test_one_that_dispatch_finds_expired_is_named_once(engine):
     e.dispatch(row(e, w)); told = e.store.get_meta('notice:' + KEY); assert told.count(w.id) == 1
     for _ in range(3): e.tick(); e.clock.advance(3600)
     assert owner_writes(e).count(w.id) == 1
+
+
+# --- a silent turn that ends in any other way before its answer --------------------------------------------------------
+
+BY_USER = dict(completed=False, failed=False, interrupted=True, turn_exit_reason='interrupted_by_user')
+
+def ends(e, how):
+    """The silent turn that is running ends without its answer."""
+    if how == 'owner_interrupted': e.intake.human(KEY, 'telegram'); e.intake.on_session_end(session_id='sid', turn_id='turn', **BY_USER)
+    if how == 'interrupted': e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True)
+    if how == 'no_session_end': e.clock.advance(86400); e.tick()
+
+
+@pytest.mark.parametrize('how', ['owner_interrupted', 'interrupted', 'no_session_end'])
+@pytest.mark.parametrize('worked', [False, True], ids=['', 'after a model answer'])
+def test_a_silent_turn_that_ends_in_any_other_way_is_named_once_too(engine, between, how, worked):
+    e = engine; mute(e); w = arm(e); e.tick(); start(e)
+    if worked: e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    ends(e, how); assert (status(e, w), row(e, w).error) == ('failed', how)
+    e = between(e); e.tick()  # Also when the gateway starts again before anybody has heard of it.
+    told = owner_writes(e); assert told.count(w.id) == 1 and 'An interruption cut off a one-time wake' in told
+    e = between(e); assert w.id not in owner_writes(e)
+    for _ in range(3): e.clock.advance(3600); e.tick()
+    assert len(e.ctx.calls) == 1
+
+
+@pytest.mark.parametrize('how', ['owner_interrupted', 'interrupted', 'no_session_end'])
+@pytest.mark.parametrize('case', ['answered', 'chose silence', 'could speak'])
+def test_one_that_answered_or_could_speak_is_not_named(engine, how, case):
+    e = engine
+    if case != 'could speak': mute(e)
+    w = arm(e); e.tick(); start(e)
+    if case != 'could speak': respond(e, notify=case == 'answered')
+    ends(e, how); told = owner_writes(e) + owner_writes(e)
+    assert 'cut off' not in told and told.count('The parcel is at the depot.') == (case == 'answered')
+
+
+@pytest.mark.parametrize('order', ['stop hook', 'stop first', 'reset first'])
+@pytest.mark.parametrize('chat', ['dm', 'group'])
+def test_new_during_a_silent_turn_is_told_in_one_line(engine, order, chat):
+    e = engine; mute(e); w = in_a_group(e) if chat == 'group' else arm(e)
+    if chat == 'dm': e.tick(); start(e)
+    test_417.cut(e, order); told = writes_in(e, 'new', 1)
+    assert sum('cut off' in line or 'orphaned' in line for line in told.splitlines()) == 1 and 'parcel' not in told
+    assert w.id not in writes_in(e, 'new', 2) and status(e, w) == ('orphaned' if chat == 'group' and order == 'reset first' else 'failed')
+    e.clock.advance(3600); e.tick(); assert len(e.ctx.calls) == 1
+
+
+@pytest.fixture
+def app(reminder, monkeypatch):
+    """A muted app chat, in which a one-time wake of the agent's runs."""
+    def run(urgent=False):
+        e, wid, sends = reminder(owner=False, urgent=urgent, start_turn=False)
+        s = e.store.get_session(CHAT); assert e.store.cas_session(CHAT, {'unanswered_count': s.unanswered_count}, unanswered_count=5)
+        test_watchdog_retry.start(e); o, = e.store.list_occurrences(wid); assert o.state == 'started' and o.held_reason == 'message_held:unanswered'
+        def end(how):
+            stop = lambda **more: e.intake.on_session_end(session_id=CHAT, turn_id='wake', **more)
+            if how == 'restart': monkeypatch.setattr(e, '_own_claim', lambda o: False); e.process_start = True; e.reconcile()
+            if how == 'no_session_end': monkeypatch.setenv('HERMES_AGENT_TIMEOUT', '600'); e.clock.advance(7201); e.acks()
+            if how == 'watchdog': e.intake.post_api_request(session_id=CHAT, turn_id='wake', usage={}); stop(interrupted=True, turn_exit_reason=test_watchdog_retry.WATCHDOG)
+            if how == 'app_invalidation': e.intake.agent_loop_stopped(session_key=CHAT, invalidation_reason='session_interrupt')
+            if how == 'failed': stop(failed=True)
+            if how == 'owner_interrupted': stop(interrupted=True, turn_exit_reason='interrupted_by_user')
+            assert e.store.list_occurrences(wid)[-1].error == how
+        def told(n):
+            e.intake.human(CHAT, '')
+            context = (e.intake.pre_llm_call(session_id=CHAT, turn_id=f'o{n}', user_message='Hi') or {}).get('context', '')
+            e.intake.on_session_end(session_id=CHAT, turn_id=f'o{n}', completed=True, failed=False, interrupted=False)
+            return context
+        def sent(): e.notifications.tick(e); assert e.notifications.idle.wait(2); return sends
+        return SimpleNamespace(e=e, wid=wid, end=end, told=told, sent=sent)
+    return run
+
+
+@pytest.mark.parametrize('how', ['restart', 'no_session_end', 'watchdog', 'app_invalidation', 'failed'])
+@pytest.mark.parametrize('urgent', [False, True])
+def test_in_an_app_chat_it_is_said_in_one_place(app, how, urgent):
+    """An urgent one has the app's own notice, except when the app itself ended the turn: nothing came then."""
+    a = app(urgent); a.end(how); notice = urgent and how != 'app_invalidation'
+    assert len(a.sent()) == notice and a.told(1).count(a.wid) == (not notice)
+    assert a.wid not in a.told(2) and len(a.sent()) == notice and len(a.e.ctx.calls) == 1
+
+
+@pytest.mark.parametrize('urgent', [False, True])
+def test_in_an_app_chat_a_stop_is_on_purpose(app, urgent):
+    a = app(urgent); a.end('owner_interrupted')
+    assert a.e.store.get_wake(a.wid).status == 'cancelled' and a.sent() == [] and a.wid not in a.told(1)
+
+
+@pytest.mark.parametrize('how', ['restart', 'no_session_end', 'watchdog', 'app_invalidation'])
+def test_in_an_app_chat_a_result_it_gave_is_all_that_is_told(app, how):
+    a = app(); a.e.intake.post_api_request(session_id=CHAT, turn_id='wake', usage={})
+    assert a.e.tool.handle({'action': 'respond', 'outcome': 'done', 'notify': True, 'summary': 'The parcel is at the depot.'}, session_id=CHAT)['ok']
+    a.e.interrupt(a.e.store.list_occurrences(a.wid)[-1], how); told = a.told(1)
+    assert told.count('The parcel is at the depot.') == 1 and 'cut off' not in told and a.sent() == [] and a.wid not in a.told(2)
