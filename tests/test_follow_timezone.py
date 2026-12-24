@@ -367,6 +367,8 @@ def test_a_host_that_can_not_do_it_says_so_and_never_raises(rt, monkeypatch):
     assert refused(None)  # Hermes only records what the plugin registers
     rt.ctx.runner.served = False
     assert refused(rt)
+    rt._served_once = True  # it served this profile earlier: hooks still settle its turns, but no tick runs here
+    assert refused(rt)
     rt.ctx.runner.served = True
     with monkeypatch.context() as m:
         m.setattr(rt, 'get_engine', lambda: 1 / 0)
