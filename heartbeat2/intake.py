@@ -1545,7 +1545,9 @@ class Intake:
             if f is None or f.invalid: return None
             o=s.get_occurrence(f.wake_id,f.dedupe_key)
             if o is None or o.state!='started' or o.attempt!=f.attempt: return None
-            if failed or interrupted or completed is False:
+            # A turn that used up its model calls after its answer isn't completed for Hermes, but its reply goes out.
+            spent=o.outcome is not None and str(kwargs.get('turn_exit_reason') or '').startswith('max_iterations_reached')
+            if failed or interrupted or completed is False and not spent:
                 if s.backend and serving.exiting(): return None
                 fallback.forget(s, o.id)
                 reason=kwargs.get('turn_exit_reason','') or ''

@@ -986,3 +986,18 @@ def test_the_owners_own_stays_named_beside_every_other_kind_of_notice(engine):
     e = engine; e.notice(KEY, 'A restart cut off a one-time wake (w_owner) the owner asked for: "The passport."')
     for n in range(23): e.notice(KEY, f'Another line, number {n}.')
     assert 'w_owner' in owner_writes(e)
+
+
+@pytest.mark.parametrize('whose', ["the agent's", "the owner's"])
+@pytest.mark.parametrize('answered', [True, False])
+def test_a_turn_that_used_up_its_model_calls_is_no_interruption_when_its_reply_went_out(engine, whose, answered):
+    """Hermes then says `completed=False`, but neither failed nor interrupted, and sends a summary as the reply."""
+    e = engine; w = arm(e, owner_requested=whose == "the owner's"); e.tick(); start(e)
+    e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
+    if answered: respond(e)
+    out = e.intake.transform_llm_output(response_text='The parcel is at the depot.', session_id='sid', turn_id='turn')
+    e.intake.on_session_end(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=False, turn_exit_reason='max_iterations_reached(60/60)')
+    o = e.store.list_occurrences(w.id)[-1]; e.tick()
+    if answered:
+        assert out != '[SILENT]' and (o.state, bool(o.delivered)) == ('done', True) and status(e, w) == 'done' and w.id not in owner_writes(e)
+    else: assert out == '[SILENT]' and owner_writes(e).count(w.id) == 1
