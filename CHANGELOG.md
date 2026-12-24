@@ -21,7 +21,7 @@
   - If two gateway processes serve one profile and the one that runs the scheduler hangs, the other no longer reports it (since 0.6.9).
   - The limits listed for 0.6.9 still apply, except #388.
 - CI now also loads the plugin and runs the gateway E2E suite against Hermes v1.1.0. (PR #431)
-- Rolling back to 0.6.9 needs no database step. A reminder that is waiting for a better moment, or was cut off by a restart, still comes once.
+- Rolling back to 0.6.9 needs no database step. A reminder that is waiting for a better moment, or that 0.7.0 has already set to come back, still comes once. Stop the gateway normally first: if it crashes during a reminder's turn and 0.6.9 starts next, that reminder ends as failed without a notice, as it always did on 0.6.9.
 
 ## 0.6.9 — 2026-12-24
 
