@@ -12,7 +12,7 @@ from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
+from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
 from .schedule import parse_duration, quiet_end, local_day, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
@@ -35,11 +35,11 @@ def messages_count(delivered, in_flight, cap):
     return f'{sent}/{cap}' + (f' (+{in_flight} in progress)' if in_flight else '')
 
 
-def quiet_until(engine, session_key, *, urgent=False, now=None):
+def quiet_until(engine, session_key, *, urgent=False, now=None, timed=True):
     if urgent and engine.policy.quiet_hours_urgent: return None
     now = engine.clock.now() if now is None else now
     override = json.loads(engine.store.get_meta('quiet:'+session_key) or '{}')
-    until = override['until'] if override.get('until', 0) > now else None
+    until = override['until'] if timed and override.get('until', 0) > now else None
     at = until if until is not None else now
     extra = override.get('ranges', ())
     if not extra:
@@ -62,6 +62,25 @@ def quiet_until(engine, session_key, *, urgent=False, now=None):
         if end is None: return at if at > now else None
         at = end
     return QUIET_ALL_DAY
+
+
+def asked_in_quiet_hours(engine, w, due, now):
+    """Whether this is a one-time reminder the owner asked for during these quiet hours, for a time before they end: it can only
+    have meant now, so they don't hold it (#418). One still waiting in a later night's quiet hours is held like any other."""
+    if w.kind != 'at' or not owner_class(w): return False
+    hours_end = lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
+    asked = hours_end(w.created_at or engine.clock.now())  # A wake that isn't stored yet is asked for now.
+    return asked is not None and asked == hours_end(due) == hours_end(now)
+
+
+def wake_quiet_until(engine, w, due, *, now=None):
+    """quiet_until for one wake that is due at `due`. A `/pulse quiet for 3h` holds even a reminder asked for in these quiet hours,
+    until its own end: nothing stored says whether it was sent before or after the reminder was asked for."""
+    now = engine.clock.now() if now is None else now
+    release = quiet_until(engine, w.session_key, urgent=w.urgent, now=now)
+    if release is None or not asked_in_quiet_hours(engine, w, due, now): return release
+    until = json.loads(engine.store.get_meta('quiet:'+w.session_key) or '{}').get('until', 0)
+    return until if until > now else None
 
 
 def quiet_window(store, policy, key, now):
@@ -90,7 +109,7 @@ def _activation(engine, session, wake):
             raise ValueError(APP_BACKEND_REFUSAL)
         if is_keep_warm(wake) or wake.trigger_json.get('own_time'):
             raise ValueError('backend_schedule_only\n'+BACKEND_SCHEDULE_ONLY)
-    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id)
+    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id, for_owner=True)
     gate = engine.policy.creation_gate(session_key=session.session_key, platform=session.platform,
         chat_type=session.chat_type, allow_gateway_injection=engine.injection_allowed(),
         creator='user', kind=wake.kind,
@@ -462,7 +481,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
         'in_flight':'another wake is running','provider_unavailable':'provider unavailable','dm_only':'DMs only',
         'plugin_off':'HeartBeat 2.0 is off in settings','paused_all':'HeartBeat 2.0 is paused',
         'not_before':'waiting to retry a failed delivery' if retry else 'waiting out an earlier hold',
-        'app_closed':'the app window is closed',
+        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_asleep':'chat asleep until you write',
         AWAITING_OWNER:AWAITING_OWNER_TEXT,
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
@@ -717,13 +736,15 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                             target[name]=target.get(name,0)+value
                 active = [w for w in engine.store.list_wakes(key) if w.status in {'active','proposed','paused'}]
                 role_today = {w.id: _role_today(engine,w) for w in active if w.role}  # read once: header and rows agree
+                silent = min(engine.store.silent_promise_turns_today(key,engine.policy.resolved_timezone()),daily['model_turns'])
+                silent = f' ({silent} silent follow-up{"s" if silent!=1 else ""})' if silent else ''
                 next_due = min((x for w in active if w.status=='active' and not is_keep_warm(w) and not _resting(engine,w,role_today.get(w.id)) and not _sleeping(engine,w)
                                 for x in (w.next_due_at,w.deadline_at) if x is not None),default=None)
                 lines = [f'HeartBeat 2.0: {"on" if session.enabled and engine.policy.enabled else "off"} · poller {status["state"]}'
                          + (f' ({status["reason"]})' if status.get('reason') else ''),
                          f'allow_gateway_injection: {str(engine.injection_allowed()).lower()}',
                          f'Local time: {_time(engine,engine.clock.now())} · zone {zone_name} ({zone_source}) · quiet: {quiet_label}',
-                         f'Today: fires {counts.get("fires",0)} · checks {counts.get("checks",0)} · model wakes {daily["model_turns"]}/{engine.policy.max_model_wakes_per_day} · messages {messages_count(daily["delivered"],engine.store.messages_in_flight(key),engine.policy.max_messages_per_day)} · engaged {counts.get("engaged",0)} · {cache.display(counts)}',
+                         f'Today: fires {counts.get("fires",0)} · checks {counts.get("checks",0)} · model wakes {daily["model_turns"]}/{engine.policy.max_model_wakes_per_day}{silent} · messages {messages_count(daily["delivered"],engine.store.messages_in_flight(key),engine.policy.max_messages_per_day)} · engaged {counts.get("engaged",0)} · {cache.display(counts)}',
                          f'Active items: {sum(w.status=="active" for w in active)} · next due: {_time(engine,next_due)}',
                          # What the create limits count: active and proposed items, not the check-in, own time or keep-warm (#171).
                          f'Limits: {used} of {engine.policy.max_active} items in this chat, {profile_used} of {engine.policy.max_active_profile} in this profile '
@@ -816,6 +837,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if not engine.store.cas_session(key, {'enabled':session.enabled}, enabled=action=='on'):
                     raise ValueError('concurrent session change')
                 if action=='off':
+                    engine.store.set_meta('moved_notice:'+key,'')  # They know how to stop them (#417).
                     for span in engine.store.span_list(key, open_only=True):
                         engine.store.span_close(span, 'session_off')
                 engine.signal()

@@ -161,7 +161,7 @@ def test_worst_case_receipt_keeps_exemption(engine):
     result = create(engine, owner_asked=True, until={'owner_replies':True})
     assert result.get('ok'), result
     w = engine.store.get_wake(result['wake']['id'])
-    engine.policy = replace(engine.policy, quiet_hours='00:00-23:59')
+    engine.policy = replace(engine.policy, quiet_hours='12:01-11:59')  # They begin after it was asked for (#418).
     session(engine, last_wake_turn_at=w.next_due_at-60)
     text = engine.tool.receipt(w, engine.store.get_session(KEY))
     assert 'Wake spacing holds it until ' in text

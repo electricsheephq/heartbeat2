@@ -8,7 +8,7 @@ import logging
 import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
-from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, holds_messages, cap_counts, is_keep_warm, agreed_watcher
+from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, goes_first
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
@@ -66,7 +66,8 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                'that re-arms later to get around a limit. '
                'For a one-time "at" wake or a watcher the owner asks for in their current message, set owner_asked=true: '
                "a reminder then fires like the owner's own (not muted, not capped); a watcher's alerts are not held by the "
-               "unanswered mute, but daily caps still apply. Never set it for your own follow-ups.")
+               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs: "
+               "without it, moving or resuming one makes it yours. Never set it for your own follow-ups or your own changes.")
 SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 # A wake orphaned at a session boundary can come back (orphaned within ORPHAN_RESUME_DAYS); a one-shot that came due
 # meanwhile fires once, late, up to ORPHAN_LATE_LIMIT_S late. Other orphans stay ended.
@@ -405,10 +406,12 @@ class Tool:
                     parent_role = bool(parent and (parent.role or parent.trigger_json.get('own_time')))
                     depth = (1 if parent_role else parent.depth+1) if parent else 0
                     children = int(e.store.get_meta(child_key) or 0) if child_key else 0
-                    active_count, global_active_count = cap_counts(e.store, s.session_key)
+                    kind = (args.get('trigger') or {}).get('kind','')
+                    requested = args.get('owner_asked') is True and evidence and (kind == 'at' or kind in PROBE_KINDS|EVENT_KINDS)
+                    active_count, global_active_count = cap_counts(e.store, s.session_key, for_owner=requested)
                     gate = e.policy.creation_gate(session_key=s.session_key, platform=s.platform,
                         chat_type=s.chat_type, allow_gateway_injection=e.injection_allowed(),
-                        kind=(args.get('trigger') or {}).get('kind',''), created_in='wake_turn' if agent_turn else created_in,
+                        kind=kind, created_in='wake_turn' if agent_turn else created_in,
                         depth=depth, parent_role=parent_role, children_created=children,
                         untrusted_payload=bool(retained and retained.untrusted),
                         active_count=active_count, global_active_count=global_active_count, backend=e.store.backend,
@@ -421,9 +424,7 @@ class Tool:
                         if gate.reason=='dm_only' and s.platform=='telegram' and s.chat_type in TELEGRAM_GROUP_TYPES:
                             detail = TOOL_HINT
                         return {'error':gate.reason,'detail':detail}
-                    kind = (args.get('trigger') or {})['kind']
-                    requested = args.get('owner_asked') is True and evidence and (kind == 'at' or kind in PROBE_KINDS|EVENT_KINDS)
-                    w = Wake(s.session_key, args.get('note',''), (args.get('trigger') or {})['kind'],
+                    w = Wake(s.session_key, args.get('note',''), kind,
                              platform=s.platform, chat_type=s.chat_type, chat_id=s.chat_id, thread_id=armed_thread(s),
                              armed_session_id=session_id or s.current_session_id, created_in=created_in,
                              depth=depth, parent_wake_id=parent.id if parent else None,
@@ -491,7 +492,9 @@ class Tool:
                         results.append({'id':w.id,'error':gate.reason, **({'detail':gate.detail} if gate.detail else {})})
                         continue
                     clamps = {}
-                    owner_lowered = False
+                    owner_lowered, changed = False, set()
+                    # Asked for all of them, the owner keeps what was theirs; it doesn't make the agent's own wakes theirs too.
+                    asked = args.get('owner_asked') is True and evidence and (not bulk or w.owner_requested or is_owner(w))
                     gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
@@ -509,7 +512,7 @@ class Tool:
                         if action == 'resume':
                             if w.status != 'paused' and not orphan:
                                 return {'error':'not_resumable'}
-                            cap = e.policy.cap_gate(*cap_counts(e.store, s.session_key))
+                            cap = e.policy.cap_gate(*cap_counts(e.store, s.session_key, for_owner=asked))
                             if not cap.allowed:
                                 if orphan and bulk:
                                     results.append({'id':w.id,'error':cap.reason,'detail':cap.detail})
@@ -571,7 +574,12 @@ class Tool:
                             watch_conversion = (w.status_reason == 'watch_requested'
                                 and candidate.kind in PROBE_KINDS | EVENT_KINDS and changed <= set(timing)
                                 and all(getattr(candidate,k) == getattr(w,k) for k in ('title','reason','urgent')))
-                            if w.creator == 'user' and changed and not watch_conversion:
+                            # The owner asked for a new time, and only for that: their /pulse add reminder stays theirs (#364).
+                            moved_for_owner = (asked and not w.role
+                                and w.kind in TIME_KINDS and candidate.kind in TIME_KINDS and (w.kind == 'at') == (candidate.kind == 'at')
+                                and (candidate.kind != 'self' or w.kind == 'self')
+                                and changed & set(timing) and changed <= {*timing,'expires_at'})
+                            if w.creator == 'user' and changed and not watch_conversion and not moved_for_owner:
                                 candidate = replace(candidate,agent_edited=True)
                                 result = self.prepare(candidate,{'until':until},reschedule=fresh,reparse_deadline=fresh)
                                 # The raised floor also covers the occurrence already due at the owner's cadence.
@@ -589,8 +597,7 @@ class Tool:
                             if w.status_reason == 'watch_requested':
                                 candidate = replace(candidate,status_reason='')
                         if w.creator == 'agent' and not w.trigger_json.get('builtin') and w.parent_wake_id is None:
-                            granted = (args.get('owner_asked') is True and evidence
-                                       and (candidate.kind == 'at' or candidate.kind in PROBE_KINDS|EVENT_KINDS))
+                            granted = (asked and (candidate.kind == 'at' or candidate.kind in PROBE_KINDS|EVENT_KINDS))
                             if granted:
                                 candidate = replace(candidate,owner_requested=True)
                             elif action == 'resume' or changed or gate_changed:
@@ -634,6 +641,12 @@ class Tool:
                         if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
                             for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
                                 if own.state=='started' and own.next_check_s and e.moved(updated,own): e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
+                    if asked and updates and (updated.owner_requested or is_owner(updated)):
+                        # The claim is the agent's; the owner's own message shows whether it's true (#364).
+                        mid = e.intake.owner_messages.get(session_id)
+                        e.log.info('heartbeat2 wake %s: %s in turn %s of chat %s, %s, the agent says the owner asked (%s)', w.id, action,
+                                   e.intake.turns.get(session_id), hashlib.sha256(s.session_key.encode()).hexdigest()[:16],
+                                   f'turn began with message {str(mid)[:80]!r}' if mid else 'turn began without a message id', ', '.join(sorted(updates)))
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])
@@ -688,14 +701,14 @@ class Tool:
         if point is None or w.expires_at is None: return w
         nominal=point
         session=e.store.get_session(w.session_key)
-        if p.wake_spacing_minutes>0 and session and session.last_wake_turn_at is not None:
-            point=max(point,session.last_wake_turn_at+p.wake_spacing_minutes*60)
+        if p.wake_spacing_minutes>0 and session and (last:=e.last_turn(session,goes_first(w))) is not None:
+            point=max(point,last+p.wake_spacing_minutes*60)
         if w.kind in {'at','owner_silent'} or watcher:
             point=max(point,e.clock.now())
             # Message-holding watchers can still do their work during quiet hours.
             if not (watcher and holds_messages(w)):
-                from .commands import QUIET_ALL_DAY, quiet_until
-                point=quiet_until(e,w.session_key,urgent=w.urgent,now=point) or point
+                from .commands import QUIET_ALL_DAY, wake_quiet_until
+                point=wake_quiet_until(e,w,nominal,now=point) or point
                 if point == QUIET_ALL_DAY:
                     raise Infeasible(f'{label} held by quiet hours all day')
         max_life=p.max_life_s(w)
@@ -747,7 +760,7 @@ class Tool:
             if owner_requested(w): parts.append('Counts as your own reminder: not muted or capped.')
             elif agreed_watcher(w): parts.append('You asked for this watcher: not muted; daily caps still apply.')
             if w.kind in TIME_KINDS or watcher or w.kind=='owner_silent' and not w.trigger_json.get('builtin'):
-                from .commands import QUIET_ALL_DAY, quiet_until
+                from .commands import QUIET_ALL_DAY, quiet_until, wake_quiet_until
                 due=((s.last_human_at or e.clock.now())+parse_duration(w.trigger_json.get('after',p.checkin_after_hours*3600)) if w.kind=='owner_silent' else
                      (w.next_due_at if w.next_due_at is not None else e.clock.now()) if w.kind in TIME_KINDS else
                      w.deadline_at if w.deadline_at is not None else w.next_due_at if w.kind in PROBE_KINDS and w.next_due_at is not None else e.clock.now())
@@ -755,17 +768,19 @@ class Tool:
                 skip=w.kind in RECURRING_KINDS  # Poller.gate drops a recurring tick in quiet hours before spacing
                 release=quiet_until(e,w.session_key,urgent=w.urgent,now=due) if skip and not holds_messages(w) else None
                 if release and release!=QUIET_ALL_DAY and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
-                if p.wake_spacing_minutes>0 and s.last_wake_turn_at is not None and not (release and skip and due==release):
-                    spacing=s.last_wake_turn_at+p.wake_spacing_minutes*60
+                if p.wake_spacing_minutes>0 and (last:=e.last_turn(s,goes_first(w))) is not None and not (release and skip and due==release):
+                    spacing=last+p.wake_spacing_minutes*60
                     if spacing>due: parts.append(f'Wake spacing holds it until {local(spacing)}.')
                     due=max(due,spacing)
-                release=quiet_until(e,w.session_key,urgent=w.urgent,now=due)
+                release=wake_quiet_until(e,w,e.due_at(w),now=due)
                 quiet_action='hold its messages' if holds_messages(w) else 'skip its ticks' if skip else 'hold it'
                 if release==QUIET_ALL_DAY: parts.append(f'Quiet hours {quiet_action} all day.')
                 elif release and release>due: parts.append(f'Quiet hours {quiet_action} until {local(release)}.')
             if p.unanswered_gate(w,s.unanswered_count):
                 parts.append('Muted: messages are held; work still runs.' if holds_messages(w) else
-                             'Muted: it waits for your reply.' if watcher else 'Muted: it is dropped unless you reply first.')
+                             'Muted: it waits for your reply.' if watcher else
+                             'Muted: it runs silently; the result waits for your reply.' if is_promise(w) else
+                             'Muted: it is dropped unless you reply first.')
             if p.wake_spacing_minutes>0 and (w.kind in TIME_KINDS or watcher or w.kind=='owner_silent'):
                 parts.append(f'Wakes are at least {p.wake_spacing_minutes:g} min apart, so it can land a few minutes late.')
         if w.expires_at is not None: parts.append(f'Expires {local(w.expires_at)}.')
@@ -1076,4 +1091,8 @@ class Tool:
         elif w.kind=='at' and not e.moved(w,o) and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
             result['ends']=('This ends the reminder: it does not come back and the owner has not been told. '
                             'Respond again with '+('next_check to put it off, or ' if e.put_offs_left(w) else '')+'notify=true to say it now.')
+        if (is_promise(w) and args['notify'] and o.held_reason.startswith('message_held:')
+                and (outcome=='no_change' or not summary.strip())):
+            result['held']=('Messages are held, and this answer keeps nothing for the owner. '
+                            'Respond again with a plain-sentence summary and an outcome other than no_change.')
         return result

@@ -324,6 +324,54 @@ class Runtime:
             LOG.warning('heartbeat2 tool adapter failed',exc_info=True)
             return json.dumps({'error':'engine_unavailable'})
 
+    def wake_status(self,ids):
+        """For other plugins: what became of these wakes, in any chat of this profile. Reads only, and raises if it can't tell.
+
+        An id nobody has is None. One that belongs to the profile's other host (gateway or app backend) is left out. `done` with the
+        reason `message_held`: the owner hasn't been told the result yet; with `unreported`: its last turn gave no answer."""
+        from datetime import datetime
+        from .model import Wake
+        from .policy import one_shot, owner_class
+        from .poller import check_paused
+        from .store import read_wake_status, _record
+        ids=list(ids) if not isinstance(ids,str) else None
+        if ids is None or not all(isinstance(wid,str) for wid in ids): raise TypeError('wake_status needs a list of wake ids')
+        if self.closed: raise RuntimeError('heartbeat2 runtime unloaded')
+        if self.inactive(): return {}
+        rows=read_wake_status(self.home/'plugin-data/heartbeat2/pulse.db',ids)
+        backend=serving.state(self.ctx._manager)==serving.BACKEND
+        with home_scope(self.home):
+            policy=self._last_good or self.policy()
+            tz,stopped=policy.resolved_timezone(),check_paused()
+        out=dict.fromkeys(ids)
+        started={row['id'] for row in rows if row['state']=='started'}
+        for row in rows:
+            wid,status,reason,due=row['id'],row['status'],row['status_reason'],row['next_due_at']
+            if bool(row['backend'])!=backend:
+                out.pop(wid,None)
+                continue
+            if due is None and (key:=row['dedupe_key'] or row['paused_key'] or '').startswith('t:'):
+                # Its turn is queued, held or running, or was paused before it ran: only that row still has the time.
+                try: due=float(key[2:])
+                except ValueError: pass
+            if status=='active':
+                w,now=_record(Wake,row),self.clock.now()
+                # Past its expiry only a running turn, or the owner's own reminder that came due in time, still counts.
+                over=(w.expires_at is not None and w.expires_at<=now and wid not in started
+                      and not (owner_class(w) and one_shot(w) and due is not None and due<=w.expires_at))
+                if row['state']=='pending' and row['error']: reason=row['error']
+                elif due is None and row['last_error']=='stale_turn': reason='stale_turn'
+                if over: status,reason='expired','expired'
+                elif not policy.enabled: status,reason='paused','setting_off'
+                elif row['enabled']==0: status,reason='paused','session_off'
+                elif row['state'] not in {'claimed','started'} and (stopped or (row['paused_until'] or 0)>now): reason='paused_all' if stopped else 'session_paused'
+            elif status=='done':
+                if row['untold']: reason='message_held'
+                elif row['last_outcome']=='unreported' and reason=='completed': reason='unreported'
+            out[wid]={'status':status,'due':datetime.fromtimestamp(due,tz).isoformat() if due is not None else None,'reason':reason or None,
+                      'running':status!='expired' and (row['state'] in {'claimed','started'} or bool((out[wid] or {}).get('running')))}
+        return out
+
     def command(self,raw_args,*,source=None):
         from .grants import PRIVATE_ACTIONS, PRIVATE_LOCAL_UNSUPPORTED, requested_action
         action=requested_action(raw_args)
@@ -484,6 +532,8 @@ def _register_surfaces(ctx,runtime):
     # RecordingContext audits registration without ever invoking these adapters.
     def tool(args,**kwargs):
         return runtime.tool(args,**kwargs) if runtime else json.dumps({'error':'engine_unavailable'})
+    # Reached by other plugins of the profile: registry.get_entry('pulse').handler.wake_status(ids)
+    tool.wake_status=lambda ids: runtime.wake_status(ids) if runtime else {}
     ctx.register_tool(name='pulse',toolset='heartbeat2',schema=SCHEMA,handler=tool,description=DESCRIPTION)
     for name in HOOKS:
         # Hermes blocks a tool when this hook is slow, so a version without the card doesn't get it at all.

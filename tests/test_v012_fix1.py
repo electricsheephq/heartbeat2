@@ -26,7 +26,7 @@ def test_R1_agent_owner_edit_revokes_owner_privilege(engine, edit):
     engine.clock.advance(61)
     engine.dispatch(pending(engine, changed, 'e:due'))
     assert not engine.ctx.calls
-    assert engine.store.list_occurrences(w.id)[0].error == 'daily_model_cap'
+    assert engine.store.list_occurrences(w.id)[0].error == ('held_daily_cap' if changed.kind == 'at' else 'daily_model_cap')
 
 
 def test_R1_builtin_repro_is_settings_owned_and_capped(engine):
@@ -146,7 +146,7 @@ def test_R4_codex_normal_end_without_usage_counts_and_caps(engine):
     engine.clock.advance(1)
     engine.tick()
     assert len(engine.ctx.calls) == 1
-    assert engine.store.list_occurrences(second.id)[0].error == 'daily_model_cap'
+    assert engine.store.list_occurrences(second.id)[0].error == 'held_daily_cap'
 
 
 @pytest.mark.parametrize('cause', ['failed', 'no_session_end', 'restart'])
@@ -295,7 +295,7 @@ def test_N8_docs_upgrade_cost_routes_and_final_mute():
     for path in ('README.md', 'skills/heartbeat2-usage/SKILL.md'):
         text = (root/path).read_text()
         assert 'OpenAI API routes' in text and 'Codex OAuth' in text and 'unknown until learned' in text
-    assert "Wakes you armed always fire; agent watchers wait for your reply; agent one-time reminders are dropped; the agent's recurring work keeps running, with its messages held." in (root/'plugin.yaml').read_text()
+    assert "Wakes you armed always fire; agent watchers wait for your reply; the agent's one-time wakes and recurring work keep running, with their messages held." in (root/'plugin.yaml').read_text()
     changelog = (root/'CHANGELOG.md').read_text()
     assert 'Upgrade' in changelog and 'restart the gateway' in changelog and 'plugin-data' in changelog
 

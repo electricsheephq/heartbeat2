@@ -47,6 +47,11 @@ def agreed_watcher(wake):
             and not wake.babysit and not wake.role and not wake.trigger_json.get('builtin'))
 
 
+def goes_first(wake):
+    """The owner's own wake, or a watcher they asked for: it never waits behind a promise that can't speak."""
+    return owner_class(wake) or agreed_watcher(wake)
+
+
 def is_watcher(wake):
     return wake.kind in PROBE_KINDS | EVENT_KINDS
 
@@ -57,6 +62,13 @@ def holds_messages(wake):
 
 def one_shot(wake):
     return wake.kind == 'at'
+
+
+def is_promise(wake):
+    """The agent's own one-time wake, or one of the owner's that the agent changed by itself: a limit postpones it and never
+    ends it. Muted or at the message limit it works silently and its result is held; at a turn or cost limit, or while the chat
+    sleeps, it waits. Quiet hours hold it as before."""
+    return one_shot(wake) and not owner_class(wake) and not wake.trigger_json.get('builtin')
 
 
 def is_keep_warm(wake):
@@ -151,9 +163,9 @@ def zone_name(tz, now=0.0, *, localtime=False) -> str:
         return "local"
 
 
-def cap_counts(store, session_key, exclude_id=None) -> tuple[int, int]:
+def cap_counts(store, session_key, exclude_id=None, *, for_owner=False) -> tuple[int, int]:
     """Settings-owned built-ins never consume user wake slots."""
-    return store.active_wake_counts(session_key, exclude_id)
+    return store.active_wake_counts(session_key, exclude_id, for_owner=for_owner)
 
 
 def unknown_kind(kind):

@@ -2,9 +2,9 @@
 import json
 from types import SimpleNamespace
 
-from .commands import QUIET_ALL_DAY, _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window
+from .commands import QUIET_ALL_DAY, _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window, asked_in_quiet_hours, wake_quiet_until
 from .model import reads_gate_text, reads_outside_text
-from .policy import is_watcher, is_keep_warm, agreed_watcher
+from .policy import is_watcher, is_keep_warm, agreed_watcher, one_shot
 from .schedule import quiet_end, zone
 from .wake_text import _age
 
@@ -43,7 +43,7 @@ def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_on
     for o in shown:
         w = store.get_wake(o.wake_id)
         title = _plain(_clip(_oneline(w.title or w.note), 60))
-        summary = _plain(_clip(_oneline(o.summary), 160))
+        summary = _plain(_clip(_oneline(o.summary), 280 if one_shot(w) else 160))  # A one-time wake has no next turn to say the rest.
         lines.append(f'- {title} ({o.wake_id}): {summary}')
     if len(pending) > limit:
         lines.append(f'- … {len(pending) - limit} more after these (they come back next time)')
@@ -173,6 +173,9 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
             "today's message limit" if counts['delivered'] - own >= policy.max_messages_per_day else '')
     if held and held == "the owner hasn't replied yet" and any(agreed_watcher(w) for w in store.list_wakes(key, status='active')):
         held += ' (watchers the owner asked for still send their alerts)'
+    if held == 'quiet hours' and any((due := w.next_due_at) is not None and asked_in_quiet_hours(view, w, due, now)
+                                     and wake_quiet_until(view, w, due, now=due) is None for w in other):
+        held += ' (reminders asked for and due in these quiet hours still arrive)'
     if held: tail.append('- Messages held now: '+held)
     omitted = 0
     while True:

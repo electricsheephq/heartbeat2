@@ -98,21 +98,22 @@ def test_unanswered_holds_agent_recurring_and_watcher_messages(engine):
     assert_held_turn(e, watcher, 'unanswered', "the owner hasn't replied yet")
     e.policy = replace(e.policy, owner_silent_checkin=True)
     session(e, last_human_at=e.clock.now() - e.policy.checkin_after_hours * 3600 - 1)
-    for kind, changes in [('at', {}), ('owner_silent', {'trigger_json': {'builtin': True}})]:
-        excluded = arm(e, kind, **changes)
-        e.dispatch(pending(e, excluded))
-        o, = e.store.list_occurrences(excluded.id)
-        assert o.state == 'skipped' and o.error == 'unanswered'
+    excluded = arm(e, 'owner_silent', trigger_json={'builtin': True})
+    e.dispatch(pending(e, excluded))
+    o, = e.store.list_occurrences(excluded.id)
+    assert o.state == 'skipped' and o.error == 'unanswered'
 
 
 def test_quiet_hours_hold_messages_but_owner_at_still_waits(engine):
     e = engine
     e.clock.wall = datetime.fromisoformat('2025-10-12T23:00:00+00:00').timestamp()
     e.policy = replace(e.policy, quiet_hours='22:00-08:00')
+    e.clock.wall -= 2 * 3600  # Asked for before quiet hours began (#418).
+    owner = arm(e, 'at', creator='user', next_due_at=e.clock.now() + 4 * 3600)
+    e.clock.wall += 2 * 3600
     w = arm(e, 'every')
     e.tick()
     assert_held_turn(e, w, 'quiet_hours', 'quiet hours')
-    owner = arm(e, 'at', creator='user')
     o = pending(e, owner)
     e.dispatch(o)
     held = e.store.get_occurrence(owner.id, o.dedupe_key)

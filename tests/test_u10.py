@@ -105,7 +105,9 @@ def test_R10_A1_real_and_drained_owner_messages_count(engine, tmp_path):
 
 
 @pytest.mark.parametrize('kind', ['every', 'at'])
-def test_R10_A2_non_tip_switch_orphans_and_notices_once(engine, kind):
+def test_R10_A2_non_tip_switch_orphans_and_notices_once(engine, kind, monkeypatch):
+    # As in a group, or any chat its platform can't call one-to-one: there reminders don't move along (#417).
+    monkeypatch.setattr('heartbeat2.intake.is_direct_chat', lambda *a: False)
     e = engine
     e.acquire()
     w = arm(e, kind, creator='user', next_due_at=e.clock.now()+60,
@@ -132,7 +134,9 @@ def test_R10_A2_non_tip_switch_orphans_and_notices_once(engine, kind):
 
 
 @pytest.mark.parametrize('kind', ['every', 'at'])
-def test_R10_A2_marker_first_orphans_after_one_silent_turn(engine, kind):
+def test_R10_A2_marker_first_orphans_after_one_silent_turn(engine, kind, monkeypatch):
+    # As in a group, or any chat its platform can't call one-to-one: there reminders don't move along (#417).
+    monkeypatch.setattr('heartbeat2.intake.is_direct_chat', lambda *a: False)
     e = engine
     w = arm(e, kind, creator='user', base_interval_s=900 if kind=='every' else None,
             eff_interval_s=900 if kind=='every' else None)

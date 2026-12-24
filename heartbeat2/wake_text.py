@@ -6,7 +6,7 @@ import re
 
 from .clock import Clock
 from .model import Wake, Occurrence, Session, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER
-from .policy import LOCAL_SURFACES, owner_requested, agreed_watcher, owner_class
+from .policy import LOCAL_SURFACES, is_promise, owner_requested, agreed_watcher, owner_class
 from .schedule import zone
 
 HOLD_LABELS = {
@@ -98,6 +98,13 @@ def escape_text(text: str) -> str:
     return html.escape(re.sub(r"⟦pulse\b", "[pulse", text), quote=False)
 
 
+def moved_line(wake: Wake, timezone) -> str:
+    """For a reminder that went along to a new conversation: the talk its note may lean on isn't there any more (#417)."""
+    name = escape_text(' '.join((wake.title or wake.note).split())[:80])
+    return (f'Set on {datetime.fromtimestamp(wake.created_at, zone(timezone)):%a %d %b %H:%M} in an earlier conversation of this chat: "{name}". '
+            "If your note leans on that talk, tell the owner what it was about by this title and date; don't guess the rest.")
+
+
 def offers_stop_hint(wake: Wake, session: Session, *, stop_hint: str = 'once',
                      stop_hint_shown: bool | None = None,
                      stop_hint_chat_shown: bool | None = None, message_held: str = '') -> bool:
@@ -123,7 +130,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                 held_by: str = "", message_held: str = "", cache_line: str = "", marker_tag: str | None = None,
                 desk: str = "", handoffs: str = "", held_reports: str = "", late_window_s: float | None = None,
                 downtime_s: float | None = None, stop_hint: str = 'once', stop_hint_shown: bool | None = None,
-                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, first_due: float | None = None, puts_left: int | None = None) -> str:
+                stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, first_due: float | None = None, puts_left: int | None = None,
+                moved: bool = False) -> str:
     now = clock.now()
     local = datetime.fromtimestamp(now, zone(timezone))
     label = ("role" if wake.role else "check-in" if wake.kind == "owner_silent"
@@ -151,6 +159,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
            + (f"It was due {datetime.fromtimestamp(first_due, zone(timezone)):%a %d %b %H:%M}: if that makes it late, say so. " if first_due is not None else "")
            + "Check what is already done, and don't do it twice."] if unanswered else []),
         f"Why: {escape_text(why)}", f"Your note: {escape_text(wake.note)}",
+        *([moved_line(wake, timezone)] if moved else []),
     ]
     # The owner's own one-time reminder after downtime (#230): late, it says so; past the late window it reports the miss.
     # For a backend resend, the wait to start counts like downtime. Other holds keep their own label.
@@ -180,6 +189,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         if occurrence.held_reason==AWAITING_OWNER:
             merged = f'; {occurrence.held_matches} matches merged' if occurrence.held_matches > 0 else ''
             lines.append(f'Held since {since:%H:%M}, waiting for a message in this chat{merged}.')
+        elif is_promise(wake):  # It can have waited for days, and nothing merges into it.
+            lines.append(f'Held since {since:%a %d %b %H:%M} ({reason}).')
         else:
             lines.append(f'Held since {since:%H:%M} ({reason}); {occurrence.held_matches} matches merged.')
     recent = ", ".join(list(recent_outcomes)[-3:]) or "none"
@@ -226,7 +237,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         lines.append(f'Messages are held right now ({message_labels[message_held]}). Your work still counts; '
                      "if the owner should hear about this, respond with notify=true, an outcome other than no_change, and a plain-sentence summary: nothing is sent now, but HeartBeat keeps the summary and hands it back on the owner's next message"
                      + ((", or in one report-back turn once messages can be sent" if message_held != 'unanswered' else '')
-                        if wake.kind in PROBE_KINDS | EVENT_KINDS else " or a later role or own-time turn that can send") + ". Keep it in your notes too.")
+                        if wake.kind in PROBE_KINDS | EVENT_KINDS or is_promise(wake) else " or a later role or own-time turn that can send")
+                     + (". This one-time wake ends with this turn, so put all they need in the summary." if is_promise(wake) else ". Keep it in your notes too."))
         if session.platform in LOCAL_SURFACES:
             lines.append('This app window shows anything you write, so reply with exactly [SILENT] and nothing else, '
                          'even when you respond with notify=true: HeartBeat keeps the summary, not your reply.')
