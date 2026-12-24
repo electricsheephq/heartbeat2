@@ -633,6 +633,7 @@ class Tool:
                     elif action in {'resume','cancel'}:
                         e.store.set_meta('resume_after:'+w.id,'')
                     if action == 'resume': e.store.set_meta('card:'+w.id,'')
+                    if action == 'resume' and asked and governor.owner_replied(w): governor.begin_again(e,w)
                     if orphan:
                         self.clear_orphan(w)
                         if late_due is not None: self.queue_late(w,late_due)

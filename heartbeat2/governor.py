@@ -63,6 +63,14 @@ def owner_replied(wake):
     return {'ignored_streak':0} if wake.status=='paused' and wake.status_reason=='governor:ignored' else {}
 
 
+def begin_again(engine,wake):
+    """The same word answers its earlier messages: none counts as ignored later, nor against its share of useful runs."""
+    s=engine.store
+    s.set_meta('ratio_since:'+wake.id,str(engine.clock.now()))
+    for o in s.list_occurrences(wake.id,state='done'):
+        if o.delivered and not s.get_meta('ignored:'+o.id): s.set_meta('engaged:'+o.id,'1')
+
+
 LIMIT_SETTINGS={'daily_message_cap':('max_messages_per_day','messages'),'daily_model_cap':('max_model_wakes_per_day','turns')}
 
 
@@ -79,26 +87,26 @@ def paused_reminder(wake):
 
 
 def limit_skipped(engine,wake,reason):
-    """Keep that a daily limit dropped a run of a recurring reminder the owner set, unless they heard of it today."""
+    """Keep that a daily limit dropped a run of a recurring reminder the owner set, until they hear of it."""
     if reason not in LIMIT_SETTINGS or not is_owner(wake) or wake.kind not in RECURRING_KINDS: return
-    s,now=engine.store,engine.clock.now()
+    s=engine.store
     row=json.loads(s.get_meta('limit_skip:'+wake.id) or '{}')
-    if row.get('told')==local_day(now,engine.policy.resolved_timezone()): return
-    s.set_meta('limit_skip:'+wake.id,json.dumps({'since':row.get('since') or now,'runs':row.get('runs',0)+1,'limit':reason}))
+    setting,what=LIMIT_SETTINGS[reason]
+    row.update(since=row.get('since') or engine.clock.now(),runs=row.get('runs',0)+1,
+               limit=f'{getattr(engine.policy,setting)} {what} ({setting})')
+    s.set_meta('limit_skip:'+wake.id,json.dumps(row))
 
 
 def limit_notice(engine,wake):
-    """The line about runs a daily limit dropped, once a day for each reminder; '' when there is none."""
+    """The line about runs a daily limit dropped, once a day for each reminder; '' when there is none to tell now."""
     s,tz=engine.store,engine.policy.resolved_timezone()
     row=json.loads(s.get_meta('limit_skip:'+wake.id) or '{}')
-    if not row.get('runs'): return ''
     today=local_day(engine.clock.now(),tz)
+    if not row.get('runs') or row.get('told')==today or wake.status!='active': return ''
     s.set_meta('limit_skip:'+wake.id,json.dumps({'told':today}))
-    if wake.status!='active': return ''
-    setting,what=LIMIT_SETTINGS[row['limit']]
     n,since=row['runs'],datetime.fromtimestamp(row['since'],zone(tz))
-    return (f"{n} run{'s' if n>1 else ''} of the owner's reminder {reminder_name(wake)} {'were' if n>1 else 'was'} skipped since {since:%a %d %b %H:%M}: "
-            f"the daily limit of {getattr(engine.policy,setting)} {what} ({setting}) was used up. Tell the owner in one short line.")
+    return (f"{n} run{'s' if n>1 else ''} of the owner's reminder {reminder_name(wake)} {'were' if n>1 else 'was'} skipped since "
+            f"{since:%a %d %b %H:%M}: the daily limit of {row['limit']} was used up. Tell the owner in one short line.")
 
 
 def owner_answer(engine,wake,answer):
@@ -133,7 +141,7 @@ def owner_answer(engine,wake,answer):
         candidate=engine.tool.feasible(replace(w,**updates))
         updates['expires_at']=candidate.expires_at
         if not s.cas_wake(w.id,'paused',expected_version=w.version,**updates): return {'error':'concurrent_change'}
-        if answer=='keep': s.set_meta('ratio_since:'+w.id,str(engine.clock.now()))
+        if answer=='keep' or owner_replied(w): begin_again(engine,w)
         s.set_meta('card:'+w.id,'')
         engine.signal()
         return {'ok':True,'cadence_s':interval,'cache':engine.cache_line(w,seconds=interval)} if answer=='slow' else {'ok':True}

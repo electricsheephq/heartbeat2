@@ -61,8 +61,30 @@ def test_a_reminder_the_owner_wants_to_go_on_gets_three_more_tries(e, added, go_
     assert runs(e, w) and e.store.get_wake(w.id).status_reason == 'governor:ignored'
 
 
+@pytest.mark.parametrize('go_on', [lambda e, w: pulse(e, 'resume ' + w.id),
+                                   lambda e, w: by_agent(e, w, owner_asked=True)], ids=['resume', 'asked in chat'])
+def test_a_daily_reminder_goes_on_however_often_the_owner_says_so(e, added, go_on):
+    e.policy = replace(e.policy, max_lifetime_days=90); w = added(DAILY)
+    e.store.cas_wake(w.id, 'active', expires_at=e.clock.now() + 90 * 86400)
+    for _ in range(6):  # 18 runs without a reply: the rule about useful runs must not take over
+        ignored(e, w); go_on(e, w); assert runs(e, w) and runs(e, w)
+
+
+@pytest.mark.parametrize('go_on', ['keep', 'resume', 'slow'])
+def test_older_messages_do_not_pause_it_again(e, added, go_on):
+    """Several messages lie in the reply window when it pauses. The owner's word answers those too."""
+    e.policy = replace(e.policy, max_messages_per_day=6); w = added('every 1h Stretch.')
+    while e.store.get_wake(w.id).status == 'active':
+        e.clock.advance(600); before = len(e.ctx.calls); e.tick()
+        if len(e.ctx.calls) > before: start(e); respond(e, outcome='progress', notify=True, summary='Stretch!'); close(e)
+    pulse(e, f'{go_on} {w.id}'); e.policy = replace(e.policy, max_messages_per_day=0)
+    for _ in range(40): e.clock.advance(600); e.tick()
+    got = e.store.get_wake(w.id); assert (got.status, got.ignored_streak) == ('active', 0)
+
+
 def test_the_agent_alone_does_not_count_as_a_reply(e, added):
     w = added(DAILY); ignored(e, w); by_agent(e, w)
+    assert not e.store.get_meta('ratio_since:' + w.id)
     assert runs(e, w) and e.store.get_wake(w.id).status_reason == 'governor:ignored'
 
 
@@ -86,6 +108,21 @@ def test_it_waits_for_a_turn_of_the_owners_in_which_it_may_speak(e, added):
     e.injection_allowed = lambda: True; assert w.id in hears(e, 'two')
 
 
+def test_a_turn_the_owner_did_not_start_gets_neither_line(e, added):
+    """Their reaction marks the chat, or their message waits in the queue, while a turn of the agent's runs first."""
+    w = added(DAILY); ignored(e, w)
+    e.policy = replace(e.policy, max_messages_per_day=0); other = added('every 1h Drink water.'); assert not runs(e, other)
+    before = e.store.get_meta('limit_skip:' + other.id)
+    told = hears(e, 'goal', '[Continuing toward your standing goal]\nGoal: tidy the notes')
+    assert w.id not in told and other.id not in told
+    e.intake.pre_llm_call(session_id='sid', turn_id='last', user_message='hello', platform='telegram')
+    e.store.set_meta('card:' + w.id, 'ignored'); e.store.set_meta('limit_skip:' + other.id, before)
+    e.intake.gateway_platform_event(platform='telegram', event_type='reaction', payload={'chat_id': 'unit', 'emoji': 'ok'})
+    told = str(e.intake.pre_llm_call(session_id='sid', turn_id='auto', user_message='go on', platform='telegram'))
+    assert w.id not in told and other.id not in told
+    told = hears(e, 'owner'); assert w.id in told and other.id in told
+
+
 def test_other_wakes_and_other_pauses_keep_their_card(e, added):
     w = arm(e, 'every'); governor.pause(e, w, 'ignored')
     news, = [w for w in [added('every 15m Check for news.')] + e.store.list_wakes(KEY) if w.note == 'Check for news.'][:1]
@@ -104,10 +141,24 @@ def test_a_run_a_daily_limit_dropped_is_named_once_that_day(e, added, limit, wor
     told, = [line for line in hears(e).splitlines() if w.id in line]
     assert told.startswith(f'2 runs of the owner\'s reminder "Drink water." ({w.id}) were skipped since Sun 12 Oct 16:00: ')
     assert f'the daily limit of {words} ({limit}) was used up' in told
-    assert not at(2) and w.id not in hears(e, 'again')  # the same day
+    assert not at(2) and w.id not in hears(e, 'again')  # Told today: this one waits for tomorrow, it isn't lost.
     assert not at(2) and at(2)  # The new day has one run at midnight; the next is at 14:00.
-    assert not any([at(2) for _ in range(7)])
-    assert f'1 run of the owner\'s reminder "Drink water." ({w.id}) was skipped since Mon 13 Oct 14:00' in hears(e, 'tomorrow')
+    assert f'2 runs of the owner\'s reminder "Drink water." ({w.id}) were skipped since Sun 12 Oct 20:00' in hears(e, 'tomorrow')
+
+
+def test_a_limit_used_up_every_evening_is_named_every_morning(e, added):
+    e.policy = replace(e.policy, max_messages_per_day=0); w = added('every 1d at 20:30 Take the tablet.')
+    e.clock.advance(20 * 3600)
+    for day in range(5):
+        e.tick(); assert ('1 run of the owner' in hears(e, f'morning{day}')) is True
+        for _ in range(24): e.clock.advance(3600); e.tick()
+
+
+def test_the_line_waits_while_heartbeat_may_not_speak_and_names_the_limit_of_that_time(e, added):
+    e.policy = replace(e.policy, max_messages_per_day=0); w = added(DAILY); assert not runs(e, w)
+    e.policy = replace(e.policy, max_messages_per_day=20)
+    e.injection_allowed = lambda: False; assert w.id not in hears(e, 'one')
+    e.injection_allowed = lambda: True; assert 'the daily limit of 0 messages (max_messages_per_day)' in hears(e, 'two')
 
 
 def test_only_the_owners_own_recurring_reminders_are_named(e, added):

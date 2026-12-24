@@ -957,6 +957,7 @@ def _transition(engine,session,wake,action,seconds):
     else: changes={'status':'paused','status_reason':'watch_requested' if action=='watch' else 'command'}
     if not engine.store.cas_wake(wake.id,wake.status,expected_version=wake.version,**changes):
         raise ValueError('concurrent item change')
+    if action=='resume' and governor.owner_replied(wake): governor.begin_again(engine,wake)
     pause_start = engine.clock.now() if action == 'pause' and seconds else None
     pause_until = pause_start + seconds if pause_start is not None else None
     engine.store.set_meta('resume_after:'+wake.id,str(pause_until) if pause_until is not None else '')
