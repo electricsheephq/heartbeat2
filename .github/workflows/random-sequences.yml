@@ -1,0 +1,77 @@
+name: Random sequences
+on:
+  push:
+    branches: [run/random-080]
+  workflow_dispatch:
+    inputs:
+      reminders:
+        description: Reminders to run, over all jobs
+        default: '100000'
+      shards:
+        description: Jobs to split them over (1-20)
+        default: '20'
+      seed:
+        description: First seed; the same number replays the same sequences
+        default: '0'
+permissions:
+  contents: read
+concurrency:
+  group: random-sequences-${{ github.ref }}-${{ inputs.seed }}
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      each: ${{ steps.plan.outputs.each }}
+      seed: ${{ steps.plan.outputs.seed }}
+    steps:
+      - id: plan
+        env:
+          REMINDERS: ${{ inputs.reminders || '1000000' }}
+          SHARDS: ${{ inputs.shards || '20' }}
+          SEED: ${{ inputs.seed || '9000000000' }}
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'PY'
+          import json, os
+          shards, reminders, seed = max(1, min(20, int(os.environ['SHARDS']))), int(os.environ['REMINDERS']), int(os.environ['SEED'])
+          print('shards=' + json.dumps(list(range(shards))))
+          print(f'each={-(-reminders // shards)}')
+          print(f'seed={seed}')
+          PY
+  play:
+    name: Sequences (${{ matrix.shard }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: pip install pyyaml croniter psutil
+      - name: Play
+        env:
+          EACH: ${{ needs.plan.outputs.each }}
+          SEED: ${{ needs.plan.outputs.seed }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # Every other job makes about half of the reminders the agent's own promises, with tight limits.
+          MODE=""; [ $((SHARD % 2)) = 0 ] && MODE="--promises"
+          python -m bench.sequences.run $MODE --reminders "$EACH" --seed "$((SEED + SHARD * 10000000))" \
+            --jobs "$(nproc)" --minutes 75 --tmp /dev/shm --out results | tee summary.txt
+          { echo '```json'; cat summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        shell: bash -eo pipefail {0}
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: random-sequences-${{ matrix.shard }}
+          path: results
+          retention-days: 14
