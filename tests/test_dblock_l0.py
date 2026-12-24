@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 import logging
+import os
 import re
 import sqlite3
 from threading import Event
@@ -17,7 +18,7 @@ def write_log(message, kind):
     # Each part is <qualname>:<line>; '>' inside a qualname (<locals>, <lambda>) never follows a digit.
     # A slow write then sums its Hermes time and names at most the three largest parts.
     hermes = r' hermes=\d+\.\d{3}s(?: [a-z_]+=\d+\.\d{3}s){0,3}' if kind == 'slow write' else ''
-    match = re.fullmatch(rf'heartbeat2 {kind} (\S+) (\d+\.\d{{3}})s{hermes}', message)
+    match = re.fullmatch(rf'heartbeat2 {kind} (\S+) (\d+\.\d{{3}})s{hermes} \((?:gateway|app) pid=\d+\)', message)
     assert match, message
     parts = re.split(r'(?<=\d)>', match.group(1))
     assert 1 <= len(parts) <= 3, parts
@@ -112,7 +113,7 @@ def test_busy_first_tick_transaction_logs_info_and_retries(engine, caplog):
             writer.execute('BEGIN IMMEDIATE')
             engine.tick()
             assert store.get_meta('last_tick_at') == previous
-    assert caplog.record_tuples == [('heartbeat2', logging.INFO, 'heartbeat2 tick deferred: database busy')]
+    assert caplog.record_tuples == [('heartbeat2', logging.INFO, f'heartbeat2 tick deferred: database busy (gateway pid={os.getpid()})')]
     assert caplog.records[0].exc_info is None
 
     engine.tick()
@@ -232,7 +233,7 @@ def test_busy_inside_first_tick_transaction_logs_info(engine, monkeypatch, caplo
     with caplog.at_level(logging.INFO, logger='heartbeat2'):
         engine.tick()
 
-    assert caplog.record_tuples == [('heartbeat2', logging.INFO, 'heartbeat2 tick deferred: database busy')]
+    assert caplog.record_tuples == [('heartbeat2', logging.INFO, f'heartbeat2 tick deferred: database busy (gateway pid={os.getpid()})')]
     assert caplog.records[0].exc_info is None
     assert store.get_meta('last_tick_at') == previous
 
@@ -257,6 +258,7 @@ def test_backend_non_holder_busy_logs_info(engine, monkeypatch, caplog):
     monkeypatch.setattr(engine, 'eligible', lambda: True)
     monkeypatch.setattr(engine, 'acquire', lambda: False)
     monkeypatch.setattr(engine, 'acks', lambda own_only=False: acks.append(own_only))
+    monkeypatch.setattr(store, 'has_app_chats', lambda: True)
 
     engine.tick()
     assert acks == [True]  # The non-holder's only transaction is reached.
@@ -267,7 +269,7 @@ def test_backend_non_holder_busy_logs_info(engine, monkeypatch, caplog):
             writer.execute('BEGIN IMMEDIATE')
             engine.tick()
     assert acks == [True]
-    assert caplog.record_tuples == [('heartbeat2', logging.INFO, 'heartbeat2 tick deferred: database busy')]
+    assert caplog.record_tuples == [('heartbeat2', logging.INFO, f'heartbeat2 tick deferred: database busy (app pid={os.getpid()})')]
     assert caplog.records[0].exc_info is None
 
 
@@ -478,7 +480,7 @@ def test_busy_outside_first_tick_transaction_still_warns(engine, monkeypatch, ca
 def hermes_breakdown(caplog):
     lines = [message for name, level, message in caplog.record_tuples
              if name == 'heartbeat2' and level == logging.INFO and message.startswith('heartbeat2 slow write ')]
-    return [message.split(' hermes=', 1)[1] for message in lines]
+    return [message.split(' hermes=', 1)[1].rsplit(' (', 1)[0] for message in lines]
 
 
 def test_slow_write_sums_hermes_time_below_the_threshold(engine, write_clock, caplog, monkeypatch):
