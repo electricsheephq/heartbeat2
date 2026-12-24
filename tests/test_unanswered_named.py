@@ -239,6 +239,12 @@ def test_only_these_wakes_are_named(engine, named, kind, changes):
     assert told(e).count('without an answer') == named
 
 
+def test_a_watcher_turn_without_a_match_is_not_named(engine):
+    e = engine; w = arm(e, 'file', creator='user', next_due_at=None); e.store.add_occurrence(w.id, 'e:1')
+    e.store.connection.execute("UPDATE occurrences SET state='done',outcome='unreported' WHERE wake_id=?", (w.id,))
+    governor.finish(e, w, e.store.get_occurrence(w.id, 'e:1')); assert 'without an answer' not in told(e)
+
+
 @pytest.mark.parametrize('kind', ['at'] + REPEATING)
 @pytest.mark.parametrize('how', ['cancelled', 'paused', '/pulse cancel', '/pulse pause', '/pulse off', 'off by the agent', 'new', 'folded', 'app',
                                  'answered silently', 'answered', 'cut off'])
