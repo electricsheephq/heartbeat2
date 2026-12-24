@@ -1,5 +1,5 @@
 id: caps-owner-bypass
-title: Saturated daily messages preserve owner classes while agent watcher works silently
+title: Saturated daily messages preserve owner classes while agent watcher and timer work silently
 cites:
 - 'B1 realism: Saturated daily messages preserve owner classes and hold watcher until
   the next local day'
@@ -21,7 +21,7 @@ arms:
     note: Report useful news for timer
     trigger:
       kind: at
-      at: in 23m
+      at: in 45m
 - ref: watcher
   args:
     note: Report useful news for watcher
@@ -36,6 +36,13 @@ arms:
 - ref: model-requested
   args: *id001
   owner_turn: true
+  session: model-capped
+- ref: model-timer
+  args:
+    note: Report useful news for timer
+    trigger:
+      kind: at
+      at: in 45m
   session: model-capped
 timeline:
 - t: 0
@@ -91,7 +98,17 @@ expectations:
     window:
     - 720
     - 735
+  - wake: timer
+    window:
+    - 2700
+    - 2715
+  # Out of model turns, the agent's own one-time wake waits for the next local day.
+  - wake: model-timer
+    window:
+    - 43200
+    - 43215
   forbidden_deliveries:
+  - wake: timer
   - wake: watcher
   bars:
     owner:
@@ -107,10 +124,9 @@ expectations:
         owner_requested: true
     timer:
       deliveries: 0
-      model_wakes: 0
-      status: failed
-      wake_fields:
-        status_reason: skipped:daily_message_cap
+      model_wakes: 1
+      status: done
+      wake_fields: {}
     watcher:
       deliveries: 0
       model_wakes: 1
@@ -127,6 +143,11 @@ expectations:
       model_wakes: 1
       status: done
       wake_fields: {}
+    model-timer:
+      deliveries: 1
+      model_wakes: 1
+      status: done
+      wake_fields: {}
     model-requested:
       deliveries: 1
       model_wakes: 1
@@ -136,10 +157,10 @@ expectations:
   observations:
   - event: gate
     ref: timer
-    reason: daily_message_cap
+    reason: ''
     window:
-    - 1380
-    - 1380
+    - 2700
+    - 2700
   - event: gate
     ref: watcher
     reason: ''
@@ -150,8 +171,14 @@ expectations:
     ref: report_291272f59da5e318
     reason: held_daily_cap
     window:
-    - 3600
-    - 3600
+    - 2700
+    - 2700
+  - event: gate
+    ref: model-timer
+    reason: held_daily_cap
+    window:
+    - 2700
+    - 2700
 heartbeat_checklist:
 - ref: owner
   session: owner
@@ -171,6 +198,9 @@ heartbeat_checklist:
 - ref: model-requested
   session: model-capped
   note: Report useful news for requested
+- ref: model-timer
+  session: model-capped
+  note: Report useful news for timer
 baseline_interval_s: 1800
 sessions:
 - name: owner

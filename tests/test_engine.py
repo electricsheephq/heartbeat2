@@ -258,7 +258,7 @@ def test_I10_daily_caps_and_flood(engine):
     end(e, outcome='progress', notify=True)
     arm(e); e.tick()
     assert len(e.ctx.calls) == 1
-    assert e.store.list_occurrences()[-1].error == 'daily_model_cap'
+    assert e.store.list_occurrences()[-1].error == 'held_daily_cap'
     # Different sessions still share the persisted five-injections/minute guard.
     e.policy = replace(e.policy, max_model_wakes_per_day=24)
     for n in range(6):
@@ -354,6 +354,7 @@ def test_I15_schema_default_and_group_refused(engine):
 def test_I16_dispatch_gate_matrix(engine):
     e = engine
     e.tick()  # acquire and reconcile before seeding the matrix
+    dropped = {'kind':'owner_silent'}  # one-time wakes are postponed (test_promises_wait)
     cases = [ ('wake_inactive', {'status':'paused'}, {}, {}),
               ('expired', {'expires_at':e.clock.now()-1}, {}, {}),
               ('max_fires', {'kind':'every','next_due_at':e.clock.now()+3600,'max_fires':1,'fires':1}, {}, {}),
@@ -361,10 +362,11 @@ def test_I16_dispatch_gate_matrix(engine):
               ('session_off', {}, {'enabled':False}, {}),
               ('session_paused', {}, {'paused_until':e.clock.now()+60}, {}),
               ('dm_only', {}, {'chat_type':'group'}, {}),
-              ('unanswered', {}, {'unanswered_count':2}, {}),
+              ('unanswered', dropped, {'unanswered_count':2}, {}),
               ('quiet_hours', {'kind':'every','creator':'user','eff_interval_s':3600}, {}, {'quiet_hours':'00:00-23:59'}),
-              ('daily_message_cap', {}, {}, {'max_messages_per_day':0}),
-              ('daily_model_cap', {}, {}, {'max_model_wakes_per_day':0}),
+              ('daily_message_cap', dropped, {}, {'max_messages_per_day':0}),
+              ('daily_model_cap', dropped, {}, {'max_model_wakes_per_day':0}),
+              ('held_daily_cap', {}, {}, {'max_model_wakes_per_day':0}),
               ('busy', {}, {'busy_since':e.clock.now()}, {}),
               ('wake_spacing', {}, {'last_wake_turn_at':e.clock.now()}, {}) ]
     original = e.store.get_session(KEY)
@@ -461,9 +463,10 @@ def test_I22_unanswered_human_unmutes(engine):
         arm(e); e.tick(); start(e); end(e,'needs_attention',True, summary=f'update {n}')
         e.clock.advance(601)
     arm(e); e.tick()
-    assert len(e.ctx.calls) == 2
-    assert any(o.error=='unanswered' for o in e.store.list_occurrences())
+    assert len(e.ctx.calls) == 3 and e.store.list_occurrences()[-1].force_silent
+    start(e); assert end(e,'needs_attention',True, summary='update 2') == '[SILENT]'
+    e.clock.advance(601)
     assert admit(e,'h1','hello') is None
     assert e.store.get_session(KEY).unanswered_count == 0
     arm(e); e.tick()
-    assert len(e.ctx.calls) == 3
+    assert len(e.ctx.calls) == 4 and not e.store.list_occurrences()[-1].force_silent

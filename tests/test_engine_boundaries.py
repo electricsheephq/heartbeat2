@@ -33,7 +33,7 @@ def test_interrupted_model_turn_consumes_daily_cap(engine):
     e.clock.advance(601)
     w=arm(e);e.tick()
     assert len(e.ctx.calls)==1
-    assert e.store.list_occurrences(w.id)[0].error=='daily_model_cap'
+    assert e.store.list_occurrences(w.id)[0].error=='held_daily_cap'
     assert e.store.get_wake(e.store.list_occurrences()[0].wake_id).tokens_in==100
 
 

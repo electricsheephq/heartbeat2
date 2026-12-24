@@ -18,6 +18,7 @@ import sqlite3
 import sys
 import threading
 import time
+from types import SimpleNamespace
 from typing import Any
 
 from .clock import Clock
@@ -250,6 +251,35 @@ POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_
 def prompt_digest(text, attempt):
     """Identifies the exact prompt a gateway wake injected, without storing it. Hermes trims the ends of a message."""
     return f'{attempt}:' + hashlib.sha256(text.strip().encode(errors='surrogatepass')).hexdigest()
+
+
+def is_held_report(o):
+    """An answer for the owner that a limit held back, and that no turn has passed on yet."""
+    return (o.held_reason.startswith('message_held:') and o.notify and not o.delivered and bool(o.summary.strip())
+            and o.outcome in HELD_REPORT_OUTCOMES)
+
+
+def read_wake_status(path, ids, *, timeout=.5):
+    """Rows for Runtime.wake_status, one per wake and open occurrence. A connection of its own that can only read: a write
+    under way doesn't hold it up, and a locked database raises after `timeout` seconds."""
+    connection = sqlite3.connect(Path(path).resolve().as_uri() + '?mode=ro', uri=True, timeout=timeout)
+    try:
+        connection.row_factory = sqlite3.Row
+        held = sorted(HELD_REPORT_OUTCOMES)
+        return connection.execute(
+            f"""SELECT w.*, s.enabled, s.paused_until, o.state, o.error, o.dedupe_key,
+            EXISTS (SELECT 1 FROM meta host WHERE host.key='host:' || w.session_key AND host.value='backend') AS backend,
+            EXISTS (SELECT 1 FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' AND d.held_reason LIKE 'message_held:%' AND d.notify=1
+                    AND d.delivered=0 AND d.outcome IN ({','.join('?' for _ in held)}) AND trim(d.summary, ?)<>'') AS untold,
+            (SELECT d.outcome FROM occurrences d WHERE d.wake_id=w.id AND d.state='done' ORDER BY d.rowid DESC LIMIT 1) AS last_outcome,
+            (SELECT CASE WHEN d.state='superseded' AND w.kind='at' AND w.status='paused' THEN d.dedupe_key END
+             FROM occurrences d WHERE d.wake_id=w.id ORDER BY d.rowid DESC LIMIT 1) AS paused_key,
+            (SELECT d.error FROM occurrences d WHERE d.wake_id=w.id ORDER BY d.rowid DESC LIMIT 1) AS last_error
+            FROM wakes w LEFT JOIN sessions s ON s.session_key=w.session_key
+            LEFT JOIN occurrences o ON o.wake_id=w.id AND o.state IN ('pending','claimed','started')
+            WHERE w.id IN ({','.join('?' for _ in ids)}) ORDER BY o.rowid""", [*held, _WHITESPACE, *ids]).fetchall()
+    finally:
+        connection.close()
 
 
 class Store:
@@ -504,9 +534,7 @@ class Store:
 
     def held_reports(self, session_key: str) -> list[Occurrence]:
         return sorted((o for o in self.list_occurrences(session_key=session_key, state='done')
-                       if o.held_reason.startswith('message_held:') and o.notify and not o.delivered
-                       and o.summary.strip() and o.outcome in HELD_REPORT_OUTCOMES
-                       and o.ended_at is not None), key=lambda o: o.ended_at)
+                       if is_held_report(o) and o.ended_at is not None), key=lambda o: o.ended_at)
 
     def owner_budget(self, wake_id: str) -> int | None:
         """The role budget the owner set with /pulse budget: the agent may go under it, never over it unasked."""
@@ -553,17 +581,28 @@ class Store:
             return [_record(Wake, row) for row in self.connection.execute(
                 "SELECT * FROM wakes WHERE " + " AND ".join(clauses) + " ORDER BY created_at,id", values)]
 
-    def active_wake_counts(self, session_key, exclude_id=None):
-        """Count slots across the profile while keeping wake records private to their host."""
+    def owner_wakes(self, session_key):
+        """The active wakes of this chat that the owner made or asked for."""
+        from .policy import goes_first
+        with self._lock:
+            rows = self.connection.execute(f"SELECT * FROM wakes WHERE session_key=? AND status='active' AND (creator='user' OR owner_requested=1) "
+                                           f"AND {self._host_filter('wakes.session_key')}", (session_key,)).fetchall()
+        return [w for w in (_record(Wake, row) for row in rows) if goes_first(w)]
+
+    def active_wake_counts(self, session_key, exclude_id=None, *, for_owner=False):
+        """Count slots across the profile while keeping wake records private to their host. `for_owner`: what the owner adds
+        doesn't have to fit beside the agent's one-time wakes that are due and wait for room."""
+        from .policy import is_promise
         local, total = 0, 0
         with self._lock:
-            for key, trigger in self.connection.execute(
-                    "SELECT session_key,trigger_json FROM wakes WHERE status IN ('active','proposed') AND id IS NOT ?",
-                    (exclude_id,)):
-                trigger = json.loads(trigger)
+            for row in self.connection.execute(
+                    """SELECT w.*, EXISTS (SELECT 1 FROM occurrences o WHERE o.wake_id=w.id AND o.state='pending') AS waits
+                    FROM wakes w WHERE status IN ('active','proposed') AND id IS NOT ?""", (exclude_id,)):
+                trigger = json.loads(row['trigger_json'])
                 if isinstance(trigger, dict) and trigger.get('builtin'): continue
+                if for_owner and row['waits'] and is_promise(_record(Wake, row)): continue
                 total += 1
-                local += key == session_key
+                local += row['session_key'] == session_key
         return local, total
 
     def cas_wake(self, wake_id: str, expected_status: str, *, expected_version: int | None = None,
@@ -674,18 +713,17 @@ class Store:
         day = local_day(self.clock.now(), timezone)
         # Keep-warm pings are silent cache reads, not wake turns or messages (#163).
         from .policy import is_keep_warm
-        pings = set()
-        for w in self.list_wakes(key):
-            if is_keep_warm(w):
-                pings.add(w.id)
-                continue
-            row = self.get_ledger(day, w.id) or {}
-            for k in totals: totals[k] += row.get(k, 0)
-        for o in self.list_occurrences(session_key=key):
-            if o.wake_id in pings: continue
-            if o.state in {'claimed', 'started'}:
-                if o.state == 'claimed': totals['model_turns'] += 1
-                if not o.force_silent: totals['delivered'] += 1
+        mine = f"w.session_key=? AND {self._host_filter('w.session_key')}"
+        with self._lock:
+            # Every waiting wake asks at every tick: today's ledger and the running turns, never the chat's history.
+            rows = self.connection.execute(
+                f"""SELECT w.trigger_json, l.model_turns, l.delivered FROM ledger l JOIN wakes w ON w.id=l.wake_id WHERE l.day=? AND {mine}
+                UNION ALL SELECT w.trigger_json, o.state='claimed', NOT o.force_silent FROM occurrences o JOIN wakes w ON w.id=o.wake_id
+                WHERE o.state IN ('claimed','started') AND {mine}""", (day, key, key)).fetchall()
+        for trigger, turns, delivered in rows:
+            if is_keep_warm(SimpleNamespace(trigger_json=json.loads(trigger))): continue
+            totals['model_turns'] += turns
+            totals['delivered'] += delivered
         # A send that crosses midnight is charged on completion, so reserve its slot on the current day too.
         if self.notice_reserved(key):
             totals['delivered'] += 1
@@ -696,6 +734,24 @@ class Store:
                 if posts.get('day') == day:
                     totals['delivered'] += posts['count']
         return totals
+
+    def promise_turns_today(self, key, timezone):
+        """The turns that the agent's own one-time wakes had in this chat today."""
+        from .policy import is_promise
+        with self._lock:
+            rows = self.connection.execute(f"SELECT w.*, l.model_turns AS turns FROM ledger l JOIN wakes w ON w.id=l.wake_id WHERE l.day=? AND w.session_key=? "
+                                           f"AND {self._host_filter('w.session_key')}", (local_day(self.clock.now(), timezone), key)).fetchall()
+        return sum(row['turns'] for row in rows if is_promise(_record(Wake, row)))
+
+    def silent_promise_turns_today(self, key, timezone):
+        """Those of them that ran silently, because the owner couldn't be told at that moment."""
+        from .policy import is_promise
+        now = self.clock.now(); day = local_day(now, timezone)
+        with self._lock:
+            rows = self.connection.execute("SELECT w.*, o.started_at AS began FROM occurrences o JOIN wakes w ON w.id=o.wake_id WHERE w.session_key=? AND o.started_at>? "
+                                           f"AND (o.held_reason LIKE 'message_held:%' OR o.held_reason LIKE 'reported:%') AND {self._host_filter('w.session_key')} "
+                                           "AND NOT EXISTS (SELECT 1 FROM meta r WHERE r.key='model_refunded:'||o.wake_id||'/'||o.dedupe_key AND r.value='1')", (key, now - 90000)).fetchall()
+        return sum(local_day(row['began'], timezone) == day and is_promise(_record(Wake, row)) for row in rows)
 
     def add_fallback_message(self, key, timezone):
         """Charge one item to the destination on its first acknowledged part."""
@@ -1306,7 +1362,7 @@ class Store:
             self.connection.execute("DELETE FROM meta WHERE key=?", (name,))
         prefixes = ('human_context:', 'switched_notice:', 'notice:', 'stop_hint_chat:', 'quiet:',
                     'own_time_off:', 'own_time_on:', 'stall_notice:', 'stall_pending:', 'stall_shown:', 'pending_human:key:',
-                    'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
+                    'silent_turn:', 'notify_episode:', 'keep_warm_cold:', 'backend:notice_in_flight:', 'private_chat:')
         self.connection.executemany("DELETE FROM meta WHERE key=?", ((prefix+key,) for prefix in prefixes))
         nonhuman = 'nonhuman:'+key+':'
         self.connection.execute("""DELETE FROM meta WHERE key>=? AND key<? AND NOT EXISTS (

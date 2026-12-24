@@ -180,6 +180,7 @@ when the provider bills them), per-role turn budgets, busy checks, estop
 and the idle governor bound the engine's work and spend. Quiet hours, the daily message cap and
 the unanswered mute bound what reaches the owner: during them the agent's own
 recurring work and roles still run, silently, and their messages are not delivered.
+Its own one-time wakes do the same, except that quiet hours make them wait.
 A watcher the agent arms because the owner asked for it in their own message is not
 held by the unanswered mute; quiet hours and the daily message cap still hold it.
 A gate runs no turn of its own. Its linked role keeps the usual caps, and gate messages are untrusted input.

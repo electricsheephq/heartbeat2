@@ -109,7 +109,7 @@ def _activation(engine, session, wake):
             raise ValueError(APP_BACKEND_REFUSAL)
         if is_keep_warm(wake) or wake.trigger_json.get('own_time'):
             raise ValueError('backend_schedule_only\n'+BACKEND_SCHEDULE_ONLY)
-    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id)
+    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id, for_owner=True)
     gate = engine.policy.creation_gate(session_key=session.session_key, platform=session.platform,
         chat_type=session.chat_type, allow_gateway_injection=engine.injection_allowed(),
         creator='user', kind=wake.kind,
@@ -481,7 +481,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
         'in_flight':'another wake is running','provider_unavailable':'provider unavailable','dm_only':'DMs only',
         'plugin_off':'HeartBeat 2.0 is off in settings','paused_all':'HeartBeat 2.0 is paused',
         'not_before':'waiting to retry a failed delivery' if retry else 'waiting out an earlier hold',
-        'app_closed':'the app window is closed',
+        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_asleep':'chat asleep until you write',
         AWAITING_OWNER:AWAITING_OWNER_TEXT,
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
@@ -736,13 +736,15 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                             target[name]=target.get(name,0)+value
                 active = [w for w in engine.store.list_wakes(key) if w.status in {'active','proposed','paused'}]
                 role_today = {w.id: _role_today(engine,w) for w in active if w.role}  # read once: header and rows agree
+                silent = min(engine.store.silent_promise_turns_today(key,engine.policy.resolved_timezone()),daily['model_turns'])
+                silent = f' ({silent} silent follow-up{"s" if silent!=1 else ""})' if silent else ''
                 next_due = min((x for w in active if w.status=='active' and not is_keep_warm(w) and not _resting(engine,w,role_today.get(w.id)) and not _sleeping(engine,w)
                                 for x in (w.next_due_at,w.deadline_at) if x is not None),default=None)
                 lines = [f'HeartBeat 2.0: {"on" if session.enabled and engine.policy.enabled else "off"} · poller {status["state"]}'
                          + (f' ({status["reason"]})' if status.get('reason') else ''),
                          f'allow_gateway_injection: {str(engine.injection_allowed()).lower()}',
                          f'Local time: {_time(engine,engine.clock.now())} · zone {zone_name} ({zone_source}) · quiet: {quiet_label}',
-                         f'Today: fires {counts.get("fires",0)} · checks {counts.get("checks",0)} · model wakes {daily["model_turns"]}/{engine.policy.max_model_wakes_per_day} · messages {messages_count(daily["delivered"],engine.store.messages_in_flight(key),engine.policy.max_messages_per_day)} · engaged {counts.get("engaged",0)} · {cache.display(counts)}',
+                         f'Today: fires {counts.get("fires",0)} · checks {counts.get("checks",0)} · model wakes {daily["model_turns"]}/{engine.policy.max_model_wakes_per_day}{silent} · messages {messages_count(daily["delivered"],engine.store.messages_in_flight(key),engine.policy.max_messages_per_day)} · engaged {counts.get("engaged",0)} · {cache.display(counts)}',
                          f'Active items: {sum(w.status=="active" for w in active)} · next due: {_time(engine,next_due)}',
                          # What the create limits count: active and proposed items, not the check-in, own time or keep-warm (#171).
                          f'Limits: {used} of {engine.policy.max_active} items in this chat, {profile_used} of {engine.policy.max_active_profile} in this profile '

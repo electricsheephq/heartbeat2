@@ -722,7 +722,7 @@ class Intake:
         e,s=self.engine,self.engine.store
         if w.kind!='at' or w.status!='failed' or w.status_reason!='interrupted:owner_interrupted' or not self._moves(replace(w,status='active')): return
         o=s.list_occurrences(w.id)[-1]
-        if o.error!='owner_interrupted' or o.ended_at is None or o.started_at is None: return
+        if o.error!='owner_interrupted' or o.ended_at is None or o.started_at is None or e._silent_promise(w,o): return  # that one is named already
         if self.owner_stops.get(w.session_key,0)>=o.started_at: return  # they did, with /stop
         said=self.new_stops.get(w.session_key,0)  # Hermes says so right after it stops the turn, if it says so at all.
         if said-o.ended_at>5 if said>=o.ended_at else e.clock.now()-o.ended_at>NEW_STOP_S: return
@@ -740,11 +740,13 @@ class Intake:
             self._move(w,session_id,'session_switched')
             return False
         if w.status not in {'active','paused','proposed'}: return False
+        w=e.keep_result(w,'session_switched')
+        self._fence(w.id)
+        if w.status=='done': return False
         if not s.cas_wake(w.id,w.status,expected_version=w.version,status='orphaned',status_reason='session_switched'): return False
         # What a resume brings back, and since when (tool.orphan_record); later writes move updated_at.
         s.set_meta('orphaned_from:'+w.id,json.dumps({'status':w.status,'at':e.clock.now()}))
         e.cancel_occurrences(w.id,'session_switched')
-        self._fence(w.id)
         count=int(s.get_meta('switched_notice:'+w.session_key) or 0)+1
         s.set_meta('switched_notice:'+w.session_key,str(count))
         return True
@@ -1074,6 +1076,7 @@ class Intake:
                     return None if owner_folded else {'context':VOID_TURN}  # The owner's own words come first.
                 if o.state=='claimed' and s.start(wid,dedupe,attempt=attempt):
                     e.note_provider_attempt(w)
+                    e.note_silent_turn(w,o,s.get_session(key),now)
                     # A backend transport can accept without ever starting a wake turn.
                     if s.backend and not is_keep_warm(w):
                         from .notifier import end_episode
@@ -1572,11 +1575,13 @@ class Intake:
             if delivered and not s.backend: self.reply_ended[key]=(o.id,e.clock.now())
             if w.trigger_json.get('own_time') and private_chat(s, session):
                 s.bridge_count_untouched(vars(f).setdefault('bridge_touches', set()))
-            from .policy import is_watcher, holds_messages
-            from .store import HELD_REPORT_OUTCOMES
-            if (is_watcher(w) and holds_messages(w) and o.held_reason.startswith('message_held:')
-                    and o.notify and not delivered and o.summary.strip() and o.outcome in HELD_REPORT_OUTCOMES):
-                e.arm_report_back(key)
+            from .policy import is_watcher, is_promise, holds_messages
+            from .store import is_held_report
+            # The agent's own one-time wake is reported the same way after the message limit; under the mute, and after a turn
+            # the owner joined, its result waits for their next message.
+            reported=is_watcher(w) and holds_messages(w) or (is_promise(w) and w.status!='cancelled' and not f.owner_replied
+                and not e.policy.unanswered_gate(w,s.get_session(key).unanswered_count))
+            if reported and not delivered and is_held_report(o): e.arm_report_back(key)
             shown=s.get_meta('report_shown:'+o.id)
             settled=False
             if shown:
@@ -1684,6 +1689,9 @@ class Intake:
                     self._move(w,new_session_id,'session_reset',old=old)
                     keys.setdefault(w.session_key,False)
                 elif w.armed_session_id==old and w.status in {'active','paused','proposed'}:
+                    w=e.keep_result(w,'session_reset')
+                    keys.setdefault(w.session_key,False)
+                    if w.status=='done': continue
                     if s.cas_wake(w.id,w.status,status='orphaned',status_reason='session_reset'):
                         s.set_meta('orphaned_from:'+w.id,json.dumps({'status':w.status,'at':e.clock.now()}))
                     e.cancel_occurrences(w.id,'session_reset')

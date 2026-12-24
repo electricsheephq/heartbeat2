@@ -98,11 +98,10 @@ def test_unanswered_holds_agent_recurring_and_watcher_messages(engine):
     assert_held_turn(e, watcher, 'unanswered', "the owner hasn't replied yet")
     e.policy = replace(e.policy, owner_silent_checkin=True)
     session(e, last_human_at=e.clock.now() - e.policy.checkin_after_hours * 3600 - 1)
-    for kind, changes in [('at', {}), ('owner_silent', {'trigger_json': {'builtin': True}})]:
-        excluded = arm(e, kind, **changes)
-        e.dispatch(pending(e, excluded))
-        o, = e.store.list_occurrences(excluded.id)
-        assert o.state == 'skipped' and o.error == 'unanswered'
+    excluded = arm(e, 'owner_silent', trigger_json={'builtin': True})
+    e.dispatch(pending(e, excluded))
+    o, = e.store.list_occurrences(excluded.id)
+    assert o.state == 'skipped' and o.error == 'unanswered'
 
 
 def test_quiet_hours_hold_messages_but_owner_at_still_waits(engine):

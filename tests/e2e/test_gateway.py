@@ -383,13 +383,17 @@ def test_owner_reply_clears_mute(make_rig):
         rig.settled(w["id"])
     assert rig.session()["unanswered_count"] == 2
     assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 2
-    third = rig.settled(wakes[2]["id"], ("skipped",))
-    assert third["error"] == "unanswered" and len(rig.director.wake_starts) == 2
+    # The third is postponed, not dropped: it runs silently, and the owner's next turn has its result.
+    third = rig.settled(wakes[2]["id"])
+    assert third["held_reason"] == "message_held:unanswered" and third["delivered"] == 0, third
+    assert len(rig.director.wake_starts) == 3 and rig.session()["unanswered_count"] == 2
+    assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 2
     rig.owner("I am back [in:returned]", "reply to returned")
     assert rig.session()["unanswered_count"] == 0
+    assert rig.occurrence(wakes[2]["id"])["held_reason"] == "reported:unanswered"
     fourth = rig.agent_arm("after-reply", {"kind": "at", "at": "in 5s"})
     row = rig.settled(fourth)
-    assert row["delivered"] == 1 and len(rig.director.wake_starts) == 3
+    assert row["delivered"] == 1 and len(rig.director.wake_starts) == 4
     assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 3
     rig.assert_tools_ok()
 
