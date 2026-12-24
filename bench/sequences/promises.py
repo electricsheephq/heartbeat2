@@ -20,6 +20,7 @@ from .oracle import Broken, SAYS_HELD
 MUTE = 2  # max_unanswered, by default
 GONE = ('expired while it waited', 'and was missed')  # how the owner's next turn hears of one that will not run
 CUT = ('cut off a one-time wake', "couldn't run while the model provider was unavailable")  # and of one whose silent turn ended before its answer
+UNNAMED = 'A wake was not acknowledged after three attempts.'  # of one whose turn Hermes never began, but not which
 HELD = 'Messages are held right now'  # what HeartBeat tells a turn that can't speak
 LEFT_OUT = ('lock', 'jump', 'second', 'estop')  # Trouble with the machine itself: the owner's reminders are tried with it.
 WAITS = ('held: waiting for daily capacity', 'held: chat asleep until you write', 'quiet hours', 'wake spacing', 'busy', 'in flight', 'provider unavailable',
@@ -58,6 +59,7 @@ class Promise:
     parked: bool = False   # paused, or the chat was off, at some time
     told: int = 0          # how often the owner's turn heard that it expired or was missed
     cut: int = 0           # and that its silent turn was cut off
+    unnamed: int = 0       # and that some wake never began, after its time had come
 
 
 def with_promises(plan):
@@ -130,6 +132,7 @@ class Promises:
                 if p.chat is not turn.chat: continue
                 p.told += sum(p.wid in line and any(gone in line for gone in GONE) for line in told.splitlines())
                 p.cut += sum(p.wid in line and any(cut in line for cut in CUT) for line in told.splitlines())
+                p.unnamed += self.world.now >= p.at and UNNAMED in told
         if turn.promise and turn.stale: turn.promise.thrown = True
         elif turn.promise: turn.promise.runs.append(Run(turn, held=HELD in text))
 
@@ -215,6 +218,7 @@ class Promises:
             elif self.world.now < p.at and shown == 'active': self.note('still scheduled')
             elif shown == 'active' and any(f'pending · {wait}' in text for wait in WAITS): self.note('still waiting: ' + next(w for w in WAITS if f'pending · {w}' in text))
             elif p.parked and shown in ('paused', 'cancelled'): self.note('parked: ' + shown)
+            elif reason == 'dead:ack_timeout' and p.unnamed: self.note('KNOWN Hermes began none of its three prompts in time; the owner is told of a wake, but not of which one')
             elif p.thrown and shown == 'done': self.note('KNOWN its turn began in the old conversation after /new; HeartBeat takes the reply that Hermes threw away for sent')
             elif reason.startswith('interrupted:') and p.chat in self.unsure: self.note('cut off (crash) as its turn began, and the owner is told' if p.cut else 'KNOWN cut off (crash) as its turn began, so nobody saw whether it could speak; not reported')
             else: self.breach('lost', p, f'its time came, it never ran, and /pulse shows it as {shown} ({reason})')

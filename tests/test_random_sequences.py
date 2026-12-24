@@ -581,6 +581,7 @@ def test_no_rule_of_the_agents_own_promises_is_left_out():
 ON_REPLY = {**OWN, 'on_reply': True}
 SOON = {'first': [{'do': 'move', 'ref': 'self', 'in': 1}]}
 INTO_QUIET = {'quiet': '10:00-12:05', 'steps': own({**OWN, 'turns': [{'answer': [{'outcome': 'progress', 'notify': False, 'next_check': 79200}]}]})[:1]}
+NEVER_BEGUN = {'steps': [['inject', {'mode': 'lose'}]] * 3 + own(OWN)[:1] + [['wait', {'s': 15000}]]}
 UNTOLD = (Poller, '_silent_promise', lambda wake, occurrence: False)
 
 
@@ -605,6 +606,8 @@ KNEW_TOO_LITTLE = {  # the shortest form; and what is broken when something else
         {'limits': ONE_TURN, 'steps': [['inject', {'mode': 'late', 's': 900}], ['write', {'asks': [{**ARM, 'turns': [SOON]}]}], ['wait', {'s': 1300}], ['new', {}]]},
         'late', 'its prompt went with the old conversation', {'steps': [['write', {'asks': [{**ARM, 'turns': [SOON]}]}], ['wait', {'s': 1100}], ['inject', {'mode': 'late', 's': 500}], ['wait', {'s': 200}], ['new', {}], ['wait', {'s': 6000}]]},
         [(poller, 'ACK_TIMEOUT_S', 2400), (Poller, 'refund_claimed', leaves_a_dropped_prompt)]),
+    'Hermes began none of three prompts in time, and the notice names no wake': (
+        NEVER_BEGUN, 'lost', 'its time came, it never ran, and /pulse shows it as failed (dead:ack_timeout)', NEVER_BEGUN, [SILENT_NOTICE]),
     'muted, it lets a reminder of the owner go first': (
         {'steps': gives_way(2200)}, 'late', LATE, {'steps': gives_way(8000)}, [(Poller, 'owner_first', waits_for_all)]),
 }
