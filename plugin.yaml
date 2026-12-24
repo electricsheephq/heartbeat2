@@ -274,7 +274,7 @@ config_schema:
     type: int
     default: 6
     label: "Reply window (hours)"
-    description: "A reply within this window counts a delivered message as useful."
+    description: "A reply within this window counts a delivered message as useful. Maximum 8760 (one year)."
   catch_up_hours:
     type: int
     default: 6
