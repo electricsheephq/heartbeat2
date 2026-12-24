@@ -6,10 +6,9 @@ import os
 from importlib.util import find_spec
 from types import SimpleNamespace
 
-import pytest
-
 
 def require_hermes():
+    import pytest  # Not at the top: the bench scripts run without it.
     if find_spec('persistence_assembly') is None and find_spec('hermes_state') is None:
         if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
             pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but Hermes is not importable')
@@ -63,7 +62,7 @@ class _Interface(_Rows):
         return self.store.messages.append(sid, NewMessage(role=role, content=content))
 
     def last(self, sid):
-        row = self.store.messages.read_conversation(sid)[-1]
+        row = self.store.messages.read_transcript(sid)[-1]
         return SimpleNamespace(content=row.content, api_content=row.api_content)
 
     def agent_fields(self):

@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import sqlite3
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -217,6 +218,7 @@ class PulseRig:
             self.owner("hello [in:bootstrap]", "reply to bootstrap")
         else:
             # An empty prior session avoids onboarding sidecars without adding measured history.
+            sys.path.append(str(ROOT / "tests"))  # The bench scripts add only tests/e2e.
             from hermes_rows import hermes_rows
             with hermes_rows(Path(self.gateway.db_path).parent) as db:
                 db.create("bench-prior", "test")

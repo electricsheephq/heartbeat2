@@ -483,7 +483,7 @@ def cell(args, sid, rep):
     os.environ.update(HOME=str(parent), HERMES_HOME=str(parent / '.hermes'), HERMES_TIMEZONE=args.tz,
                       HERMES_DISABLE_LAZY_INSTALLS='1', PYTHONDONTWRITEBYTECODE='1')
     sys.dont_write_bytecode = True
-    sys.path[:0] = [str(args.pin), str(ROOT / 'tests/e2e'), str(ROOT / 'tests')]
+    sys.path[:0] = [str(args.pin), str(ROOT / 'tests/e2e')]
     try:
         import hermes_cli
         valid_pin = Path(hermes_cli.__file__).resolve().is_relative_to(args.pin)
