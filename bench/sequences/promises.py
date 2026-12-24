@@ -4,7 +4,8 @@ Like the oracle of the owner's reminders it never imports heartbeat2 or reads it
 /pulse answered, what Hermes ran and what reached the chat. The rules:
 
 1. Not lost      It speaks; or its summary is handed to a turn that can tell the owner; or it still waits, and /pulse why says for
-                 what; or the owner's next turn is told that it expired or was missed.
+                 what; or the owner's next turn is told that it expired or was missed. A turn that could not speak and ended before
+                 its answer, in whatever way, is told of too, once.
 2. Not twice     Its work runs once for each due time, and its summary is handed over once.
 3. Limits        No message of it, or of the report about it, goes out over the mute or the daily message limit, and no turn of it
                  begins over the daily turn limit or in quiet hours.
@@ -18,6 +19,8 @@ from .oracle import Broken
 
 MUTE = 2  # max_unanswered, by default
 GONE = ('expired while it waited', 'and was missed')  # how the owner's next turn hears of one that will not run
+CUT = ('cut off a one-time wake', "couldn't run while the model provider was unavailable")  # and of one whose silent turn ended before its answer
+HELD = 'Messages are held right now'  # what HeartBeat tells a turn that can't speak
 LEFT_OUT = ('lock', 'jump', 'second', 'estop')  # Trouble with the machine itself: the owner's reminders are tried with it.
 WAITS = ('held: waiting for daily capacity', 'held: chat asleep until you write', 'quiet hours', 'wake spacing', 'busy', 'in flight', 'provider unavailable',
          'not before', 'global flood', 'inject failed', 'ack timeout')
@@ -28,6 +31,9 @@ class Run:
     turn: object
     worked: bool = False
     posted: bool = False
+    held: bool = False     # HeartBeat told it that it can't speak
+    answer: dict = None    # what it answered before it was cut off
+    again_at: float = 0.0  # when it had put itself off before that
     summary: str = ''      # what it kept for the owner
     end: str = ''          # ok, or what cut it off
     unsure: bool = False   # the process died as the turn ended, so nobody knows what was recorded
@@ -51,6 +57,7 @@ class Promise:
     thrown: bool = False   # its turn began in the old conversation after /new, and Hermes threw the reply away
     parked: bool = False   # paused, or the chat was off, at some time
     told: int = 0          # how often the owner's turn heard that it expired or was missed
+    cut: int = 0           # and that its silent turn was cut off
 
 
 def with_promises(plan):
@@ -115,9 +122,11 @@ class Promises:
         if turn.handed: turn.passes_on = True
         if not turn.wake:
             for p in self.all.values():
-                if p.chat is turn.chat: p.told += sum(p.wid in line and any(gone in line for gone in GONE) for line in told.splitlines())
+                if p.chat is not turn.chat: continue
+                p.told += sum(p.wid in line and any(gone in line for gone in GONE) for line in told.splitlines())
+                p.cut += sum(p.wid in line and any(cut in line for cut in CUT) for line in told.splitlines())
         if turn.promise and turn.stale: turn.promise.thrown = True
-        elif turn.promise: turn.promise.runs.append(Run(turn))
+        elif turn.promise: turn.promise.runs.append(Run(turn, held=HELD in text))
 
     def worked(self, turn):
         """Its first model answer: from here on it counts, against the limit too."""
@@ -163,13 +172,16 @@ class Promises:
         run = self.run_of(turn)
         if how == 'crash' and turn.wake: self.unsure.add(turn.chat)
         if run and not run.end:
-            run.end = how
+            run.end, run.answer, run.again_at = how, turn.answer, turn.put_off or 0.0
+            if run.held and turn.answer and turn.answer['notify']: run.summary = turn.summary  # It had done its work: that is kept.
             if turn.put_off: turn.promise.dues += 1; turn.promise.at = turn.put_off
 
     # The end
+    def lost(self, run): return run.end not in ('', 'ok') and run.held and not run.answer and not run.again_at
+
     def untold(self, p, text):
         last = p.runs[-1] if p.runs else None
-        return bool(last and last.summary and not last.handed) or text.split()[1] in ('expired', 'failed') and not p.told and not p.runs
+        return bool(last and (last.summary and not last.handed or self.lost(last) and not p.cut)) or text.split()[1] in ('expired', 'failed') and not p.told and not p.runs
 
     def settle(self, why):
         """`why` is what /pulse why shows of one."""
@@ -191,14 +203,20 @@ class Promises:
             elif shown == 'active' and any(f'pending · {wait}' in text for wait in WAITS): self.note('still waiting: ' + next(w for w in WAITS if f'pending · {w}' in text))
             elif p.parked and shown in ('paused', 'cancelled'): self.note('parked: ' + shown)
             elif p.thrown and shown == 'done': self.note('KNOWN its turn began in the old conversation after /new; HeartBeat takes the reply that Hermes threw away for sent')
-            elif reason.startswith('interrupted:') and p.chat in self.unsure: self.note('KNOWN cut off (crash) as its turn began; the agent\'s own work is neither repeated nor reported')
+            elif reason.startswith('interrupted:') and p.chat in self.unsure: self.note('cut off (crash) as its turn began, and the owner is told' if p.cut else 'KNOWN cut off (crash) as its turn began, so nobody saw whether it could speak; not reported')
             else: self.breach('lost', p, f'its time came, it never ran, and /pulse shows it as {shown} ({reason})')
 
     def done(self, p, run, shown, reason):
-        if run.end != 'ok': self.note(f'KNOWN cut off ({run.end}); the agent\'s own work is neither repeated nor reported')
+        if self.lost(run):
+            if p.cut == 1: self.note(f'its silent turn was cut off ({run.end}), and the owner is told')
+            elif p.chat.untold or p.parked: self.note('its silent turn was cut off; the turn that was told of it died, or it was parked')
+            else: self.breach('lost', p, f'its silent turn was cut off ({run.end}), and the owner was told of it {p.cut} times')
+        elif run.end != 'ok' and not run.held: self.note(f'KNOWN cut off ({run.end}) when it could speak; the agent\'s own work is neither repeated nor reported')
+        elif run.end != 'ok' and not run.summary: self.note(f'cut off ({run.end}) after it had chosen silence or another time')
         elif run.posted: self.note('said')
         elif p.stopped and p.stopped_at >= run.turn.began: self.note(f'stopped while its turn ran: {p.stopped}')
         elif not run.summary: self.note('silent by its own choice, or without an answer')
         elif run.handed: self.note('worked silently, and its summary was handed over')
+        elif run.turn.outran and not run.held: self.note('KNOWN its prompt was still in the queue of Hermes after a crash and began before the first tick, which took it for cut off')
         elif run.unsure: self.note('worked silently; Hermes died as its summary was kept or handed over')
         else: self.breach('lost', p, f'it worked silently, and its summary never reached a turn that could tell the owner ({shown}, {reason})')

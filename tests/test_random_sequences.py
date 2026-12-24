@@ -532,6 +532,7 @@ OWN_FAULTS = {
     'a limit drops it': ('lost', 'its time came, it never ran, and /pulse shows it as failed (skipped:daily_message_cap)', own(OWN), NO_MESSAGES, [(poller, 'is_promise', lambda wake: False)]),
     'what it held is forgotten': ('lost', 'its summary never reached a turn that could tell the owner', own(OWN), NO_MESSAGES, [(store.Store, 'held_reports', lambda self, key: [])]),
     'nobody hears that it expired': ('lost', ', and the owner was told of it 0 times', own(OWN, {**SECOND, 'expires': 5000}), ONE_TURN, [(Poller, 'promise_expired', lambda self, wake, now: None)]),
+    'nobody hears that its silent turn was cut off': ('lost', 'its silent turn was cut off (stop), and the owner was told of it 0 times', own({**OWN, 'turns': [{'end': 'stop'}]}), NO_MESSAGES, [(Poller, '_silent_promise', lambda wake, occurrence: False)]),
     'what it held comes again': ('twice', 'its summary was handed over', own(OWN), NO_MESSAGES, [(store.Store, 'mark_reported', lambda self, items: None)]),
     'its start is missed': ('twice', 'its work ran 2 times', own(OWN), {}, [(Intake, 'pre_llm_call', misses_the_start)]),
     'the message limit counts nothing': ('limit', 'message 2 of the day', own(OWN, SECOND), {'max_messages_per_day': 1}, [counts_nothing('delivered')]),
@@ -556,6 +557,16 @@ def test_every_rule_of_the_agents_own_promises_sees_its_fault(tmp_path, monkeypa
     for where, attribute, wrong in patches: monkeypatch.setattr(where, attribute, wrong)
     found = play({'steps': steps, 'limits': limits}, tmp_path / 'bad').oracle.broken
     assert any(b.rule == rule and text in b.text and not b.known for b in found), found
+
+
+@pytest.mark.parametrize('early', [False, True], ids=['before its answer', 'after its answer'])
+@pytest.mark.parametrize('end', ['fail', 'limit', 'stop', 'new', 'restart', 'kill', 'reboot'])
+def test_a_silent_turn_that_is_cut_off_is_told_of_once(tmp_path, end, early):
+    """Before its answer the owner's agent hears that it was cut off; after it, only the result."""
+    world = play({'steps': own({**OWN, 'turns': [{'end': end, 'early': early}]}), 'limits': NO_MESSAGES}, tmp_path)
+    how = {'kill': 'crash', 'reboot': 'restart'}.get(end, end)
+    assert world.oracle.broken == [] and world.promises.all['p1'].cut == (not early)
+    assert world.oracle.counts['promise: ' + ('worked silently, and its summary was handed over' if early else f'its silent turn was cut off ({how}), and the owner is told')] == 1
 
 
 def test_no_rule_of_the_agents_own_promises_is_left_out():
