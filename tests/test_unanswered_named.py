@@ -205,6 +205,15 @@ def test_many_of_the_agents_wakes_push_out_no_id_of_the_owners(engine):
     out = told(e); assert all(out.count(i) == 1 for i in mine) and 'w_24' in out and 'w_00' not in out
 
 
+def test_a_full_list_of_notices_loses_no_other_one(engine):
+    e = engine; e.policy = replace(e.policy, max_model_wakes_per_day=100)
+    for n in range(6): unanswered(e, arm(e, id=f'w_{n:02}'))
+    told_first = json.loads(e.store.get_meta('notice:' + KEY)); others = [f'Other {n}.' for n in range(20 - len(told_first))]
+    for text in others: e.notice(KEY, text)
+    for n in range(6, 9): unanswered(e, arm(e, id=f'w_{n:02}', next_due_at=e.clock.now() + 601))
+    waiting = json.loads(e.store.get_meta('notice:' + KEY)); assert set(others) <= set(waiting) and len(waiting) == 20
+
+
 # --- not named -------------------------------------------------------------------------------------------------------
 
 OWNERS = dict(creator='user')
