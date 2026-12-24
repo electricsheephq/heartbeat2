@@ -1,61 +1,38 @@
 """Verify HeartBeat's chat routing against the pinned Hermes SQLite lineage."""
-import os
-
-import pytest
-
+from hermes_rows import hermes_rows, require_hermes
 from test_backend_wakes import bind, hosts
 from test_rotating_compaction import arm, K0, K1, K2
 
 
 def test_pinned_hermes_public_lineage(hosts, tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    try:
-        from hermes_state import SessionDB
-    except ModuleNotFoundError as exc:
-        if exc.name != 'hermes_state':
-            raise
-        if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
-            pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but hermes_state is not importable')
-        pytest.skip('Hermes state module unavailable')
-    try:
-        from persistence_assembly import open_persistence_reader
-    except ImportError:
-        open_persistence_reader = None
-    if open_persistence_reader is None and not callable(getattr(SessionDB, 'get_compression_tip', None)):
-        if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
-            pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but Hermes has no compression-lineage API')
-        pytest.skip('Hermes has no compression-lineage API')
-
+    require_hermes()
     _, e = hosts
     branch, branch_tip, reset, stale = 'branch', 'branch-tip', 'reset', 'stale-sibling'
     path = tmp_path / 'state.db'
     assert e._compression_tip(K0) is None
     assert not path.exists()
-    with SessionDB(db_path=path) as db:
-        db.create_session(K0, 'desktop')
+    with hermes_rows(tmp_path) as db:
+        db.create(K0, 'desktop')
         bind(monkeypatch, e, K0)
         root_wake = e.store.get_wake(arm(e))
-        db.create_session(stale, 'desktop', parent_session_id=K0)
-        db.end_session(stale, 'session_end')
-        db.end_session(K0, 'compression')
-        db.create_session(K1, 'desktop', parent_session_id=K0)
-        db.create_session(branch, 'desktop', parent_session_id=K1, model_config={'_branched_from': K1})
-        db.create_session(reset, 'desktop', parent_session_id=K1, model_config={'_reset_from': K1})
+        db.create(stale, 'desktop', parent=K0)
+        db.end(stale, 'session_end')
+        db.end(K0, 'compression')
+        db.create(K1, 'desktop', parent=K0)
+        db.create(branch, 'desktop', parent=K1, config={'_branched_from': K1})
+        db.create(reset, 'desktop', parent=K1, config={'_reset_from': K1})
         bind(monkeypatch, e, branch)
         branch_wake = e.store.get_wake(arm(e))
-        db.end_session(K1, 'compression')
-        db.create_session(K2, 'desktop', parent_session_id=K1)
-        db.end_session(branch, 'compression')
-        db.create_session(branch_tip, 'desktop', parent_session_id=branch)
+        db.end(K1, 'compression')
+        db.create(K2, 'desktop', parent=K1)
+        db.end(branch, 'compression')
+        db.create(branch_tip, 'desktop', parent=branch)
 
     expected_tips = {K0: K2, K1: K2, branch: branch_tip, reset: reset, 'unknown': 'unknown'}
-    with SessionDB(db_path=path, read_only=True) as db:
-        if open_persistence_reader is None:
-            assert {sid: db.get_compression_tip(sid) for sid in expected_tips} == expected_tips
-        assert db.get_session(branch_tip)['parent_session_id'] == branch
-    if open_persistence_reader is not None:
-        with open_persistence_reader(tmp_path) as store:
-            assert {sid: store.lineage.tip(sid) for sid in expected_tips} == expected_tips
+    with hermes_rows(tmp_path) as db:
+        assert {sid: db.tip(sid) for sid in expected_tips} == expected_tips
+        assert db.parent(branch_tip) == branch
 
     assert {sid: e._compression_tip(sid) for sid in expected_tips} == expected_tips
 
@@ -70,26 +47,19 @@ def test_pinned_hermes_public_lineage(hosts, tmp_path, monkeypatch):
 def test_pinned_hermes_delegate_compression_lineage(hosts, tmp_path, monkeypatch):
     """A delegate's compression continuation is matched to the delegate; its own delegate and a branch never are (#395)."""
     monkeypatch.setenv('HERMES_HOME', str(tmp_path))
-    try:
-        from hermes_state import SessionDB
-    except ModuleNotFoundError as exc:
-        if exc.name != 'hermes_state':
-            raise
-        if os.environ.get('HEARTBEAT2_REQUIRE_HERMES') == '1':
-            pytest.fail('HEARTBEAT2_REQUIRE_HERMES=1 but hermes_state is not importable')
-        pytest.skip('Hermes state module unavailable')
+    require_hermes()
     _, e = hosts
     path = tmp_path / 'state.db'
-    with SessionDB(db_path=path) as db:
-        db.create_session('root', 'telegram')
-        db.create_session('d1', 'subagent', parent_session_id='root', model_config={'_delegate_from': 'root'})
-        db.end_session('d1', 'compression')
+    with hermes_rows(tmp_path) as db:
+        db.create('root', 'telegram')
+        db.create('d1', 'subagent', parent='root', config={'_delegate_from': 'root'})
+        db.end('d1', 'compression')
         # Compression copies model_config, so the continuation names the root delegator, not its own parent.
-        db.create_session('d2', 'subagent', parent_session_id='d1', model_config={'_delegate_from': 'root'})
-        db.end_session('d2', 'compression')
-        db.create_session('d3', 'subagent', parent_session_id='d2', model_config={'_delegate_from': 'root'})
-        db.create_session('nested', 'subagent', parent_session_id='d3', model_config={'_delegate_from': 'd3'})
-        db.create_session('branch', 'subagent', parent_session_id='d3', model_config={'_branched_from': 'd3'})
+        db.create('d2', 'subagent', parent='d1', config={'_delegate_from': 'root'})
+        db.end('d2', 'compression')
+        db.create('d3', 'subagent', parent='d2', config={'_delegate_from': 'root'})
+        db.create('nested', 'subagent', parent='d3', config={'_delegate_from': 'd3'})
+        db.create('branch', 'subagent', parent='d3', config={'_branched_from': 'd3'})
     assert e._compressed_from('d2', {'d1'}) == 'd1'
     assert e._compressed_from('d3', {'d1'}) == 'd1'
     assert e._compressed_from('d3', {'d1', 'd2'}) == 'd2'
