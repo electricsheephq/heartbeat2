@@ -168,10 +168,13 @@ def test_quiet_off_frees_what_quiet_hours_held_whatever_held_it_since(e, monkeyp
     e.provider_recovered(); assert runs(e, w, '15T00:00')
 
 
-def test_quiet_off_does_not_hurry_a_prompt_that_hermes_refused(e, monkeypatch):
+@pytest.mark.parametrize('then', ['nothing else', 'the provider is down', 'the chat is paused'])
+def test_quiet_off_does_not_hurry_a_prompt_that_hermes_refused(e, monkeypatch, then):
     monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else '')
     e.clock.wall = at('14T12:00'); w = arm(e); monkeypatch.setattr(e.ctx, 'inject_message', lambda *a, **k: False)
     e.tick(); o, = e.store.list_occurrences(w.id); later = e.store.get_meta('not_before:' + o.id); assert float(later) > e.clock.now()
+    if then == 'the provider is down': e.provider_failure('quota')
+    if then == 'the chat is paused': session(e, paused_until=e.clock.now() + 60)
     for _ in range(2):  # The first tick after it gives the row another reason.
         commands.handle('quiet off', SimpleNamespace(get_engine=lambda: e)); assert e.store.get_meta('not_before:' + o.id) == later
         e.tick()

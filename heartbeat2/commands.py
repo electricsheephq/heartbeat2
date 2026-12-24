@@ -843,6 +843,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 engine.signal()
                 return f'HeartBeat 2.0 {action} for this chat.'
             if action == 'quiet':
+                ends = str(quiet_until(engine,key))
                 if rest=='default':
                     engine.store.connection.execute('DELETE FROM meta WHERE key=?',('quiet:'+key,))
                     override=None
@@ -855,7 +856,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     override = {'range':rest}
                 if override is not None: engine.store.set_meta('quiet:'+key,json.dumps(override))
                 for occurrence in engine.store.list_occurrences(session_key=key,state='pending'):
-                    if occurrence.error not in {'inject_failed','app_closed','not_before'}:  # these wait after a refusal; anything else may hide the end of quiet hours
+                    if occurrence.error=='quiet_hours' or engine.store.get_meta('not_before:'+occurrence.id)==ends:  # Something else may hold it by now.
                         engine.store.set_meta('not_before:'+occurrence.id,'')
                 engine.signal()
                 if rest=='default': return 'Quiet hours follow your settings again: '+(engine.policy.quiet_hours or 'none')
