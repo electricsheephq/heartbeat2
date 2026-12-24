@@ -20,7 +20,7 @@ from heartbeat2.store import Session, Wake
 from test_backend_wakes import ARM, CHAT
 from test_engine import GatewayCtx
 
-side, home = sys.argv[1], Path(sys.argv[2])
+side, home, parent = sys.argv[1], Path(sys.argv[2]), int(sys.argv[3])
 ctx = GatewayCtx(home, settings={'quiet_hours': '', 'timezone': 'UTC', 'own_time_hours': 1})
 if side == 'app':
     ctx._manager.has_gateway_message_injector = False
@@ -32,7 +32,7 @@ begun = []
 e.store.connection.set_trace_callback(lambda sql: begun.append(sql) if sql.lstrip().upper().startswith('BEGIN') else None)
 rt.start()
 orders, state = home / f'{side}.order', home / f'{side}.json'
-while True:
+while os.getppid() == parent:  # A killed test run must not leave this process behind.
     order = orders.read_text() if orders.exists() else ''
     if order:
         orders.unlink()
@@ -51,7 +51,7 @@ while True:
                 assert e.tool.handle(ARM).get('armed')
     part = state.with_suffix('.part')
     part.write_text(json.dumps({'at': time.time(), 'writes': len(begun), 'sent': len(ctx.calls), 'error': rt._last_bootstrap_error,
-                                'ticked': rt._last_tick_monotonic is not None, 'state': e.status()['state']}))
+                                'round': rt._last_tick_monotonic or 0, 'state': e.status()['state']}))
     os.replace(part, state)
     time.sleep(.02)
 '''
@@ -63,9 +63,8 @@ class Process:
         (home / f'{side}.json').unlink(missing_ok=True)
         root = Path(heartbeat2.__file__).parent.parent
         self.log = open(home / f'{side}.log', 'ab')
-        self.child = subprocess.Popen([sys.executable, '-c', CHILD, side, str(home)], stdout=self.log, stderr=self.log,
+        self.child = subprocess.Popen([sys.executable, '-c', CHILD, side, str(home), str(os.getpid())], stdout=self.log, stderr=self.log,
                                       env={**os.environ, 'PYTHONPATH': os.pathsep.join([str(root), str(root / 'tests')])})
-        self.until(lambda now: now['ticked'])
 
     def now(self):
         try:
@@ -108,7 +107,8 @@ def run(tmp_path):
     started = []
 
     def begin(side):
-        started.append(Process(side, tmp_path))
+        started.append(Process(side, tmp_path))  # Kept before the wait, so a start that fails is cleaned up too.
+        started[-1].until(lambda now: now['round'])
         return started[-1]
     yield begin
     for process in started:
@@ -119,7 +119,8 @@ def quiet(app, seconds=1.0):
     """The app's scheduler makes rounds but takes no write lock."""
     before = app.until(lambda now: True)
     time.sleep(seconds)
-    after = app.until(lambda now: True)
+    after = app.until(lambda now: now['round'] > before['round'])
+    after = app.until(lambda now: now['round'] > after['round'])
     assert after['writes'] == before['writes'] and after['state'] == 'alive', (before, after)
 
 
