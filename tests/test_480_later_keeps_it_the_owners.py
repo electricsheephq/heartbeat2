@@ -1,8 +1,12 @@
 """The owner answers a reminder while its turn still runs ("tomorrow at 2"): it stays theirs (#480)."""
-from heartbeat2 import tool
-from heartbeat2.policy import owner_class
+from types import SimpleNamespace
+
+import pytest
+
+from heartbeat2 import commands, tool
+from heartbeat2.policy import goes_first, owner_class
 from test_458_interrupted_by_a_message import running
-from test_engine import admit, engine, fold  # noqa: F401
+from test_engine import KEY, admit, engine, fold  # noqa: F401
 from test_v0113 import owner_turn
 
 AT = {'kind': 'at', 'at': 'in 20h'}
@@ -44,7 +48,7 @@ def test_one_set_by_command_or_a_repeating_one_is_still_not_changed_in_its_turn(
 
 def test_without_a_word_from_them_it_becomes_the_agents_and_the_agent_hears_it(engine):
     r, new = move(engine, asked_for(engine))
-    assert not owner_class(new) and r['owner_asked_ignored'] == 'wake_turn' and 'now counts as yours' in r['detail']
+    assert not owner_class(new) and r['owner_asked_ignored'] == 'wake_turn' and 'makes the wake count as yours' in r['detail'] and 'in their next turn' in r['detail']
 
 
 def test_a_message_from_before_the_turn_does_not_count(engine):
@@ -89,3 +93,32 @@ def test_another_reminder_is_not_moved_on_that_word(engine):
 def test_one_of_the_agents_own_does_not_become_theirs(engine):
     w = asked_for(engine); engine.store.cas_wake(w.id, 'active', owner_requested=False); write(engine)
     assert not owner_class(move(engine, engine.store.get_wake(w.id))[1])
+
+
+DAILY = {'kind': 'every', 'every': '1d', 'at': '09:00'}
+
+
+def asked_in_their_turn(engine, trigger=AT):
+    owner_turn(engine); r = engine.tool.handle({'action': 'create', 'note': 'Call', 'owner_asked': True, 'trigger': trigger}, session_id='sid'); return engine.store.get_wake(r['wake']['id'])
+
+
+@pytest.mark.parametrize('trigger', [DAILY, {'kind': 'cron', 'cron': '0 9 * * *'}, {'kind': 'url', 'url': 'https://example.com/x'}])
+def test_made_daily_or_a_watcher_at_their_word_it_is_still_theirs_and_nothing_else_is_said(engine, trigger):
+    r, new = move(engine, asked_in_their_turn(engine), trigger=trigger); assert goes_first(new) and 'detail' not in r and 'owner_asked_ignored' not in r
+
+
+def test_made_daily_by_a_message_that_reached_its_turn(engine):
+    w = asked_for(engine); write(engine); r, new = move(engine, w, trigger=DAILY); assert goes_first(new) and 'detail' not in r
+
+
+def test_a_daily_one_changed_without_the_flag_is_named_too_and_has_to_be_made_anew(engine):
+    w = asked_in_their_turn(engine, DAILY); r = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {**DAILY, 'at': '10:00'}}, session_id='sid')
+    assert not goes_first(engine.store.get_wake(w.id)) and f'create it anew with owner_asked=true now and cancel {w.id}' in r['detail']
+
+
+@pytest.mark.parametrize('flag', [True, False])
+def test_one_set_by_command_has_to_be_made_anew(engine, monkeypatch, flag):
+    monkeypatch.setattr(commands, 'session_env', lambda name: KEY if name == 'HERMES_SESSION_KEY' else ''); commands.handle('add in 5h Call', SimpleNamespace(get_engine=lambda: engine))
+    w, = [x for x in engine.store.list_wakes() if x.creator == 'user']; owner_turn(engine)
+    r = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': AT, 'urgent': True, **({'owner_asked': True} if flag else {})}, session_id='sid'); new = engine.store.get_wake(w.id)
+    assert r['ok'] and goes_first(new) == ('detail' not in r) and ('detail' not in r or f'create it anew with owner_asked=true now and cancel {w.id}' in r['detail']) and "doesn't show" not in str(r.get('detail'))

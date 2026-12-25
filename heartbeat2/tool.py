@@ -694,7 +694,7 @@ class Tool:
                         e.log.info('heartbeat2 wake %s: %s in turn %s of chat %s, %s, the agent says the owner asked (%s)', w.id, action,
                                    e.intake.turns.get(session_id), hashlib.sha256(s.session_key.encode()).hexdigest()[:16],
                                    f'turn began with message {str(mid)[:80]!r}' if mid else 'turn began without a message id', ', '.join(sorted(updates)))
-                    lost = action == 'update' and owner_class(w) and not owner_class(updated)
+                    lost = action == 'update' and goes_first(w) and not goes_first(updated)
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])
@@ -704,10 +704,12 @@ class Tool:
                     if action in {'update','resume'}: item['receipt']=self.receipt(w,s)
                     if lost:
                         claimed = args.get('owner_asked') is True
-                        if claimed: item['owner_asked_ignored'] = 'wake_turn' if created_in == 'wake_turn' else 'not_owner_turn'
-                        item['detail'] = (("This turn doesn't show that the owner asked for this change" if claimed else "You changed a reminder of the owner's without owner_asked=true")
-                                          + ', so the wake now counts as yours: it can be muted or skipped. If they do want this, set it again with owner_asked=true '
-                                          + ('now.' if evidence else 'in their next turn.'))
+                        if claimed and not asked: item['owner_asked_ignored'] = 'wake_turn' if created_in == 'wake_turn' else 'not_owner_turn'
+                        again = not asked and w.creator == 'agent' and (w.kind == 'at' or w.kind in PROBE_KINDS|EVENT_KINDS)
+                        item['detail'] = (('This change' if asked else "This turn doesn't show that the owner asked for this change, which" if claimed else 'This change without owner_asked=true')
+                                          + ' makes the wake count as yours: it can be muted or skipped. If they do want this, '
+                                          + (('set it again with owner_asked=true ' + ('now.' if evidence else 'in their next turn.')) if again else
+                                             f"create it anew with owner_asked=true {'now' if evidence else 'in their next turn'} and cancel {w.id}."))
                     if action == 'update' and asked and w.creator == 'agent' and w.kind in {'every','cron'} and not w.owner_requested and not w.role:
                         item.update(owner_asked_ignored='set_by_you', detail='It stays a wake of your own, with its end. If the owner wants it to '
                                     f'last until they stop it, create it anew with owner_asked=true and cancel {w.id}.')
