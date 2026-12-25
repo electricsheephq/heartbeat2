@@ -2402,6 +2402,7 @@ class Poller:
         seconds=parse_duration(args['next_check'])
         left=self.put_offs_left(w)
         if left is None: return None,'next_check ignored: this wake cannot be put off'
+        if w.status not in {'active','paused'}: return None,f'next_check ignored: this wake is already {w.status} and does not come back'
         if self.moved(w,o): return None,'next_check ignored: you already gave this wake a new time'
         if args['outcome']=='done': return None,'next_check ignored: outcome=done ends this wake; use progress or no_change to have it come back'
         if args['notify']: return None,('next_check ignored: '+('your summary is kept for the owner' if o.held_reason.startswith('message_held:') else
@@ -2441,7 +2442,9 @@ class Poller:
         return max(0,LATER_MAX-self.times_put_off(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
 
     def times_put_off(self,w):
-        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+        """Put-offs of the one-time wake only: `back_at:` marks them. A next_check from its time as a repeating wake has no mark (#430)."""
+        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) and bool(self.store.get_meta('back_at:'+o.id))
+                   for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
 
     def times_unanswered(self,w):
         """Turns of a one-time wake that ended without `respond`, or that a restart cut off before they did anything."""
