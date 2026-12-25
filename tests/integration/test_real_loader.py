@@ -56,7 +56,10 @@ def test_real_loader_worker_registration_and_same_session_silence(tmp_path, monk
         assert 'pulse' in loaded.tools_registered
         assert 'pulse' in loaded.commands_registered
         registration = sys.modules[loaded.module.__name__+'.heartbeat2.registration']
-        assert set(registration.HOOKS) == set(loaded.hooks_registered) == set(manifest.provides_hooks)
+        assert set(registration.HOOKS) == set(manifest.provides_hooks)
+        # Hermes asks the owner about jobs on a card from v1.1.0 on; only then is the hook registered.
+        cards = (Path(sys.modules['hermes_cli'].__file__).parents[1]/'tools/cronjob_consent.py').exists()
+        assert set(loaded.hooks_registered) == set(registration.HOOKS) - (set() if cards else {'pre_tool_call'})
         assert set(manifest.provides_tools) == set(loaded.tools_registered)
         if hasattr(PluginContext,'register_skill'):
             assert any(entry['bare_name']=='heartbeat2-usage' for entry in manager._plugin_skills.values())
