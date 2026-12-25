@@ -103,9 +103,8 @@ def test_e_started_kept_only_with_this_runtimes_flight(engine, monkeypatch, flig
     assert e.store.get_occurrence(o.wake_id, o.dedupe_key).state == 'started'
     if flight is False:
         e.intake.flights.clear()  # the flight was held by the previous runtime's hook engine
-    if flight == 'other_nonce':  # a same-pid restart's started row, even with a matching flight in memory
+    if flight == 'other_nonce':  # claimed before a restart, begun after it: a new process starts without flights, so the turn runs here (#438)
         o = _restamp(e, o, pid=o.pid, epoch=_other_nonce(o))
-        flight = False
     _reconcile(e, monkeypatch)
     actual = e.store.get_occurrence(o.wake_id, o.dedupe_key)
     if flight:

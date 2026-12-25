@@ -202,6 +202,7 @@ def test_marked_claim_that_starts_settles_normally(engine, settlement):
         end(e)
     else:
         as_other_process(e, w.id, old.dedupe_key)
+        e.intake.flights.clear()  # a new process has none
         e.process_start = True
         e.reconcile()
     actual = e.store.get_occurrence(w.id, old.dedupe_key)
