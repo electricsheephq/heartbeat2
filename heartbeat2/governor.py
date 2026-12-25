@@ -187,7 +187,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
 
 def check(engine,w,*,ignore_idle=False):
     """Pause a wake whose record breaks a rule. Its next time stays as it is."""
-    if w.status=='active' and (rule:=pause_rule(engine,w,ignore_idle=ignore_idle)): pause(engine,w,rule)
+    if rule:=pause_rule(engine,w,ignore_idle=ignore_idle): pause(engine,w,rule)
 
 
 def new_gate_work(store,occurrence):
