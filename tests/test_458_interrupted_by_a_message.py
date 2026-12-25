@@ -3,9 +3,11 @@ from types import SimpleNamespace as N
 
 import pytest
 
+from heartbeat2 import intake
 from test_417_survive_new import owner
 from test_engine import KEY, admit, arm, engine, session, start  # noqa: F401
 
+HIDDEN = intake.interrupter_hidden
 BY_USER = dict(session_id='sid', turn_id='turn', completed=False, failed=False, interrupted=True)
 
 
@@ -31,6 +33,12 @@ def stop(engine, why='stop_command'):
 def got(engine, w):
     w = engine.store.get_wake(w.id)
     return w.status, w.status_reason
+
+
+@pytest.fixture(autouse=True)
+def hidden(monkeypatch):
+    """Hermes 0.21, unless a test says otherwise."""
+    monkeypatch.setattr(intake, 'interrupter_hidden', lambda: True)
 
 
 def follow(engine, mid='voice'):
@@ -108,6 +116,21 @@ def test_a_repeating_one_whose_answer_did_not_get_out_is_named(engine, seen):
     w = running(engine, worked=True, kind='every', trigger_json={'every': '1d'}, base_interval_s=86400, eff_interval_s=86400)
     engine.tool.handle({'action': 'respond', 'outcome': 'progress', 'notify': True, 'summary': 'Time for the pills.'}, session_id='sid')
     assert cut(engine, seen).count(w.id) == 1
+
+
+@pytest.mark.parametrize('kind', ['at', 'every'])
+def test_a_stop_in_the_app_and_then_a_message_there_stays_a_stop(engine, monkeypatch, kind):
+    # From 0.23 on only what is typed in an app escapes the dispatch hook, and its row has an id of its own.
+    monkeypatch.setattr(intake, 'interrupter_hidden', lambda: False)
+    w = running(engine, worked=True, **({} if kind == 'at' else dict(kind='every', trigger_json={'every': '1d'}, base_interval_s=86400, eff_interval_s=86400)))
+    end(engine); assert w.id not in follow(engine, 'admission-id') and 'owner_message' not in got(engine, w)[1]
+
+
+def test_which_hermes_hides_the_message(monkeypatch):
+    found = {'gateway.session_ingress': object()}
+    monkeypatch.setattr(intake.importlib.util, 'find_spec', found.get); assert not HIDDEN()
+    found.clear(); assert HIDDEN()
+    monkeypatch.setattr(intake.importlib.util, 'find_spec', lambda name: __import__('no_gateway_here')); assert not HIDDEN()
 
 
 @pytest.mark.parametrize('command', ['/status', '/queue and the milk'])

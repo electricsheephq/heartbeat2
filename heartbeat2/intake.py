@@ -3,6 +3,7 @@ from collections import Counter
 from dataclasses import dataclass, field, fields, replace
 from functools import wraps
 import hashlib
+import importlib.util
 import hmac
 import json
 import logging
@@ -285,6 +286,13 @@ def ran_tools(message,count):
         function=getattr(tool,'function',None)
         names+=called(getattr(function,'name',None),getattr(function,'arguments',None))
     return any(name not in {'pulse','tool_search','tool_describe'} for name in names)
+
+
+def interrupter_hidden():
+    """Hermes before 0.23 answers a message that interrupted a turn without ever showing it to the dispatch hook (#458). Later ones
+    show every messaging message; one they don't show was typed in an app, maybe after a Stop there."""
+    try: return importlib.util.find_spec('gateway.session_ingress') is None
+    except (ImportError,ValueError): return False
 
 
 def origin_records(history):
@@ -994,7 +1002,7 @@ class Intake:
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
         # A command sent during the turn was dispatched too, so its id must be this message's.
         shown=message_seen or dispatched and (not mid or dispatched_id is None or str(dispatched_id)==str(mid))
-        if owner_seen and not (shown or parsed or agent_turn): self._stopped_by_message(key)
+        if owner_seen and not (shown or parsed or agent_turn) and key in self.stopped_turns and interrupter_hidden(): self._stopped_by_message(key)
         with s.thread_lock:
             self.bindings[session_id]=key
             self.turns[session_id]=turn_id
