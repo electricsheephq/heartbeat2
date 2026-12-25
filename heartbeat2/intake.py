@@ -909,7 +909,7 @@ class Intake:
         dispatched=key in self.inbounds
         owner_seen=dispatched or self.owner_turns.get(session_id)==turn_id
         self.inbounds.discard(key)
-        said=self.inbound_ids.pop(key,None)
+        said=dispatched_id=self.inbound_ids.pop(key,None)
         self.anchors[session_id]=(turn_id,OriginState.anchor(conversation_history))
         for stamp in (f'pending_human:key:{identity.session_key}',
                       f'pending_human:{identity.platform}:{identity.chat_id}'):
@@ -992,7 +992,9 @@ class Intake:
         if previous and turn_id and previous.turn_id and previous.turn_id!=turn_id:
             # Apply the new owner row before terminal cleanup of a prior flight.
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
-        if owner_seen and not (dispatched or message_seen or parsed or agent_turn): self._stopped_by_message(key)
+        # A command sent during the turn was dispatched too, so its id must be this message's.
+        shown=message_seen or dispatched and (not mid or dispatched_id is None or str(dispatched_id)==str(mid))
+        if owner_seen and not (shown or parsed or agent_turn): self._stopped_by_message(key)
         with s.thread_lock:
             self.bindings[session_id]=key
             self.turns[session_id]=turn_id
