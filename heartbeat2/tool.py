@@ -1110,6 +1110,10 @@ class Tool:
             elif w.kind == 'cron':
                 # The governor schedules cron from its expression; accepting a pace here would be a silent no-op.
                 clamps['next_check']='next_check ignored: a cron wake follows its schedule; update the trigger to change it'
+            elif w.kind == 'every' and only_owner_ends(w):
+                # A next check would skip runs the owner counts on, without their knowing (#473).
+                clamps['next_check']=('next_check ignored: the owner set how often this comes, and it stays. If they want to skip some, '
+                                      f'they can send /pulse pause {w.id} for 2d, or ask you in a message of their own')
             else:
                 requested=parse_duration(args['next_check'])
                 bounded=max(requested,w.pacing_min_s or e.policy.interval_floor(w))

@@ -437,7 +437,7 @@ def hint(engine,wake):
     if wake.noop_streak!=engine.policy.suggest_gate_after: return ''
     # Cron follows its expression (next_check is ignored there), and a role stays recurring: offer only what works.
     pace=('change its cron schedule via pulse update' if wake.kind=='cron' else
-          'push next_check out' if wake.kind in RECURRING_KINDS else '')
+          'push next_check out' if wake.kind in RECURRING_KINDS and not (wake.kind=='every' and only_owner_ends(wake)) else '')
     if wake.trigger_json.get('builtin') and not wake.trigger_json.get('own_time'):
         return ''  # The check-in is settings-owned: none of these edits are the agent's to make.
     if wake.trigger_json.get('own_time'):

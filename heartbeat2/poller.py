@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
                     FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
-from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps
+from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps, only_owner_ends
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
@@ -2518,7 +2518,19 @@ class Poller:
 
     def name_cut_by_message(self,w,o):
         """A repeating wake keeps its next time; the agent hears that this one didn't reach the owner (#458)."""
-        if o.error=='owner_message' and (o.outcome is None or o.notify) and not one_shot(w): self.name_unanswered(w,o)
+        if one_shot(w) or not (o.outcome is None or o.notify): return
+        if o.error=='owner_message': return self.name_unanswered(w,o)
+        # Whatever else cut off a reminder the owner counts on, that day's one is gone. A Stop by the owner was their choice.
+        chat=self.store.get_session(w.session_key)
+        if (not (o.error in CUT_OFF or o.error in {'interrupted','no_session_end'}) or o.delivered or not only_owner_ends(w) or w.status!='active'
+                or self.store.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS or not chat.enabled): return
+        mark=f' cut off a repeating reminder of the owner ({w.id})'
+        if mark in (self.store.get_meta('notice:'+w.session_key) or ''): return  # Not read yet: one line is enough.
+        from .wake_text import escape_text
+        when=datetime.fromtimestamp(o.started_at or self.clock.now(),zone(self.policy.resolved_timezone()))
+        self.notice_first(5,' cut off a repeating reminder of the owner (',w.session_key,f'{CUT_OFF.get(o.error,"An interruption")}{mark} on {when:%a %d %b %H:%M}: '
+                          f'"{escape_text(" ".join(w.note.split())[:120])}". Its message may not have been sent; the next run comes as planned. '
+                          'Check what is already done, and tell the owner.',' more repeating reminder(s) of the owner were cut off; pulse list shows them.')
 
     def name_unanswered(self,w,o):
         """Leave the agent one notice about a turn that ended without `respond`; for a repeating wake, one until a run is answered.
