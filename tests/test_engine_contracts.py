@@ -194,7 +194,7 @@ def test_gateway_event_mapping_fail_open_and_manifest(engine):
     data=yaml.safe_load((Path(__file__).resolve().parents[1]/'plugin.yaml').read_text())
     assert data['manifest_version']==2 and data['kind']=='standalone'
     config=data['config_schema']
-    expected={f.name for f in fields(Policy)}-{'clock','profile_timezone'}
+    expected={f.name for f in fields(Policy)}-{'clock','profile_timezone','followed_timezone'}
     assert set(config)==expected
     p=Policy()
     for key, value in config.items():

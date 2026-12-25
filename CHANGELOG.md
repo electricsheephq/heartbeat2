@@ -23,6 +23,10 @@
   - If the reminder is more than an hour late, because HeartBeat was down or the chat was busy, quiet hours still skip that run.
   - A message at night counts toward the day's message limit like any other.
   - Recurring reminders that the agent set, also at your request, still hold their messages in quiet hours.
+- **Your reminders can follow you to another time zone.** When you confirm in another plugin that you are somewhere else, it can call `registry.get_entry("pulse").handler.follow_timezone(zone)` once. From then on your "every day at 18:05" comes at 18:05 there, and quiet hours and daily limits go by the same clock. The answer names what moved. One-time reminders keep their moment. The way home is the same call; `/pulse timezone default` takes it back, and `/pulse status` names the zone. The `timezone` setting still wins, and a later change of Hermes' own zone replaces it. The direction of the move decides which day comes next, so each calendar day still gets one after a flight across twelve time zones. (#443)
+- **Quiet hours that change free what they no longer hold.** After a change of the time zone or of the `quiet_hours` setting, a held reminder still waited until the old end of quiet hours. (#415)
+- **After a move west a repeating reminder doesn't come twice that day.** If its turn was still running at the move, or its message stayed unanswered for six hours, it was scheduled again for the same local time that day.
+- **A reminder asked for during quiet hours comes on time.** "Remind me in 20 minutes" at 23:00 used to wait until quiet hours ended at 08:00. A one-time reminder you ask for during quiet hours, due before those same quiet hours end, now comes at its time, and the receipt no longer says it is held. One asked for in the afternoon for 23:00 still waits, and so do recurring reminders, the agent's own wakes and watchers. `/pulse quiet for 3h` still holds everything until it ends. (#418)
 - **A reminder that used up its turn's model calls counts as delivered.** If the agent had already answered, Hermes still sent the reply, but HeartBeat recorded the wake as failed.
 - **The agent can't move your repeating reminder with `next_check`.** This part of its answer in a reminder's own turn could move your daily reminder days or weeks out, and you weren't told. For a repeating reminder you set or asked for, `next_check` is now ignored, and the agent hears why. To skip the next one of a daily reminder, send `/pulse pause <id> for 1d` or ask the agent in the chat. (#473)
 - **A repeating reminder that was cut off is named.** If a restart, an error (other than a model provider failure, which Hermes reports itself) or a new conversation cut off its turn, that day's reminder was gone without a word; only a message of yours that did so was named. Now, in messaging chats, the agent hears at your next message which one it was and tells you. After `/new` that works only if Hermes reports the new conversation before the end of the turn, as it normally does. If you stopped the turn yourself, nothing is said. (#489)
@@ -44,7 +48,9 @@
 - Known limits:
   - If you write just as a report-back turn starts, you can hear a held result twice.
   - Many of the agent's one-time wakes that can speak can still delay a reminder of yours, or an alert you asked for. If your recurring reminders alone need more than three quarters of the day's turns, they can lose up to a quarter to those wakes.
-  - The limits listed for 0.7.1 and 0.7.0 still apply, except the one about `/new` (#417).
+  - After a move, a cron wake due within about a day of a clock change in the new zone comes at its old time first and can come again at the new one that day; `every … at` wakes don't.
+  - After a long flight west, almost two days can lie between two daily reminders: each calendar day gets one. With several times a day, one can repeat or be left out on the travel day, and after a very long flight east a daily one can come twice on the day you land.
+  - The limits listed for 0.7.1 and 0.7.0 still apply, except those about `/new` (#417) and changed quiet hours (#415).
 - Going back to 0.7.1 drops the agent's waiting one-time wakes on its first tick, as before, and loses the result of a silent turn that had answered but not ended.
 
 ## 0.7.1 — 2026-12-26

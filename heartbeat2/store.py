@@ -247,7 +247,7 @@ OCCURRENCE_META_PREFIXES = ('accepted:', 'back_at:', 'engaged:', 'governed:', 'h
                             'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'idle_until', 'last_gc_at', 'last_error',
-                         'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown'})
+                         'outages', 'off_since', 'provider_health', 'provider_recovered_at', 'stop_hint_shown', 'zone_in_use'})
 
 
 def prompt_digest(text, attempt):
@@ -478,6 +478,29 @@ class Store:
         with self.atomic():
             self.connection.execute("INSERT INTO meta(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                                     (key, str(value)))
+
+    def followed_zone(self) -> dict:
+        """What Runtime.follow_timezone stored: the zone, the zone it replaced as each host reads it, and when."""
+        try: row = json.loads(self.get_meta('followed_zone') or '{}')
+        except ValueError: return {}
+        return row if isinstance(row, dict) and all(isinstance(row.get(k), t) for k, t in (('zone', str), ('inherited', dict), ('at', float))) else {}
+
+    def set_followed_zone(self, row: dict, *, instead_of: dict | None = None):
+        """Store that row, or none for {}. With `instead_of`, only while that is still the stored one."""
+        with self.atomic():
+            if instead_of is not None and self.followed_zone() != instead_of: return
+            self.connection.execute("DELETE FROM meta WHERE key='followed_zone'")
+            if row: self.set_meta('followed_zone', json.dumps(row))
+
+    def zone_in_use(self, name: str = '') -> dict:
+        """The zone this host goes by, the one before it and when it changed. With `name`, that is the zone from now on."""
+        try: row = json.loads(self.get_meta('zone_in_use') or '{}')
+        except ValueError: row = {}
+        if not (isinstance(row, dict) and all(isinstance(row.get(k), t) for k, t in (('name', str), ('before', str), ('at', float)))): row = {}
+        if name and row.get('name') != name:
+            row = {'name': name, 'before': row.get('name', ''), 'at': float(self.clock.now())}
+            self.set_meta('zone_in_use', json.dumps(row))
+        return row
 
     def grant_count(self):
         with self._lock:

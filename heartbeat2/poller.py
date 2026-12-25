@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
                     FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
-from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps, only_owner_ends
+from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps, only_owner_ends, is_owner, known_zone
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
@@ -1392,6 +1392,8 @@ class Poller:
             if w.kind in TIME_KINDS:
                 if w.trigger_json.get('own_time') and s.span_list(wake_id=w.id, open_only=True): return
                 if one_shot(w) and s.list_occurrences(w.id,state='started'): return  # Its own turn may have just moved it (#408).
+                # The zone changed after this tick read its settings (Runtime.follow_timezone): the next tick has the new one.
+                if w.kind in RECURRING_KINDS and s.followed_zone().get('zone','')!=self.policy.followed_timezone: return
                 tz=self.policy.resolved_timezone()
                 w=self.follow_zone(w,tz,now)
                 # A report-back is due now by design and waits on holds, so the timer catch-up cutoff never misses it (#137).
@@ -1443,6 +1445,7 @@ class Poller:
 
         West, the stored time comes early: it moves on to the local time, which hasn't come yet. East, the local time comes
         first: the wake moves back to it, or, when it has already passed and wasn't served, fires once now in its place.
+        The zone before says which way it went: on a long flight the nearest local time can be the wrong day's.
         Either way the wake fires once for that local time, then the scheduler carries on in the new zone.
         """
         due=w.next_due_at
@@ -1452,7 +1455,12 @@ class Poller:
         around=local_neighbours(w,due,tz)
         if around is None: return w
         before,after=around
-        target=before if due-before<after-due else after
+        east=due-before<after-due
+        use=self.store.zone_in_use()
+        if known_zone(use.get('before')) and use['name']==self.policy.timezone_source()[0]:
+            here,there=(datetime.fromtimestamp(due,z).utcoffset() for z in (zone(use['before']),zone(tz)))
+            if here!=there: east=there>here
+        target=before if east else after
         if target<=now:
             if due<=now: return w  # Due either way: it fires now.
             served=((w.last_fired_at is not None and w.last_fired_at>=target)
@@ -1460,9 +1468,27 @@ class Poller:
             # However late, like any overdue recurring time: the move is at most the zone shift, and waiting loses the day.
             target=after if served else now
         if target==due: return w
-        if not self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=target): return w
+        # One that would have come before its expiry still does, up to the longest lifetime.
+        expires=w.expires_at+target-due if w.expires_at is not None and due<=w.expires_at<target else w.expires_at
+        if not self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=target,expires_at=expires): return w
         self.log.info('heartbeat2 wake %s: next time %.0f is off its local schedule in this zone, now %.0f',w.id,due,target)
         return self.store.get_wake(w.id)
+
+    def move_to_zone(self,wakes,tz,name):
+        """Move these wakes at once to the zone `name` that was just stored, in a tick's short steps, and say which moved. A tick may get
+        to one first. An error here only leaves the rest to the next tick."""
+        moved,listed=[],{w.id:w for w in wakes}
+        def move(w):
+            if self.store.zone_in_use().get('name')!=name: return  # A later call went elsewhere.
+            was=listed[w.id]
+            w=self.follow_zone(w,tz,self.clock.now())
+            if w.next_due_at not in (None,was.next_due_at) and local_neighbours(was,was.next_due_at,tz):
+                words=w.title or (w.note if owner_class(w) else '')
+                moved.append({'id':w.id,'title':' '.join(words.split())[:60].replace('⟦pulse','[pulse'),'next':w.next_due_at})
+        try: self.step_wakes(wakes,move)
+        except Exception: self.log.warning('heartbeat2 left wakes for the next tick to move to the new zone',exc_info=True)
+        self.signal()
+        return moved
 
     def cancel_non_gateway_builtins(self, *, own_time=False):
         def cancel(w):
@@ -1859,7 +1885,8 @@ class Poller:
         now=self.clock.now()
         if span is not None and now>=span.ends_at:
             return 'span_ended',False,None
-        if o.state=='pending' and o.held_since is not None and o.error.startswith('held_'):
+        # Quiet hours are looked up anew below: their end may have moved with the zone or a setting since it was stored.
+        if o.state=='pending' and (o.error=='quiet_hours' or o.held_since is not None and o.error.startswith('held_')):
             self.store.set_meta('not_before:'+o.id,'')
         if w.kind=='owner_silent' and o.dedupe_key.startswith('s:') and (s is None or o.dedupe_key!='s:'+(s.episode_id or '')):
             return 'episode_ended',False,None

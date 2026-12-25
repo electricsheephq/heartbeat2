@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 import json
 import logging
+import re
 from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
 from .policy import cap_counts, is_keep_warm, only_owner_ends, owner_recurring, runs_until_stopped
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration, zone
@@ -163,6 +164,12 @@ def owner_answer(engine,wake,answer):
         return {'ok':True,'cadence_s':interval,'cache':engine.cache_line(w,seconds=interval)} if answer=='slow' else {'ok':True}
 
 
+def last_time(s,w):
+    """The newest scheduled time this wake came for. Its turn may have started much later, and a run by hand is none."""
+    times=[float(o.dedupe_key[2:]) for o in s.list_occurrences(w.id) if o.state!='skipped' and re.fullmatch(r't:[0-9.]+',o.dedupe_key)]
+    return max(times,default=w.last_fired_at or float('inf'))
+
+
 def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
     s,p=engine.store,engine.policy
     w=s.get_wake(wake.id)
@@ -189,6 +196,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
         from .cache import interval
         eff=interval(w,eff,ttl,floor)
         updates['eff_interval_s']=eff
+        stale=[]
         try:
             scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
         except ValueError:
@@ -261,6 +269,11 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
                     due=plan(due,due)
             updates['next_due_at']=due
             if not_after is not None: updates['next_due_at']=min(updates['next_due_at'],not_after)
+        # After a move west its local time can lie ahead again on the day it already came (#443): then the time already set stands.
+        use=s.zone_in_use()
+        if (use.get('before') and (w.kind=='cron' or w.trigger_json.get('at')) and eff>=(w.eff_interval_s or 0) and not stale
+                and w.next_due_at is not None and use['at']>=last_time(s,w)):
+            updates['next_due_at']=max(updates['next_due_at'],w.next_due_at)
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
         w=s.get_wake(w.id)
