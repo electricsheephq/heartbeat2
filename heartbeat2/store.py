@@ -236,13 +236,14 @@ PROMPT_DIGEST_PREFIX = 'prompt_digest:'
 FAILURE_NOTICE_PREFIX = 'failure_notice:'
 HEADS_UP_PREFIX = 'headsup:'
 FIRST_ACCEPTED_PREFIX = 'first_accepted_at:'
+STILL_ASKED_PREFIX = 'still_asked:'  # this turn was told to ask whether the reminder is still wanted (#452)
 LONG_WAIT_PREFIX = 'long_wait:'  # the claimed_at a poll kept waiting past ACK_TIMEOUT_S, then 'used'
 OWNER_HOLDS_PREFIX = 'owner_holds:'
 OCCURRENCE_META_PREFIXES = ('accepted:', 'back_at:', 'engaged:', 'governed:', 'handoff_shown:', GATE_INPUT_PREFIX, HEADS_UP_PREFIX, 'held_since:', 'ignored:', 'inject_failures:',
                             'hermes_tools:', 'model_refunded:', 'not_before:', 'provider_error:', 'provider_error_at:', 'provider_trial:',
                             'recovered:', 'report_shown:', 'spend:', 'worked:',
                             'stop_hint_offered:', 'supersede_on_refund:', BACKEND_REINJECT_PREFIX, PROMPT_DIGEST_PREFIX, FAILURE_NOTICE_PREFIX,
-                            FIRST_ACCEPTED_PREFIX, OWNER_HOLDS_PREFIX, LONG_WAIT_PREFIX,
+                            FIRST_ACCEPTED_PREFIX, OWNER_HOLDS_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
                             'delivery_obligation:', 'undelivered:', 'reply_copy:')
 POLLER_META = frozenset({'epoch', 'poller_pid', 'poller_started_at', 'last_tick_at', 'last_tick_monotonic',
                          'probing_since', 'probing_epoch', 'probing_until', 'idle_until', 'last_gc_at', 'last_error',

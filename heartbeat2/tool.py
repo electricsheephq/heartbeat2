@@ -8,7 +8,7 @@ import logging
 import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
-from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, only_owner_ends, goes_first
+from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, only_owner_ends, runs_until_stopped, goes_first
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import governor, serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
@@ -787,6 +787,7 @@ class Tool:
             if p.wake_spacing_minutes>0 and (w.kind in TIME_KINDS or watcher or w.kind=='owner_silent'):
                 parts.append(f'Wakes are at least {p.wake_spacing_minutes:g} min apart, so it can land a few minutes late.')
         if w.expires_at is not None: parts.append(f'Expires {local(w.expires_at)}.')
+        elif runs_until_stopped(w) and w.max_fires is None: parts.append('Runs until you stop it.')
         if w.cancel_on_reply: parts.append('Cancels if you reply.')
         text=' '.join(parts)
         if len(text)>240: text=text.replace('Wakes are at least ','Wakes at least ').replace(' min apart, so it can land a few minutes late.',' min apart; may land a few minutes late.')

@@ -28,6 +28,11 @@ def only_owner_ends(wake):
     return wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin') and wake.kind in RECURRING_KINDS
 
 
+def runs_until_stopped(wake):
+    """No lifetime ends it, only an end somebody chose for it (#452)."""
+    return only_owner_ends(wake) and not wake.babysit
+
+
 def owner_requested(wake):
     return (bool(wake.owner_requested) and wake.creator == 'agent' and wake.kind == 'at'
             and wake.parent_wake_id is None and not wake.babysit and not wake.trigger_json.get('builtin'))
@@ -570,6 +575,7 @@ class Policy:
         return 'max_reminder_days' if reminder else 'max_lifetime_days'
 
     def max_life_s(self, wake):
+        if runs_until_stopped(wake): return math.inf
         setting = self.lifetime_setting(wake)
         days = getattr(self, setting)
         if setting == 'max_reminder_days':
@@ -642,7 +648,7 @@ class Policy:
             if old != interval:
                 clamped["check_every"] = f"{old} → {interval} (probe_floor)"
         now = self.clock.now()
-        if not ((wake.role or wake.trigger_json.get('builtin')) and wake.expires_at is None):
+        if not ((wake.role or wake.trigger_json.get('builtin') or runs_until_stopped(wake)) and wake.expires_at is None):
             max_life = self.max_life_s(wake)
             # The implicit expiry stays max_lifetime_days for every wake; only a long owner
             # reminder outlives it, via the hard end and Tool.feasible's due-based grace.

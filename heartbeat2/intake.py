@@ -1683,6 +1683,7 @@ class Intake:
                                and session.last_human_at>o.started_at)
                 s.cas_session(key,{'unanswered_count':session.unanswered_count},
                               unanswered_count=session.unanswered_count+(0 if owner_engaged else 1),first_notice_sent=True)
+                if s.get_meta('still_asked:'+o.id): s.set_meta('still_wanted:'+w.id,str(self.engine.clock.now()))
                 if s.get_meta('stop_hint_offered:'+o.id)=='1':
                     s.set_meta('stop_hint_shown','1')
                     s.set_meta('stop_hint_chat:'+key,'1')

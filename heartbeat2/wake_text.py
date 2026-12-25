@@ -131,7 +131,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                 desk: str = "", handoffs: str = "", held_reports: str = "", late_window_s: float | None = None,
                 downtime_s: float | None = None, stop_hint: str = 'once', stop_hint_shown: bool | None = None,
                 stop_hint_chat_shown: bool | None = None, backend_reinject: bool = False, put_off: int = 0, unanswered: int = 0, worked: bool = False, first_due: float | None = None, puts_left: int | None = None,
-                moved: bool = False) -> str:
+                moved: bool = False, ask_still_wanted: bool = False) -> str:
     now = clock.now()
     local = datetime.fromtimestamp(now, zone(timezone))
     label = ("role" if wake.role else "check-in" if wake.kind == "owner_silent"
@@ -255,7 +255,10 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         if session.platform in LOCAL_SURFACES:
             lines.append('This app window shows anything you write, so reply with exactly [SILENT] and nothing else, '
                          'even when you respond with notify=true: HeartBeat keeps the summary, not your reply.')
-    if offers_stop_hint(wake, session, stop_hint=stop_hint, stop_hint_shown=stop_hint_shown,
+    if ask_still_wanted:
+        lines.append('This reminder has run for a while and has no end. If you notify, end with one short line asking whether they still want this reminder. '
+                     f'No answer means it goes on. Only if they clearly say no, in a later message: pulse(action="cancel", id="{wake.id}").')
+    elif offers_stop_hint(wake, session, stop_hint=stop_hint, stop_hint_shown=stop_hint_shown,
                         stop_hint_chat_shown=stop_hint_chat_shown, message_held=message_held):
         lines.append('If you notify, end with one line saying they can say "stop checking in" or use /pulse off.')
     if cache_line: lines.append(escape_text(cache_line))

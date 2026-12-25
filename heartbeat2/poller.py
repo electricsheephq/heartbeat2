@@ -23,9 +23,9 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
                     FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
-from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, is_promise, sleeps
+from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
-from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX,
+from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
 from . import delivery, fallback, governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
@@ -41,6 +41,7 @@ EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 # An owner's one-time wake whose turn never answered comes back this soon, and this often.
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
+STILL_WANTED_S = 30*86400  # how often a reminder without an end asks whether it is still wanted (#452)
 OTHER_WORK = 'other'  # worked:<occurrence>: that turn began before the wake got its present time or note
 # So many turns that ended without an answer are named in full until the owner writes; the rest only by id.
 UNANSWERED_NAMED, UNANSWERED_MORE = 5, 'More wakes ended without an answer; check what they did, and tell the owner if it still matters: '
@@ -1360,6 +1361,10 @@ class Poller:
             w=s.get_wake(w.id)
         # Retain the existing schedule decisions, isolated per wake/savepoint.
         if w.status=='active':
+            if runs_until_stopped(w) and w.expires_at is not None and abs(w.expires_at-w.created_at-self.policy.max_lifetime_days*86400)<5:
+                # Nobody chose this date: versions before #452 gave it to every recurring reminder as it was set.
+                s.cas_wake(w.id,'active',expected_version=w.version,expires_at=None)
+                w=s.get_wake(w.id)
             owed=self.owner_turn_owed(w,now) or is_promise(w) and bool(s.list_occurrences(w.id,state='started'))  # its turn ends it
             if w.expires_at is not None and w.expires_at<=now and not owed:
                 self.promise_expired(w,now)
@@ -2093,6 +2098,7 @@ class Poller:
         offered=not is_keep_warm(w) and offers_stop_hint(w,session,stop_hint=self.policy.stop_hint,
             stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',message_held=message_held)
         s.set_meta('stop_hint_offered:'+o.id,'1' if offered else '')
+        if self.asks_still_wanted(w,message_held): s.set_meta(STILL_ASKED_PREFIX+o.id,'1')
         from .wake_text import live_thread
         # Classified as rendered; counted below only if the injector accepts this first attempt.
         live=None if o.attempt>1 or is_keep_warm(w) else live_thread(w,session,self.clock.now(),message_held=message_held)
@@ -2250,12 +2256,17 @@ class Poller:
              max_messages=self.policy.max_messages_per_day,governor_hint=governor.hint(self,w),late_by_s=late,
              after_restart=not backend_reinject and bool(s.get_meta('recovered:'+o.id)),held_by=held_by,message_held=message_held,
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
-             backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
+             ask_still_wanted=self.asks_still_wanted(w,message_held),backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
              put_off=put_off,unanswered=self.times_unanswered(w),worked=bool(self.worked_unanswered(w)),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
+
+    def asks_still_wanted(self,w,message_held=''):
+        """The owner's reminder without an end asks this in its own message, 30 days after it was set or last asked (#452)."""
+        return (runs_until_stopped(w) and w.expires_at is None and w.max_fires is None and not message_held
+                and self.clock.now()-float(self.store.get_meta('still_wanted:'+w.id) or w.created_at)>=STILL_WANTED_S)
 
     def terminal_one_shot(self,w):
         if not one_shot(w) or w.status!='active' or w.next_due_at is not None: return
