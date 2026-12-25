@@ -238,8 +238,10 @@ def test_owner_photo_interrupts_a_reminder_that_then_comes_again(make_rig):
     wid = rig.arm()
     row = rig.settled(wid, ("done", "interrupted"))
     wake = next(w for w in rig.rows("wakes") if w["id"] == wid)
-    if row["state"] == "done":
-        return  # This Hermes let the turn finish first, or folded the photo into it: nothing was lost.
+    if row["state"] == "done":  # This Hermes let the turn finish first: then the reminder must have been said.
+        assert row["delivered"] == 1, row
+        return
+    row = rig.occurrence(wid)  # Hermes before 0.23 shows HeartBeat the photo only after the turn's end.
     assert row["error"] == "owner_message", (row, wake)
     assert wake["status"] == "active" and wake["error_streak"] == 0, wake
     assert 0 < wake["next_due_at"] - time.time() <= 601, wake
