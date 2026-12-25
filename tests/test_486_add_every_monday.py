@@ -13,7 +13,8 @@ def when(e, w): return datetime.fromtimestamp(e.store.get_wake(w.id).next_due_at
 @pytest.mark.parametrize('text, first', [
     ('every Monday at 18:00', 'Mon 19 Oct 18:00'), ('every mon at 6pm', 'Mon 19 Oct 18:00'), ('every Wednesday at 18:00', 'Wed 14 Oct 18:00'), ('every Wednesday at 09:00', 'Wed 21 Oct 09:00'),
     ('every second Friday at 9am', 'Fri 16 Oct 09:00'), ('every other Friday at 09:00', 'Fri 16 Oct 09:00'), ('every Mon, Wed and Fri at 07:30', 'Fri 16 Oct 07:30'), ('every sat and sunday at 10:00', 'Sat 17 Oct 10:00'),
-    ('every weekday at 09:00', 'Thu 15 Oct 09:00'), ('every day at 09:00', 'Thu 15 Oct 09:00'), ('every Thursdays at 09:00', 'Thu 15 Oct 09:00')])
+    ('every weekday at 09:00', 'Thu 15 Oct 09:00'), ('every weekdays at 09:00', 'Thu 15 Oct 09:00'), ('every weekend at 09:00', 'Sat 17 Oct 09:00'), ('every Mon-Fri at 09:00', 'Thu 15 Oct 09:00'), ('every fri-sun at 09:00', 'Fri 16 Oct 09:00'),
+    ('every Mon/Wed/Fri at 07:30', 'Fri 16 Oct 07:30'), ('every Mon Wed Fri at 07:30', 'Fri 16 Oct 07:30'), ('every Monday at 6:30 p.m.', 'Mon 19 Oct 18:30'), ('every Monday at 6 p.m.', 'Mon 19 Oct 18:00'), ('every 1d at 6:30 a.m.', 'Thu 15 Oct 06:30'), ('every day at 09:00', 'Thu 15 Oct 09:00'), ('every Thursdays at 09:00', 'Thu 15 Oct 09:00')])
 def test_the_first_one(e, text, first):
     w, reply = add(e, text + ' Put the bins out'); assert when(e, w) == first and w.note == 'Put the bins out' and f'Next at {first}' in reply
 
@@ -33,8 +34,9 @@ def test_after_a_pause_it_is_still_the_same_friday(e):
     assert when(e, w) == 'Fri 30 Oct 09:00'
 
 
-@pytest.mark.parametrize('text, words', [('every Monday Put the bins out', 'add a time: every Monday at 18:00'), ('every second Mon and Fri at 9:00 x', 'every second takes one weekday'),
-                                         ('every second weekday at 9:00 x', 'every second takes one weekday'), ('every Mo at 9:00 x', "invalid duration 'Mo'"), ('every Monday at 25:00 x', 'invalid clock anchor')])
+@pytest.mark.parametrize('text, words', [('every Monday Put the bins out', 'put the time right after the day: every Monday at 18:00'), ('every second Mon and Fri at 9:00 x', 'every second takes one weekday'),
+                                         ('every second weekday at 9:00 x', 'every second takes one weekday'), ('every Mo at 9:00 x', "invalid duration 'Mo'"), ('every Monday at 25:00 x', 'invalid clock anchor'), ('every day at 9:00 and 21:00 Tablet', 'one time of day'), ('every day at 9:00 and at 9pm Tablet', 'one time of day'),
+                                         ('every Monday at 9:00 and Thursday at 18:00 Bins', 'one time of day'), ('every Monday evening at 18:00 x', 'put the time right after the day'), ('every 2 weeks on Friday at 9:00 Bins', 'name the day first')])
 def test_what_it_cannot_take(e, text, words):
     assert words in pulse(e, 'add ' + text) and not e.store.list_wakes()
 
@@ -46,6 +48,16 @@ def test_every_second_day_is_every_2d(e):
 @pytest.mark.parametrize('named, plain', [('every Wednesday at 12:05', 'every 7d at 12:05'), ('every day at 12:05', 'every 1d at 12:05')])
 def test_a_time_minutes_away_is_treated_as_before(e, named, plain):
     a, _ = add(e, plain + ' Tea'); due = when(e, a); pulse(e, f'cancel {a.id}'); b, _ = add(e, named + ' Tea'); assert when(e, b) == due
+
+
+def test_an_and_that_belongs_to_the_note_stays(e):
+    w, _ = add(e, 'every day at 9:00 and then stretch'); assert w.note == 'and then stretch'
+    w, _ = add(e, 'every sat at 9:00 Sun cream and hat'); assert w.note == 'Sun cream and hat'
+
+
+@pytest.mark.parametrize('text, shown', [('every Mon, Wed and Fri at 07:30', 'cron (Mon, Wed, Fri 07:30)'), ('every weekday at 09:00', 'cron (Mon, Tue, Wed, Thu, Fri 09:00)'), ('every fri-sun at 09:00', 'cron (Fri, Sat, Sun 09:00)')])
+def test_the_days_are_shown_back_and_nothing_about_a_clamp(e, text, shown):
+    w, reply = add(e, text + ' x'); assert shown in reply and shown in pulse(e, 'list') and 'lamped' not in reply
 
 
 def test_a_role_too(e):
