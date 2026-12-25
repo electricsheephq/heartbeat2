@@ -131,7 +131,7 @@ def test_a_turn_queued_for_long_still_starts(e):
 
 def test_the_desk_says_it_still_arrives(e):
     from test_v03_u3 import desk
-    line = 'reminders asked for and due in these quiet hours still arrive'
+    line = 'reminders due in these quiet hours at a time the owner chose still arrive'
     ask(e, '14T15:00', '14T23:30'); e.clock.wall = at('14T23:00')
     assert 'Messages held now: quiet hours' in desk(e) and line not in desk(e)
     ask(e, '14T23:00', '14T23:40'); assert line in desk(e)

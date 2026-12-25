@@ -2,24 +2,25 @@
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import re
 
-from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
+from .model import Wake, Session, Occurrence, TIME_KINDS, RECURRING_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
 from . import delivery, fallback, governor
 from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_watcher, sleeps
-from .schedule import parse_duration, quiet_end, local_day, _DURATION
+from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
+from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
 LIST_RECENT_FINISHED = 10
 FINISHED_STATUSES = FINISHED_WAKE_STATUSES
 QUIET_ALL_DAY = float('inf')
+NAMED_LATE_S = 3600  # a repeating reminder this late is no longer at the time its owner named
 AWAITING_OWNER_TEXT = 'waiting for your next message in this chat'
 HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h <note> | '
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
@@ -73,12 +74,55 @@ def asked_in_quiet_hours(engine, w, due, now):
     return asked is not None and asked == hours_end(due) == hours_end(now)
 
 
+def named_times(engine, w, due):
+    """The times the owner named for a repeating wake, seven from `due` on. Empty when `due` isn't one of them: it has no time of
+    day ("every 1d" wanders through the day), the agent put it off, or it was queued by hand."""
+    tz, trigger = engine.policy.resolved_timezone(), w.trigger_json
+    if w.kind == 'cron':
+        own, after = local_neighbours(w, due, tz) is None, lambda t: next_cron(trigger['cron'], now=t, timezone=tz)
+    else:
+        after = lambda t: next_every(t, w.base_interval_s, anchor=trigger['at'], timezone=tz, since=due)
+        # Before today's HH:MM the scheduler only looks ahead to it, so 07:00 of `every 12h at 19:00` shows from the time before it.
+        own = bool(w.kind == 'every' and trigger.get('at') and w.base_interval_s) and due in (after(due - 1), after(due - w.base_interval_s))
+    times = [due] if own else []
+    while own and len(times) < 7: times.append(after(times[-1]))  # Four hours apart, a day has six times at most.
+    return times
+
+
+def at_named_time(engine, w, due, now):
+    """Whether this is a repeating reminder of the owner's that comes now, at a time they named: quiet hours don't hold it, or it
+    would never come (#475). One that comes more often than every four hours still pauses at night, and
+    one that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
+    if w.kind not in RECURRING_KINDS or not is_owner(w) or now - due > NAMED_LATE_S: return False
+    if not named_times(engine, w, due): return False
+    if w.kind == 'every': return w.base_interval_s >= governor.NAG_S
+    # A cron's gaps, counted on a clock that is never changed: an hour that repeats or is missing once a year doesn't count.
+    at, times = datetime.fromtimestamp(due, engine.policy.resolved_timezone()).replace(tzinfo=timezone.utc).timestamp() - 86400, []
+    while len(times) < 8:
+        at = next_cron(w.trigger_json['cron'], now=at, timezone='UTC'); times.append(at)
+    return all(b - a >= governor.NAG_S for a, b in zip(times, times[1:]))
+
+
+def comes_in_quiet_hours(engine, w, due):
+    """The first of a repeating reminder's named times that quiet hours cover and that comes anyway, or None."""
+    if not at_named_time(engine, w, due, due): return None
+    return next((t for t in named_times(engine, w, due) if quiet_until(engine, w.session_key, urgent=w.urgent, now=t, timed=False) is not None
+                 and wake_quiet_until(engine, w, t, now=t) is None), None)
+
+
+def still_arrives(engine, w, now):
+    """Whether this reminder of the owner's is due in the quiet hours that run now, and they don't hold it."""
+    due, hours_end = w.next_due_at, lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
+    if due is None or wake_quiet_until(engine, w, due, now=due) is not None: return False
+    return asked_in_quiet_hours(engine, w, due, now) or hours_end(due) == hours_end(now) is not None and at_named_time(engine, w, due, due)
+
+
 def wake_quiet_until(engine, w, due, *, now=None):
-    """quiet_until for one wake that is due at `due`. A `/pulse quiet for 3h` holds even a reminder asked for in these quiet hours,
+    """quiet_until for one wake that is due at `due`. A `/pulse quiet for 3h` holds even a reminder that quiet hours don't,
     until its own end: nothing stored says whether it was sent before or after the reminder was asked for."""
     now = engine.clock.now() if now is None else now
     release = quiet_until(engine, w.session_key, urgent=w.urgent, now=now)
-    if release is None or not asked_in_quiet_hours(engine, w, due, now): return release
+    if release is None or not (asked_in_quiet_hours(engine, w, due, now) or at_named_time(engine, w, due, now)): return release
     until = json.loads(engine.store.get_meta('quiet:'+w.session_key) or '{}').get('until', 0)
     return until if until > now else None
 
