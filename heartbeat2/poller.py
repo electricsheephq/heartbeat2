@@ -2116,11 +2116,11 @@ class Poller:
         span_id=span_id_from_key(o.dedupe_key)
         if (w.role or w.trigger_json.get('own_time') or w.trigger_json.get('report_back')) and not message_held and not o.force_silent and (
                 not span_id or not any(prior.started_at is not None for prior in s.span_occurrences(span_id))):
-            report_lines,shown=held_report_lines(s,w.session_key,payload_ok=bool(w.trigger_json.get('report_back')),
+            report_lines,shown=held_report_lines(s,w.session_key,engine=self,payload_ok=bool(w.trigger_json.get('report_back')),
                 agreed_only=bool(w.trigger_json.get('report_back') and (self.policy.unanswered_gate(w,session.unanswered_count)
                                                                         or self.policy.asleep(session,self.clock.now()))))
             if report_lines:
-                reports='\n'.join(['Held for the owner (their limits held these earlier). If you message them this turn, include what still matters:', *report_lines])
+                reports='\n'.join(['Held for the owner (their limits held these earlier). If you message them this turn, include what still matters. Each line says when it was for; a reminder from then may be out of date, so name that time:', *report_lines])
                 s.set_meta('report_shown:'+o.id,json.dumps(shown))
         handoffs=''
         handoff_key='handoff_shown:'+o.id
