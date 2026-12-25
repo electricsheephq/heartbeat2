@@ -2250,7 +2250,7 @@ class Poller:
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
              backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
-             put_off=put_off,unanswered=self.times_unanswered(w),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
+             put_off=put_off,unanswered=self.times_unanswered(w),worked=bool(self.worked_unanswered(w)),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
@@ -2454,6 +2454,13 @@ class Poller:
     def _unanswered(self,o):
         return o.state=='done' and o.outcome=='unreported' or self._nothing_done(o)
 
+    def worked_unanswered(self,w):
+        """Turns of a one-time wake without an answer, from the first that ran a tool on: its work may be done (#459)."""
+        turns=[o for o in self.store.list_occurrences(w.id) if self._unanswered(o)] if w.kind=='at' else []
+        # An agent that runs its own tools (Codex app server, ACP) doesn't show them.
+        ran=[bool(self.store.get_meta('worked:'+o.id)) or self.store.get_meta('hermes_tools:'+o.id)=='' for o in turns]
+        return len(turns)-ran.index(True) if True in ran else 0
+
     def _nothing_done(self,o):
         """A restart or an error cut this turn off before its first model answer, and Hermes was to run its tools, so none has run."""
         return (o.state=='interrupted' and o.error in CUT_OFF and not o.api_calls and o.outcome is None
@@ -2462,11 +2469,11 @@ class Poller:
     def retry_unanswered(self,w):
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
 
-        The agent's own work isn't repeated: it may be done already. In an app the owner has seen what the turn wrote."""
+        The agent's own work isn't repeated: it may be done already. After a turn that ran a tool, the owner's comes back once, to report. In an app the owner has seen what the turn wrote."""
         chat=self.store.get_session(w.session_key)
         if self.store.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS: return False
         if not owner_class(w) or self.put_offs_left(w) is None: return False
-        if self.times_unanswered(w)<=UNANSWERED_MAX and self._latest_put_off(w)>=LATER_MIN_S:
+        if self.times_unanswered(w)<=UNANSWERED_MAX and self.worked_unanswered(w)<2 and self._latest_put_off(w)>=LATER_MIN_S:
             return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
         from .wake_text import escape_text
         self.notice(w.session_key,f'A one-time wake ({w.id}) ended without an answer and will not be tried again: '

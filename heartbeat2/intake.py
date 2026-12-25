@@ -267,6 +267,21 @@ NEW_COMMAND = re.compile(r'^/(new|reset)(@\S+)?(\s|$)',re.I)
 STOP_COMMAND = re.compile(r'^/stop(@\S+)?(\s|$)',re.I)
 
 
+def ran_tools(message,count):
+    """Did this answer call a tool that may do something? HeartBeat's own `pulse` and the search for tools don't (#459)."""
+    if message is None: return bool(count)
+    def called(name,arguments):
+        if name!='tool_call': return [name]
+        try: calls=(json.loads(arguments) if isinstance(arguments,str) else arguments)['calls']
+        except (TypeError,ValueError,KeyError): return ['']
+        return [c.get('name') if isinstance(c,dict) else '' for c in calls] if isinstance(calls,list) else ['']
+    names=[]
+    for tool in getattr(message,'tool_calls',None) or []:
+        function=getattr(tool,'function',None)
+        names+=called(getattr(function,'name',None),getattr(function,'arguments',None))
+    return any(name not in {'pulse','tool_search','tool_describe'} for name in names)
+
+
 def origin_records(history):
     for row in history or []:
         if not isinstance(row,dict) or row.get('role')!='user': continue
@@ -1454,7 +1469,9 @@ class Intake:
                                       counts['cost_microusd'], counts['unpriced_calls'])
             return None
         o=s.get_occurrence(f.wake_id,f.dedupe_key)
-        if o and o.attempt==f.attempt: s.set_meta('provider_error:'+o.id,'')
+        if o and o.attempt==f.attempt:
+            s.set_meta('provider_error:'+o.id,'')
+            if o.state=='started' and ran_tools(kwargs.get('assistant_message'),kwargs.get('assistant_tool_call_count')): s.set_meta('worked:'+o.id,'1')
         with s.atomic():
             o=s.get_occurrence(f.wake_id,f.dedupe_key)
             if o and o.state=='started':
