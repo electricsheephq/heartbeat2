@@ -227,12 +227,15 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
                 due=next_due(eff)
             else:
                 for _ in range(skips):
+                    after=next_cron(w.trigger_json['cron'],now=due,timezone=p.resolved_timezone(),minimum_interval_s=w.base_interval_s or 0)
+                    # As for `every`: idling never makes an owner's reminder come less than once a day, or drops one that comes that seldom.
+                    if only_owner_ends(w) and after-(scheduled if scheduled is not None else now)>ceiling: break
                     key=f't:{due:.17g}'
                     kept.add(key)
                     if s.add_occurrence(w.id,key,state='skipped'):
                         s.connection.execute("UPDATE occurrences SET error='governor' WHERE wake_id=? AND dedupe_key=? AND state='skipped'",(w.id,key))
                         added+=1
-                    due=next_cron(w.trigger_json['cron'],now=due,timezone=p.resolved_timezone(),minimum_interval_s=w.base_interval_s or 0)
+                    due=after
             # A re-apply (an owner engaging) recomputes the backoff: governor skips of future
             # cron times it no longer makes are removed, or the first of them would swallow the time it now fires at (#161).
             now=engine.clock.now()
