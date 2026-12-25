@@ -24,9 +24,18 @@ def test_the_owners_next_message_brings_it_with_its_time(held):
     e.clock.advance(300)
     admit(e, mid='back', text='Hi')
     said = e.intake.pre_llm_call(session_id='sid', turn_id='back', user_message='Hi', platform='telegram')['context']
-    assert f'- Evening tablet ({w.id}, 2026-12-28 21:00 JST, 2d 10h ago): Time for the evening tablet.' in said
-    assert f'- Evening tablet ({w.id}, 2026-12-31 07:00 JST, 5m ago): Time for the evening tablet.' in said
+    assert f'- Evening tablet ({w.id}, Mon 2026-12-28 21:00 JST, 2d 10h ago): Time for the evening tablet.' in said
+    assert f'- Evening tablet ({w.id}, Thu 2026-12-31 07:00 JST, 5m ago): Time for the evening tablet.' in said
     assert 'may be out of date' in said
+
+
+def test_a_run_that_started_late_shows_the_time_it_was_for(held):
+    e, w = held
+    due = e.clock.now() + 86400  # Tuesday 21:00; HeartBeat was down until Wednesday 07:00
+    e.clock.advance(86400 + 10 * 3600)
+    recorded(e, w, f't:{due:.17g}', summary='Time for the evening tablet.')
+    from heartbeat2.desk import held_report_lines
+    assert f'({w.id}, Tue 2026-12-29 21:00 JST, 10h ago)' in held_report_lines(e.store, KEY, engine=e)[0][-1]
 
 
 def test_a_later_turn_that_may_speak_gets_the_time_too(engine):  # noqa: F811

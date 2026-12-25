@@ -2051,7 +2051,7 @@ class Poller:
                 agreed_only=bool(w.trigger_json.get('report_back') and (self.policy.unanswered_gate(w,session.unanswered_count)
                                                                         or self.policy.asleep(session,self.clock.now()))))
             if report_lines:
-                reports='\n'.join(['Held for the owner (their limits held these earlier). If you message them this turn, include what still matters. Each line says when the turn ran: a reminder from then may be out of date, so say when it was for:', *report_lines])
+                reports='\n'.join(['Held for the owner (their limits held these earlier). If you message them this turn, include what still matters. Each line says when it was for; a reminder from then may be out of date, so name that time:', *report_lines])
                 s.set_meta('report_shown:'+o.id,json.dumps(shown))
         handoffs=''
         handoff_key='handoff_shown:'+o.id
