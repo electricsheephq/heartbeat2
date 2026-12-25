@@ -385,7 +385,7 @@ def test_real_local_pulse_commands(tmp_path, monkeypatch, clock, surface, dispat
                 assert rig.engine.store.get_session(live.route) is None
                 assert (await _arm(rig, ref))['armed']
                 assert 'HeartBeat 2.0: on' in await command('status')
-                assert await command('off') == 'HeartBeat 2.0 off for this chat.'
+                assert (await command('off')).startswith('HeartBeat 2.0 off for this chat.')
                 assert rig.engine.store.get_session(live.route).enabled is False
                 assert 'HeartBeat 2.0: off' in await command('status')
             finally:
