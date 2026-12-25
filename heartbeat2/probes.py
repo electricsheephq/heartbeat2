@@ -29,7 +29,10 @@ FILE_CHECK_BUDGET = 4 * 1024 * 1024
 URL_DEADLINE_S = 10.0
 COMMAND_DEADLINE_S = 30.0
 REGEX_DEADLINE_S = 5.0
-_MATCHER = '''import json,re,sys
+# The child ends itself a little later than that: nobody else would, if this process is killed meanwhile. The default action
+# of the alarm works inside the C code of `re` too. Windows has no alarm.
+_MATCHER = '''import json,re,signal,sys
+if hasattr(signal,'alarm'): signal.signal(signal.SIGALRM,signal.SIG_DFL); signal.alarm(int(sys.argv[1]))
 pattern,texts=json.load(sys.stdin)
 expression=re.compile(pattern)
 json.dump([i for i,text in enumerate(texts) if expression.search(text)],sys.stdout)
@@ -296,7 +299,7 @@ def _result(wake, state, fire, message):
 def _bounded_search(pattern, texts):
     """One batch, one isolated interpreter, one deadline outside the gateway GIL."""
     deadline=time.monotonic()+REGEX_DEADLINE_S
-    proc=subprocess.Popen([sys.executable,'-I','-c',_MATCHER],stdin=subprocess.PIPE,
+    proc=subprocess.Popen([sys.executable,'-I','-c',_MATCHER,str(int(REGEX_DEADLINE_S)+2)],stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
     try:
         body=json.dumps([pattern,texts],ensure_ascii=True).encode('utf-8')

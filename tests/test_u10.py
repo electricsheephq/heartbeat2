@@ -3,6 +3,7 @@
 Synthetic gateway only. Regex repros have an outer process deadline so RED
 cannot hold the test runner's GIL. All pytest scratch is routed by --basetemp.
 """
+from contextlib import suppress
 from dataclasses import replace
 from datetime import datetime
 import json
@@ -12,6 +13,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+import time
 from types import SimpleNamespace as NS
 
 import pytest
@@ -209,6 +211,10 @@ from heartbeat2.poller import Poller
 from heartbeat2.policy import Policy
 from heartbeat2 import probes
 home=Path(sys.argv[2]); home.mkdir(parents=True, exist_ok=True)
+popen=probes.subprocess.Popen
+def recorded(*args,**kwargs):
+    proc=popen(*args,**kwargs); (home/'matcher.pid').write_text(str(proc.pid)); return proc
+probes.subprocess.Popen=recorded
 clock=FakeClock(); store=Store(home/'pulse.db',clock)
 store.upsert_session(Session(KEY,'telegram','dm','unit','sid',clock.now(),clock.now(),'episode'))
 e=Poller(GatewayCtx(home),store,Policy(clock=clock,quiet_hours='',timezone='UTC'),clock,
@@ -236,6 +242,17 @@ e.close();store.close()
 '''
 
 
+def kill_matcher(recorded):
+    # It runs in a session of its own, so killing its parent's group doesn't reach it.
+    with suppress(FileNotFoundError, ProcessLookupError): os.kill(int(recorded.read_text()), signal.SIGKILL)
+
+
+def alive(pid):
+    try: os.kill(pid, 0)
+    except ProcessLookupError: return False
+    return True
+
+
 @pytest.mark.parametrize('kind', ['file', 'url'])
 def test_R10_A4_regex_tick_deadline_and_gateway_thread(engine, tmp_path, kind):
     proc = subprocess.Popen([sys.executable, '-B', '-c', REGEX_DRIVER, str(ROOT), str(tmp_path/kind), kind],
@@ -244,11 +261,49 @@ def test_R10_A4_regex_tick_deadline_and_gateway_thread(engine, tmp_path, kind):
         stdout, stderr = proc.communicate(timeout=8)
     except subprocess.TimeoutExpired:
         os.killpg(proc.pid, signal.SIGKILL); proc.communicate()
+        kill_matcher(tmp_path/kind/'matcher.pid')
         pytest.fail('regex tick exceeded 8 s; gateway GIL was blocked on the base candidate')
     assert proc.returncode == 0, stderr
     result = json.loads(stdout)
     assert result['elapsed'] < 8 and result['gap'] < 1, result
     assert result['state_unchanged'] and result['calls'] == 0 and result['error_streak'] == 1, result
+
+
+@pytest.mark.skipif(not hasattr(signal, 'alarm'), reason='no alarm on this system')
+@pytest.mark.parametrize('ignored', [False, True], ids=['', 'alarm ignored by the parent'])
+def test_a_matcher_whose_parent_is_killed_ends_by_itself(tmp_path, ignored):
+    recorded = tmp_path/'matcher.pid'
+    driver = f'''
+import signal, sys
+from pathlib import Path
+sys.path.insert(0, {str(ROOT)!r})
+from heartbeat2 import probes
+if {ignored}: signal.signal(signal.SIGALRM, signal.SIG_IGN)
+probes.REGEX_DEADLINE_S = 2
+popen = probes.subprocess.Popen
+def recorded(*args, **kwargs):
+    proc = popen(*args, **kwargs); write = proc.communicate
+    def communicate(*a, **k):
+        Path({str(tmp_path/'part')!r}).write_text(str(proc.pid)); Path({str(tmp_path/'part')!r}).rename({str(recorded)!r})
+        return write(*a, **k)
+    proc.communicate = communicate; return proc
+probes.subprocess.Popen = recorded
+probes._bounded_search('(a+)+$', ['a'*40+'!'])
+'''
+    parent = subprocess.Popen([sys.executable, '-B', '-c', driver], stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(1000):
+            if recorded.exists(): break
+            time.sleep(.01)
+        time.sleep(.5)  # It has read its text and is inside the pattern.
+        parent.kill(); parent.wait(); pid = int(recorded.read_text())
+        assert alive(pid)
+        for _ in range(100):
+            if not alive(pid): break
+            time.sleep(.1)
+        assert not alive(pid)
+    finally:
+        parent.kill(); parent.wait(); kill_matcher(recorded)
 
 
 @pytest.mark.parametrize('pattern', ['[', 'x'*513])
