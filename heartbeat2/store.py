@@ -232,6 +232,7 @@ def hermes_call(name):
 # Nor is children:<occurrence id>:<attempt>: a recovered turn can stay bound to an old occurrence after gc removes its row,
 # and its child limit must still hold. It grows by one per wake a wake turn arms, not per occurrence.
 BACKEND_REINJECT_PREFIX = 'backend_reinject:'
+NOTICES_MAX = 30  # Notices that wait for one chat; the oldest go first.
 PROMPT_DIGEST_PREFIX = 'prompt_digest:'
 FAILURE_NOTICE_PREFIX = 'failure_notice:'
 HEADS_UP_PREFIX = 'headsup:'
@@ -1370,7 +1371,7 @@ class Store:
         before, child = pair('notice:')
         if child:
             notices = list(dict.fromkeys(json.loads(before or '[]')+json.loads(child)))
-            self.set_meta('notice:'+root,_json(notices[-30:]))
+            self.set_meta('notice:'+root,_json(notices[-NOTICES_MAX:]))
         before, child = pair('switched_notice:')
         if child: self.set_meta('switched_notice:'+root,str(int(before or 0)+int(child)))
 
