@@ -8,7 +8,7 @@ import logging
 import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
-from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, goes_first
+from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, only_owner_ends, goes_first
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import governor, serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
@@ -643,6 +643,7 @@ class Tool:
                         if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
                             for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
                                 if own.state=='started' and own.next_check_s and e.moved(updated,own): e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
+                    if action=='update' and updated.kind=='at' and updates.keys() & {'note','kind','trigger_json','next_due_at'}: e.new_work(updated)
                     if asked and updates and (updated.owner_requested or is_owner(updated)):
                         # The claim is the agent's; the owner's own message shows whether it's true (#364).
                         mid = e.intake.owner_messages.get(session_id)
@@ -1018,7 +1019,8 @@ class Tool:
                 if 'at' not in trigger: raise ValueError('at requires a time, for example {"kind": "at", "at": "in 20m"}')
                 due=parse_at(trigger['at'],now=now,timezone=tz)
             elif kind in {'every','self'}:
-                due=next_every(now,w.eff_interval_s,anchor=trigger.get('at') if kind=='every' else None,timezone=tz,**e.timing(w))
+                due=next_every(now,w.eff_interval_s,anchor=trigger.get('at') if kind=='every' else None,timezone=tz,
+                               since=None if 'trigger' in args or w.status=='proposed' else w.next_due_at,**e.timing(w))
             elif kind=='cron':
                 due=next_cron(trigger['cron'],now=now,timezone=tz,minimum_interval_s=w.eff_interval_s or 0)
             elif kind in PROBE_KINDS: due=now
@@ -1093,6 +1095,10 @@ class Tool:
         elif w.kind=='at' and not e.moved(w,o) and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
             result['ends']=('This ends the reminder: it does not come back and the owner has not been told. '
                             'Respond again with '+('next_check to put it off, or ' if e.put_offs_left(w) else '')+'notify=true to say it now.')
+        elif (outcome=='done' and only_owner_ends(w) and w.status=='active' and w.next_due_at is not None
+                and (w.max_fires is None or w.fires<w.max_fires) and (w.expires_at is None or w.next_due_at<w.expires_at)):
+            result['stays']=("Done for this time. It is the owner's repeating reminder, so this doesn't end it. "
+                             f'Only the owner ends it: with /pulse stop {w.id}, or by asking you in a message of their own.')
         if (is_promise(w) and args['notify'] and o.held_reason.startswith('message_held:')
                 and (outcome=='no_change' or not summary.strip())):
             result['held']=('Messages are held, and this answer keeps nothing for the owner. '
