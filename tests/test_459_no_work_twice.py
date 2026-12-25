@@ -1,4 +1,4 @@
-"""A reminder whose turn ran a tool and never answered comes back once, to look and report, not to do the work again (#459)."""
+"""A reminder whose turn ran a tool and never answered comes back once, to look first and not to do its work twice (#459)."""
 import json
 from types import SimpleNamespace as N
 
@@ -8,7 +8,7 @@ from heartbeat2.poller import UNANSWERED_MAX
 from test_408_later import close, respond
 from test_engine import KEY, arm, engine, session, start  # noqa: F401
 
-AGAIN = 'Do not do that work again'
+AGAIN = 'do not do that work twice'
 
 
 def call(name, **arguments):
@@ -40,7 +40,7 @@ BRIDGED = call('tool_call', calls=[{'name': 'pulse', 'arguments': {'action': 'li
 
 @pytest.mark.parametrize('calls', [[call('send_message', text='x')], [PULSE, call('terminal', command='x')], [call('tool_call', calls=[{'name': 'send_message'}])],
     [call('tool_call', calls=[{'name': 'pulse'}, {'name': 'terminal'}])], [N(function=N(name='tool_call', arguments='{broken'))], [N(function=None)]])
-def test_after_a_turn_that_ran_a_tool_it_comes_once_more_only_to_report(engine, calls):
+def test_after_a_turn_that_ran_a_tool_it_comes_once_more_to_look_first(engine, calls):
     w = arm(engine, creator='user', note='Send the report.')
     assert AGAIN not in turn(engine, *calls)
     later(engine)

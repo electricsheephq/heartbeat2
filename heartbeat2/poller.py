@@ -2469,7 +2469,7 @@ class Poller:
     def retry_unanswered(self,w):
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
 
-        The agent's own work isn't repeated: it may be done already. After a turn that ran a tool, the owner's comes back once, to report. In an app the owner has seen what the turn wrote."""
+        The agent's own work isn't repeated: it may be done already. After a turn that ran a tool, the owner's comes back once, to look first. In an app the owner has seen what the turn wrote."""
         chat=self.store.get_session(w.session_key)
         if self.store.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS: return False
         if not owner_class(w) or self.put_offs_left(w) is None: return False

@@ -211,8 +211,9 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         contract = ['Contract: report only. Do not do the work the note describes: it is too late for that. Tell the owner in one line that '
                     'this reminder was missed, what it was and when it was due, then call pulse(action="respond", outcome="done", notify=true, summary=…).']
     elif worked:
-        contract = ['Contract: report only. Do not do that work again, and send or change nothing: look at what was done, then tell the owner in one short message '
-                    'what is done and what is not, or, if it was only a reminder, remind them now. ' + respond[0].upper() + respond[1:]]
+        contract = ['Contract: do not do that work twice. First look at what was done. If it was done, only tell the owner so. Do it now only if it certainly was not '
+                    'done; if you cannot tell, do not try it again: tell the owner what is unclear. If it was only a reminder, remind them now. This is the last try. '
+                    + respond[0].upper() + respond[1:]]
     elif not live_thread(wake, session, now, message_held=message_held):
         contract = ['Contract: this turn is yours to act on. Do the work the note describes, then ' + respond]
     elif quiet_live(wake):
