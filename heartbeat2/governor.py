@@ -174,10 +174,13 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
             if not_after is not None and not kept: due=min(due,not_after)
             updates['next_due_at']=due
         else:
+            # The stored time is on the wake's schedule, also a new one given while this turn ran or waited. Only another
+            # interval (a next check, a backoff) counts from the time this turn was due.
+            since=scheduled if scheduled is not None and eff!=w.eff_interval_s else w.next_due_at
             updates['next_due_at']=next_every(engine.clock.now(),eff,
                 anchor=w.trigger_json.get('at') if w.kind=='every' else None,
                 timezone=p.resolved_timezone(),jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),
-                since=w.next_due_at if scheduled is None else scheduled,**engine.timing(w))
+                since=since,**engine.timing(w))
             if not_after is not None: updates['next_due_at']=min(updates['next_due_at'],not_after)
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)

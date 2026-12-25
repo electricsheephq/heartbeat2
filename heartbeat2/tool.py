@@ -1017,7 +1017,7 @@ class Tool:
                 due=parse_at(trigger['at'],now=now,timezone=tz)
             elif kind in {'every','self'}:
                 due=next_every(now,w.eff_interval_s,anchor=trigger.get('at') if kind=='every' else None,timezone=tz,
-                               since=None if 'trigger' in args else w.next_due_at,**e.timing(w))
+                               since=None if 'trigger' in args or w.status=='proposed' else w.next_due_at,**e.timing(w))
             elif kind=='cron':
                 due=next_cron(trigger['cron'],now=now,timezone=tz,minimum_interval_s=w.eff_interval_s or 0)
             elif kind in PROBE_KINDS: due=now

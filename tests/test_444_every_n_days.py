@@ -96,6 +96,32 @@ def test_too_many_without_a_reply_still_pause_it(engine, before, after):
     assert (wake.status, wake.status_reason, wake.ignored_streak, wake.next_due_at) == ('paused', after, 1, due + 2 * DAY)
 
 
+@pytest.mark.parametrize('when', ['in its turn', 'while it waits'])
+@pytest.mark.parametrize('every', ['7d', '2d'])
+def test_a_new_schedule_given_before_a_late_turn_ends_stands(engine, when, every):
+    wake = arm(engine, '7d', '23:30')
+    go(engine, wake.next_due_at + 9 * 3600)  # the next morning
+    change = lambda: engine.tool.handle({'action': 'update', 'id': wake.id, 'trigger': {'kind': 'every', 'every': every, 'at': '21:00'}}, session_id='sid')
+    engine.tick()
+    if when == 'while it waits':
+        stored = engine.store.get_wake(wake.id)
+        new = engine.tool.prepare(stored, {'trigger': {'kind': 'every', 'every': every, 'at': '21:00'}}).wake
+        assert engine.store.cas_wake(wake.id, 'active', **{k: getattr(new, k) for k in ('trigger_json', 'next_due_at', 'base_interval_s', 'eff_interval_s')})
+    start(engine)
+    if when == 'in its turn': assert 'error' not in change()
+    told = engine.store.get_wake(wake.id).next_due_at
+    assert shown(told) == shown(engine.clock.now())[:2] + ' 21:00'  # tonight
+    finish(engine)
+    assert engine.store.get_wake(wake.id).next_due_at == told
+
+
+def test_a_proposal_that_never_ran_starts_when_the_owner_agrees(engine):
+    wake = arm(engine, '7d')
+    assert engine.store.cas_wake(wake.id, 'active', status='proposed')
+    go(engine, wake.next_due_at + DAY / 2)
+    assert engine.tool.reschedule(engine.store.get_wake(wake.id)).wake.next_due_at == wake.next_due_at + DAY
+
+
 def test_a_new_schedule_starts_from_today(engine):
     wake = arm(engine, '7d')
     due = go(engine, wake.next_due_at)
