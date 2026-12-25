@@ -12,22 +12,22 @@ from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
-from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
+from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps, nearly_full, only_owner_ends, owner_recurring
+from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION, zone
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
 LIST_RECENT_FINISHED = 10
 FINISHED_STATUSES = FINISHED_WAKE_STATUSES
 QUIET_ALL_DAY = float('inf')
-NAMED_LATE_S = 3600  # a repeating reminder this late is no longer at the time its owner named
+NAMED_LATE_S = 3600  # a reminder this late is no longer at the time its owner named
 AWAITING_OWNER_TEXT = 'waiting for your next message in this chat'
 HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h <note> | '
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
         'role every 1d [at 09:00] <charter> | role self <charter> | budget <id> <n>/day | '
         'run <id> (queue now, usual checks) | test <id> (preview, nothing sent) | '
         'pause|resume|cancel <id|all> [for 3d] | resume orphaned | off|on | warm on|off (keep this chat\'s cache warm) | owntime on|off | span [end] | '
-        'quiet <22:00-07:30|off|default|for 3h> | ok|keep|slow|stop|watch <id>')
+        'quiet <22:00-07:30|off|default|for 3h> | timezone default | ok|keep|slow|stop|watch <id>')
 
 
 def messages_count(delivered, in_flight, cap):
@@ -89,10 +89,15 @@ def named_times(engine, w, due):
 
 
 def at_named_time(engine, w, due, now):
-    """Whether this is a repeating reminder of the owner's that comes now, at a time they named: quiet hours don't hold it, or it
-    would never come (#475). One that comes more often than every four hours still pauses at night, and
-    one that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
-    if w.kind not in RECURRING_KINDS or not is_owner(w) or now - due > NAMED_LATE_S: return False
+    """Whether this is a reminder the owner set or asked for that comes now, at a time they named: quiet hours don't hold it. A repeating one
+    would never come otherwise (#475). One that comes more often than every four hours still pauses at night, and
+    any that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
+    if w.kind == 'at':
+        # "Thursday at 6": they knew it was in the night. A second try or a put-off comes too, in the same quiet hours (#487).
+        named, hours_end = w.trigger_json.get('named_at'), lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
+        if named is None or not owner_class(w) or now - due > NAMED_LATE_S: return False
+        return due == named or hours_end(named) is not None and hours_end(named) == hours_end(due)
+    if w.kind not in RECURRING_KINDS or not (is_owner(w) or owner_recurring(w)) or now - due > NAMED_LATE_S: return False
     if not named_times(engine, w, due): return False
     if w.kind == 'every': return w.base_interval_s >= governor.NAG_S
     # A cron's gaps, counted on a clock that is never changed: an hour that repeats or is missing once a year doesn't count.
@@ -103,10 +108,27 @@ def at_named_time(engine, w, due, now):
 
 
 def comes_in_quiet_hours(engine, w, due):
-    """The first of a repeating reminder's named times that quiet hours cover and that comes anyway, or None."""
+    """The first of a reminder's named times that quiet hours cover and that comes anyway, or None."""
     if not at_named_time(engine, w, due, due): return None
-    return next((t for t in named_times(engine, w, due) if quiet_until(engine, w.session_key, urgent=w.urgent, now=t, timed=False) is not None
+    times = [due] if w.kind == 'at' else named_times(engine, w, due)
+    return next((t for t in times if quiet_until(engine, w.session_key, urgent=w.urgent, now=t, timed=False) is not None
                  and wake_quiet_until(engine, w, t, now=t) is None), None)
+
+
+def night_reminders(engine, key):
+    """The end of the answer to `/pulse quiet 22:00-08:00`: the owner's reminders that these hours don't hold."""
+    chat = engine.store.get_session(key)
+    if chat is None or not chat.enabled: return ''
+    def at_night(w):
+        due = w.next_due_at  # Asked for in these quiet hours, or urgent: neither needs a named time.
+        if quiet_until(engine, key, now=due, timed=False) is not None and wake_quiet_until(engine, w, due, now=due) is None: return due
+        return comes_in_quiet_hours(engine, w, due)
+    came = sorted(((t, w) for w in engine.store.list_wakes(key) if w.status == 'active' and w.kind in TIME_KINDS and w.next_due_at is not None
+                   and (owner_class(w) or only_owner_ends(w)) and (t := at_night(w)) is not None), key=lambda x: x[0])
+    if not came: return ''
+    when = lambda t, w: f'{datetime.fromtimestamp(t, engine.policy.resolved_timezone()):{"%a %d %b %H:%M" if w.kind == "at" else "%H:%M"}}'
+    names = ', '.join(f'"{_clip(_oneline(w.title or w.note), 40)}" ({when(t, w)})' for t, w in came[:3])
+    return f' Still coming then: {names}' + (f' and {len(came) - 3} more (/pulse list)' if len(came) > 3 else '') + '.'
 
 
 def still_arrives(engine, w, now):
@@ -123,7 +145,9 @@ def wake_quiet_until(engine, w, due, *, now=None):
     release = quiet_until(engine, w.session_key, urgent=w.urgent, now=now)
     if release is None or not (asked_in_quiet_hours(engine, w, due, now) or at_named_time(engine, w, due, now)): return release
     until = json.loads(engine.store.get_meta('quiet:'+w.session_key) or '{}').get('until', 0)
-    return until if until > now else None
+    if until <= now: return None
+    # A one-time reminder that is over an hour late when the hold ends waits for the quiet hours after it as well.
+    return until if w.kind != 'at' or asked_in_quiet_hours(engine, w, due, until) or at_named_time(engine, w, due, until) else release
 
 
 def quiet_window(store, policy, key, now):
@@ -290,6 +314,7 @@ def _item(engine, wake, today_budget=None):
     role = f' · today {today_budget[0]}/{today_budget[1]}' if today_budget else ''
     if is_keep_warm(wake) and wake.status == 'active' and wake.next_due_at is None: due = 'no ping due now: ' + _no_ping_reason(engine, wake)
     kind = 'keep-warm' if is_keep_warm(wake) else wake.kind
+    if wake.kind == 'cron' and (days := _cron_days(wake.trigger_json.get('cron', ''))): kind += f' ({days})'
     held = app_closed_hold(engine, wake)
     if not engine.store.backend and wake.chat_type!='dm' and wake.platform in MESSAGING_PLATFORMS:
         chat=engine.store.get_session(wake.session_key)
@@ -403,7 +428,34 @@ def _ledger(engine, key, days):
     return '\n'.join(lines)
 
 
+DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+DAY = r'(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs?(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)s?'
+EVERY_DAY = re.compile(r'every (?P<other>(?:second|other|2nd)\s+)?(?P<days>days?|weekdays?|weekends?|'+DAY+r'\s*-\s*'+DAY+'|'
+                       +DAY+r'(?:(?:\s*(?:,\s*and\b|,|\band\b|&|/)\s*|\s+)'+DAY+r'\b)*)\s+(?P<note>.+)', re.I|re.DOTALL)
+ANOTHER_TIME = re.compile(r'(?:and|&|or)\s+(?:at\s+)?(?:\d{1,2}:\d{2}|\d{1,2}\s*[ap]\.?m\b|'+DAY+r'\b)', re.I)
+
+
+def _weekdays(text):
+    """The days that `every …` names, Monday = 0; empty for every day."""
+    text = text.lower().rstrip('s')
+    if text == 'day': return []
+    if text == 'weekday': return [0, 1, 2, 3, 4]
+    if text == 'weekend': return [5, 6]
+    days = [DAYS.index(x[:3].lower()) for x in re.findall(DAY, text, re.I)]
+    if '-' in text: return sorted((days[0]+n)%7 for n in range((days[1]-days[0])%7+1))
+    return sorted({*days})
+
+
+def _cron_days(expr):
+    """'Mon, Wed, Fri 07:30' for a cron with one time of day on given weekdays, else ''."""
+    match = re.fullmatch(r'(\d{1,2}) (\d{1,2}) \* \* ([0-7](?:[,-][0-7])*)', expr)
+    if not match: return ''
+    days = {n%7 for part in match[3].split(',') for a, _, b in [part.partition('-')] for n in range(int(a), int(b or a)+1)}
+    return ', '.join(DAYS[n].title() for n in range(7) if (n+1)%7 in days) + f' {int(match[2]):02d}:{int(match[1]):02d}'
+
+
 def _add(engine, session, text, *, role=False):
+    start = None  # the weekday the first one falls on (#486)
     clock = re.fullmatch(r'(\d{1,2}):(\d{2})(?:\s*([ap])\.?m\b\.?)?\s+(.+)', text, re.I|re.DOTALL)
     match = re.fullmatch(r'in (?P<duration>'+DURATIONS+r')\s+(?P<note>.+)', text, re.I|re.DOTALL)
     if role and text.startswith('self '):
@@ -418,25 +470,36 @@ def _add(engine, session, text, *, role=False):
     elif match:
         trigger, note = {'kind':'at','at':'in '+match['duration']}, match['note']
     else:
-        match = re.fullmatch(r'every (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
+        named = EVERY_DAY.fullmatch(text)
+        match = named or re.fullmatch(r'every (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
         if match:
-            trigger, note = {'kind':'every','every':match['duration']}, match['note']
+            trigger, note = {'kind':'every','every':'1d' if named else match['duration']}, match['note']
             if re.match(r'at\s+\d',note):
-                anchor=re.fullmatch(r'at\s+(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm)\b)?\s+(.+)',note,re.I|re.DOTALL)
+                anchor=re.fullmatch(r'at\s+(\d{1,2})(?::(\d{2}))?(?:\s*([ap])\.?m\b\.?)?\s+(.+)',note,re.I|re.DOTALL)
                 if not anchor or anchor[2] is None and anchor[3] is None:
                     raise ValueError('use at H:MM, 9am or 9:00pm followed by a note')
                 hour,minute=int(anchor[1]),int(anchor[2] or 0)
                 if minute>59 or (not anchor[3] and hour>23) or (anchor[3] and not 1<=hour<=12):
                     raise ValueError('invalid clock anchor')
-                if anchor[3]: hour=hour%12+(12 if anchor[3].lower()=='pm' else 0)
+                if anchor[3]: hour=hour%12+(12 if anchor[3].lower()=='p' else 0)
                 trigger['at']=f'{hour:02d}:{minute:02d}'
                 note=anchor[4]
+                if ANOTHER_TIME.match(note): raise ValueError('a reminder takes one time of day: add another one for the second time')
+            elif re.match(r'on\s+'+DAY+r'\b',note,re.I): raise ValueError('name the day first: every Friday at 9:00 <note>, or every second Friday at 9:00 <note>')
+            if named:
+                if 'at' not in trigger: raise ValueError(f'put the time right after the day: every {_oneline(named["days"])} at 18:00 <note>')
+                days = _weekdays(named['days'])
+                if named['other'] and not days: trigger['every'] = '2d'
+                elif named['other'] and len(days) != 1: raise ValueError('every second takes one weekday: every second Friday at 18:00 <note>')
+                if len(days) == 1: start, trigger['every'] = days[0], '14d' if named['other'] else '7d'
+                elif days and len(days) < 7:
+                    trigger = {'kind':'cron','cron':f'{minute} {hour} * * '+('1-5' if days == [0,1,2,3,4] else ','.join(str((d+1)%7) for d in days))}
         else:
             match = re.fullmatch(r'when silent (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
-            if not match: raise ValueError('use add in 2h <note>, add 16:30 <note>, every 1d at 09:00 <note>, or when silent 24h <note>')
+            if not match: raise ValueError('use add in 2h <note>, add 16:30 <note>, every 1d at 09:00 <note>, every Monday at 18:00 <note>, or when silent 24h <note>')
             parse_duration(match['duration'])
             trigger, note = {'kind':'owner_silent','after':match['duration']}, match['note']
-    if role and trigger['kind'] not in {'every','self'}:
+    if role and trigger['kind'] not in {'every','cron','self'}:
         raise ValueError('role_needs_recurring')
     with engine.store.atomic():
         session=engine.store.get_session(session.session_key)
@@ -446,8 +509,16 @@ def _add(engine, session, text, *, role=False):
             armed_session_id=session.current_session_id, title=_clip(note,80))
         _activation(engine,session,wake)
         result = engine.tool.prepare(wake, {'trigger':trigger})
+        if start is not None:
+            tz = engine.policy.resolved_timezone()
+            due = next_every(engine.clock.now(),86400,anchor=trigger['at'],timezone=tz)  # The next such time of day, then on to the weekday.
+            while datetime.fromtimestamp(due,zone(tz)).weekday() != start: due = next_every(due,86400,anchor=trigger['at'],timezone=tz,since=due)
+            result = replace(result,wake=engine.tool.feasible(replace(result.wake,next_due_at=due)))
         created = engine.store.create_wake(result.wake)
-    return _item(engine, created)+_clamps(result.clamped)+'\n'+engine.tool.cache_result(created)+'\n'+engine.tool.receipt(created,session)
+    # Its days are at least one day apart: the least gap a cron gets by default says nothing here.
+    full = nearly_full(engine.store,engine.policy,session.session_key,for_owner=True)
+    return (_item(engine, created)+('' if created.kind == 'cron' else _clamps(result.clamped))+'\n'+engine.tool.cache_result(created)+'\n'+engine.tool.receipt(created,session)
+            +(f'\n{full} /pulse list shows the ones in this chat; you can raise the limit in the settings.' if full else ''))
 
 
 def _clamps(clamped):
@@ -521,7 +592,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                 # The stored time is either a failed delivery's retry or an earlier hold's end (for example quiet hours).
                 until=float(engine.store.get_meta('not_before:'+o.id) or 0) or None
                 retry=o.error=='inject_failed' or int(engine.store.get_meta('inject_failures:'+o.id) or 0)>0
-            message_held=engine.message_hold_reason(w,session)
+            message_held=engine.message_hold_reason(w,session,o)
             text=engine.render_occurrence(w,replace(o,force_silent=bool(message_held)),session,
                                          held_by=reason if reason and defer and not off else (o.error if waiting else ''),
                                          message_held=message_held,cache_line=wake_cache,held_reports='')
@@ -737,6 +808,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
         if action in {'add','role'}: return _add(engine,session,rest,role=action=='role')
         if action == 'warm' and rest in {'','on','off'}: return _warm(engine,key,rest)
         if action == 'owntime' and rest in {'','on','off'}: return _owntime(engine,key,rest)
+        if action == 'timezone': return _timezone_default(runtime,session,rest)
         with engine.store.atomic():
             session=engine.store.get_session(key)
             if dm_only_refuses(engine.store, engine.policy, session): return _off_hint(session)
@@ -771,11 +843,12 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 # The range and where it comes from are always shown, so the default is known before it first holds a wake (#173).
                 window,source,until=quiet_window(engine.store,engine.policy,key,engine.clock.now())
                 if source=='chat override':
-                    quiet_label=(window+' (chat override), '+state if window else 'off for this chat (override)')
+                    quiet_label=(window+' (chat override), '+state if window else 'off for this chat (override)'+(', '+state if until is not None else ''))
                 else:
                     quiet_label=(f'{window} ({source}), ' if window else 'off in settings, ')+state
                     if until is not None: quiet_label+=' (chat override)'
                 zone_name,zone_source=engine.policy.timezone_source()
+                if zone_source=='another plugin': zone_source='set by another plugin; /pulse timezone default takes it back'
                 used,profile_used=cap_counts(engine.store,key)
                 daily = engine.daily(key)
                 counts={}
@@ -894,14 +967,19 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     for span in engine.store.span_list(key, open_only=True):
                         engine.store.span_close(span, 'session_off')
                 engine.signal()
-                return f'HeartBeat 2.0 {action} for this chat.'
+                from .tool import off_loses
+                if action=='on': return 'HeartBeat 2.0 on for this chat.'
+                return f'HeartBeat 2.0 off for this chat. {off_loses(engine,key)}Repeating ones stay set and go on after /pulse on.'
             if action == 'quiet':
                 ends = {str(quiet_until(engine,key)),str(json.loads(engine.store.get_meta('quiet:'+key) or '{}').get('until'))}
                 if rest=='default':
                     engine.store.connection.execute('DELETE FROM meta WHERE key=?',('quiet:'+key,))
                     override=None
                 elif rest.startswith('for '):
-                    override = {'until':engine.clock.now()+parse_duration(rest[4:])}
+                    # The chat's own range, or its "off", applies again when the time is over.
+                    kept = json.loads(engine.store.get_meta('quiet:'+key) or '{}')
+                    override = {**{k: kept[k] for k in ('range','ranges') if k in kept},
+                                'until':engine.clock.now()+parse_duration(rest[4:])}
                 elif rest == 'off': override = {'range':''}
                 else:
                     quiet_end(engine.clock.now(),rest,engine.policy.resolved_timezone())
@@ -912,8 +990,13 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     if occurrence.error=='quiet_hours' or engine.store.get_meta('not_before:'+occurrence.id) in ends:  # Something else may hold it by now.
                         engine.store.set_meta('not_before:'+occurrence.id,'')
                 engine.signal()
-                if rest=='default': return 'Quiet hours follow your settings again: '+(engine.policy.quiet_hours or 'none')
-                return f'Quiet for this chat: {rest}.'
+                if rest=='default': return 'Quiet hours follow your settings again: '+(engine.policy.quiet_hours or 'none')+'.'*bool(note:=night_reminders(engine,key))+note
+                if rest.startswith('for '):
+                    end = quiet_until(engine,key)
+                    follow = f' Then your quiet hours follow, until {_time(engine,end,compact=True)}.' if override['until'] < end < override['until']+86400 else ''
+                    near = override['until'] < engine.clock.now()+6*86400  # A weekday alone names the day only this far ahead.
+                    return f"Quiet for this chat: {rest}, until {_time(engine,override['until'],compact=near)}.{follow}"
+                return f'Quiet for this chat: {rest}.'+night_reminders(engine,key)
             if action not in {'why','pause','resume','cancel','ok','keep','slow','stop','watch'}:
                 raise ValueError(HELP)
             match = re.fullmatch(r'(\S+)(?: for (\S+))?',rest)
@@ -1092,7 +1175,7 @@ def _owntime(engine, key, rest):
             engine.store.set_meta('own_time_off:'+key, '1' if rest == 'off' else '')
             engine.store.set_meta('own_time_on:'+key, '1' if rest == 'on' else '')
         wid = 'owntime_'+hashlib.sha256(key.encode()).hexdigest()[:16]
-        if rest == 'on' and (wake := engine.store.get_wake(wid)) is not None:
+        if rest == 'on' and (wake := engine.store.get_wake(wid)) is not None and wake.session_key == key:
             _bind_builtin_destination(engine,wake,chat)
         if rest == 'off':
             # Off takes effect now, not at the next check: a turn queued or handed to the gateway but not yet started never
@@ -1114,6 +1197,16 @@ def _owntime(engine, key, rest):
         label = own_time_label(engine, key)
     if rest: engine.signal()  # The next check re-arms this chat's own time after on.
     return 'Own time: ' + label
+
+
+def _timezone_default(runtime, session, rest):
+    """/pulse timezone default: take back the zone another plugin set (#443). It moves its wakes in steps, so never in a transaction."""
+    if rest != 'default': raise ValueError('timezone expects default')
+    if session.chat_type != 'dm' and session.platform not in LOCAL_SURFACES: raise ValueError('this changes every chat of the profile: send it in a one-to-one chat')
+    result = runtime.follow_timezone(None)
+    if not result['ok']: raise ValueError(result['error'])
+    if result['pinned']: return f'The `timezone` setting still pins {result["zone"]}. Clear it to follow Hermes.'
+    return f'Reminders follow {result["zone"]} again ({result["source"]}). Moved to their local time there: {result["moved"]}.'
 
 
 def _warm(engine, key, rest):

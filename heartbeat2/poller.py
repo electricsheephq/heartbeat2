@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
                     FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
-from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps, only_owner_ends
+from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps, only_owner_ends, is_owner, known_zone
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
@@ -137,6 +137,7 @@ class Poller:
         self._owner_reserve=None
         self._idle_mark=None  # When this poller last wrote a sign of life while idling: (monotonic, wall).
         self._backend_missing={}
+        self._faults={}  # by side feature, so each fault is logged once
         self._round_began=time.monotonic()
         self._next_delivery_check=float('-inf')
         self._delivery_cursor=0
@@ -334,7 +335,7 @@ class Poller:
                 elif o.state=='started':
                     # Kept when a hook in this process holds its flight; a plugin reload keeps the flight, because the
                     # gateway's per-turn state is process-scoped (serving.gateway_turn_state, #262).
-                    if not s.backend and self._own_gateway_claim(o) and self._holds_flight(o): continue
+                    if not s.backend and self._holds_flight(o): continue
                     self.interrupt(o,'restart')
             for session in s.list_sessions() if self.process_start else []:
                 if session.busy_since is None: continue
@@ -547,6 +548,26 @@ class Poller:
             text=str(1+sum(int(line.split()[0]) for line in rest))+more
         self.notice(key,text)
 
+    def never_began(self,w,o,why='did not confirm its turn after three attempts'):
+        """Name the wake whose turn Hermes never began, once, on the owner's next turn (#436, #442)."""
+        chat=self.store.get_session(w.session_key)
+        if chat is None or not chat.enabled: return  # /pulse off ended it on purpose
+        if w.trigger_json.get('builtin'): return  # HeartBeat's own wakes, such as the report-back, come again by themselves.
+        if self.store.backend and self.policy.notify_via and one_shot(w) and (owner_class(w) or w.urgent): return  # Its failure notice says it.
+        from .wake_text import escape_text
+        mine=owner_class(w) or agreed_watcher(w)
+        asked=' the owner asked for' if mine else ''
+        if one_shot(w):
+            when=datetime.fromtimestamp(self.due_at(w,o),zone(self.policy.resolved_timezone()))
+            what,after=f'A one-time wake ({w.id}){asked}, due {when:%a %d %b %H:%M},',', and it will not run again'
+        else:
+            kind='role' if w.role else 'watcher' if is_watcher(w) else 'silence check' if w.kind=='owner_silent' else 'repeating wake'
+            what,after=f'A run of a {kind} ({w.id}){asked}',''
+        self.notice_first(99 if mine else 5,' never began: Hermes ',w.session_key,
+                          f'{what} never began: Hermes {why}{after}: "{escape_text(" ".join((w.title or w.note).split())[:120])}". '
+                          f'Tell the owner{"" if mine else " if it still matters"}.',
+                          ' more wake(s) never got their turn; pulse list shows them.')
+
     def ledger(self,wake,**counts):
         self.store.add_ledger(local_day(self.clock.now(),self.policy.resolved_timezone()),wake.id,**counts)
 
@@ -673,6 +694,17 @@ class Poller:
             time.sleep(STEP_PAUSE_S)
             self._round_began=time.monotonic()
 
+    def aside(self,fn):
+        """Run a side feature. Its fault must not keep reminders from running: it is logged once and shown as the last error (#429)."""
+        fault=''
+        try: fn()
+        except sqlite3.OperationalError: raise  # A busy or full database concerns the whole tick.
+        except Exception as exc:
+            fault=type(exc).__name__
+            if self._faults.get(fn.__name__)!=fault: self.log.warning('heartbeat2 %s failed (%s)',fn.__name__,fault,exc_info=True)
+        self._faults[fn.__name__]=fault
+        return fault
+
     def step_wakes(self,wakes,fn):
         def fresh(listed):
             w=self.store.get_wake(listed.id)
@@ -760,19 +792,18 @@ class Poller:
             # Each step finds its work in the stored rows, so a crash between two leaves the rest to the next tick.
             self._round_began=time.monotonic()
             self.step_wakes(s.list_wakes(status='active',kinds={'at'},where='next_due_at IS NULL'),self.terminal_one_shot)
-            self.own_time()
-            self.spans()
-            with s.atomic():
-                self.intake.reap_postcards()
-                s.postcard_archive(now)
-            self.keep_warm()
+            def postcards():
+                with s.atomic():
+                    self.intake.reap_postcards()
+                    s.postcard_archive(now)
+            faults=[f for f in map(self.aside,(self.own_time,self.spans,postcards,self.keep_warm)) if f]
             self.times()
             self.silence()
             if now-float(s.get_meta('last_gc_at') or 0)>=3600:
                 with s.atomic():
                     s.gc(ledger_days=self.policy.ledger_days,timezone=self.policy.resolved_timezone())
                     s.span_gc(now)
-            if s.get_meta('last_error')!='': s.set_meta('last_error','')
+            if s.get_meta('last_error')!=(fault:=faults[0] if faults else ''): s.set_meta('last_error',fault)
             self._owner_reserve={}  # Every waiting promise asks: count once a tick for each chat.
             try: self.dispatch_pending()
             finally: self._owner_reserve=None
@@ -890,7 +921,7 @@ class Poller:
                     self._hold_awaiting_owner(w,o,since=o.claimed_at)
                     continue
                 s.cas_occurrence(o.wake_id,o.dedupe_key,'claimed','dead',attempt=o.attempt,error='ack_timeout')
-                self.notice(w.session_key,'A wake was not acknowledged after three attempts.')
+                self.never_began(w,o)
                 self.terminal_one_shot(w)
                 governor.error(self,s.get_wake(o.wake_id))
             else: self.refund_claimed(o,'ack_timeout')
@@ -1392,6 +1423,8 @@ class Poller:
             if w.kind in TIME_KINDS:
                 if w.trigger_json.get('own_time') and s.span_list(wake_id=w.id, open_only=True): return
                 if one_shot(w) and s.list_occurrences(w.id,state='started'): return  # Its own turn may have just moved it (#408).
+                # The zone changed after this tick read its settings (Runtime.follow_timezone): the next tick has the new one.
+                if w.kind in RECURRING_KINDS and s.followed_zone().get('zone','')!=self.policy.followed_timezone: return
                 tz=self.policy.resolved_timezone()
                 w=self.follow_zone(w,tz,now)
                 # A report-back is due now by design and waits on holds, so the timer catch-up cutoff never misses it (#137).
@@ -1409,6 +1442,8 @@ class Poller:
                     # Pending rows absorb the tick unless all are unheld manual runs that spent an ack attempt.
                     if all(o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.attempt>=1 and o.held_since is None
                            and int(s.get_meta('accepted:'+o.id) or 0)>=1 for o in pending_rows):
+                        # Left out ahead of time after silent runs, then promised again by resume, keep or another schedule (#497).
+                        s.connection.execute("DELETE FROM occurrences WHERE wake_id=? AND dedupe_key=? AND state='skipped' AND error='governor'",(w.id,due.dedupe_key))
                         if s.add_occurrence(w.id,due.dedupe_key,state=due.state):
                             for o in pending_rows:
                                 s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',
@@ -1443,6 +1478,7 @@ class Poller:
 
         West, the stored time comes early: it moves on to the local time, which hasn't come yet. East, the local time comes
         first: the wake moves back to it, or, when it has already passed and wasn't served, fires once now in its place.
+        The zone before says which way it went: on a long flight the nearest local time can be the wrong day's.
         Either way the wake fires once for that local time, then the scheduler carries on in the new zone.
         """
         due=w.next_due_at
@@ -1452,7 +1488,12 @@ class Poller:
         around=local_neighbours(w,due,tz)
         if around is None: return w
         before,after=around
-        target=before if due-before<after-due else after
+        east=due-before<after-due
+        use=self.store.zone_in_use()
+        if known_zone(use.get('before')) and use['name']==self.policy.timezone_source()[0]:
+            here,there=(datetime.fromtimestamp(due,z).utcoffset() for z in (zone(use['before']),zone(tz)))
+            if here!=there: east=there>here
+        target=before if east else after
         if target<=now:
             if due<=now: return w  # Due either way: it fires now.
             served=((w.last_fired_at is not None and w.last_fired_at>=target)
@@ -1460,9 +1501,27 @@ class Poller:
             # However late, like any overdue recurring time: the move is at most the zone shift, and waiting loses the day.
             target=after if served else now
         if target==due: return w
-        if not self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=target): return w
+        # One that would have come before its expiry still does, up to the longest lifetime.
+        expires=w.expires_at+target-due if w.expires_at is not None and due<=w.expires_at<target else w.expires_at
+        if not self.store.cas_wake(w.id,'active',expected_version=w.version,next_due_at=target,expires_at=expires): return w
         self.log.info('heartbeat2 wake %s: next time %.0f is off its local schedule in this zone, now %.0f',w.id,due,target)
         return self.store.get_wake(w.id)
+
+    def move_to_zone(self,wakes,tz,name):
+        """Move these wakes at once to the zone `name` that was just stored, in a tick's short steps, and say which moved. A tick may get
+        to one first. An error here only leaves the rest to the next tick."""
+        moved,listed=[],{w.id:w for w in wakes}
+        def move(w):
+            if self.store.zone_in_use().get('name')!=name: return  # A later call went elsewhere.
+            was=listed[w.id]
+            w=self.follow_zone(w,tz,self.clock.now())
+            if w.next_due_at not in (None,was.next_due_at) and local_neighbours(was,was.next_due_at,tz):
+                words=w.title or (w.note if owner_class(w) else '')
+                moved.append({'id':w.id,'title':' '.join(words.split())[:60].replace('⟦pulse','[pulse'),'next':w.next_due_at})
+        try: self.step_wakes(wakes,move)
+        except Exception: self.log.warning('heartbeat2 left wakes for the next tick to move to the new zone',exc_info=True)
+        self.signal()
+        return moved
 
     def cancel_non_gateway_builtins(self, *, own_time=False):
         def cancel(w):
@@ -1535,13 +1594,15 @@ class Poller:
             if session.last_human_at is None or not session.episode_id: return
             wid=wake_id(key)
             w=s.get_wake(wid)
-            if session.platform in LOCAL_SURFACES and (w is None or w.status not in OWN_TIME_SCHEDULE_STATUSES):
+            if w is not None and w.session_key!=key: w=None  # It stayed with the chat this one was folded into (#429).
+            if w is None or session.platform in LOCAL_SURFACES and w.status not in OWN_TIME_SCHEDULE_STATUSES:
                 # A folded chat can already have a live schedule under its younger wake ID.
                 schedules=[item for item in s.list_wakes(session.session_key)
                            if item.trigger_json.get('own_time') and item.status_reason!='folded_own_time']
                 fallback=w if w is not None and w.status_reason!='folded_own_time' else next(iter(schedules),None)
                 w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
             if w is None:
+                while s.get_wake(wid) is not None: wid+='_'
                 s.create_wake(Wake(session.session_key,note,'self',id=wid,
                     platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
                     armed_session_id=session.current_session_id,creator='user',title='Own time',reason='Own time.',
@@ -1563,10 +1624,10 @@ class Poller:
                 # The normal own-time rearm would otherwise hide the old wake ending from spans().
                 self.close_wake_span(w.id, 'wake_inactive')
         # A live schedule with today's note and rhythm needs nothing.
-        settled={w.id for w in s.list_wakes(own_time=True) if w.status in OWN_TIME_SCHEDULE_STATUSES and w.note==note
+        settled={w.session_key for w in s.list_wakes(own_time=True) if w.status in OWN_TIME_SCHEDULE_STATUSES and w.note==note
                  and w.trigger_json.get('hours')==hours and w.trigger_json.get('floor',floor)==floor}
         for chat in chats:
-            if chat.last_human_at is None or not chat.episode_id or wake_id(chat.session_key) in settled: continue
+            if chat.last_human_at is None or not chat.episode_id or chat.session_key in settled: continue
             self.step(lambda: arrange(chat.session_key))
 
     def close_wake_span(self, wake_id, reason):
@@ -1791,13 +1852,14 @@ class Poller:
         if now-session.last_human_at>=after:
             s.add_occurrence(w.id,'s:'+session.episode_id)
 
-    def message_hold_reason(self,w,s):
-        """The agent's recurring work, watchers and own one-time wakes may continue while their messages are held."""
+    def message_hold_reason(self,w,s,o=None):
+        """The agent's recurring work, watchers and own one-time wakes may continue while their messages are held. `o` is the run it is
+        about: quiet hours don't hold what a reminder the owner asked for says at the time they named (#475)."""
         if s is None or not (holds_messages(w) or is_promise(w)):
             return ''
-        from .commands import quiet_until
+        from .commands import quiet_until, wake_quiet_until
         # Quiet hours hold a one-time wake itself (gate), not its message.
-        if holds_messages(w) and quiet_until(self,s.session_key,urgent=w.urgent) is not None:
+        if holds_messages(w) and (quiet_until(self,s.session_key,urgent=w.urgent) if o is None else wake_quiet_until(self,w,self.due_at(w,o))) is not None:
             return 'quiet_hours'
         if self.policy.unanswered_gate(w,s.unanswered_count):
             return 'unanswered'
@@ -1859,7 +1921,8 @@ class Poller:
         now=self.clock.now()
         if span is not None and now>=span.ends_at:
             return 'span_ended',False,None
-        if o.state=='pending' and o.held_since is not None and o.error.startswith('held_'):
+        # Quiet hours are looked up anew below: their end may have moved with the zone or a setting since it was stored.
+        if o.state=='pending' and (o.error=='quiet_hours' or o.held_since is not None and o.error.startswith('held_')):
             self.store.set_meta('not_before:'+o.id,'')
         if w.kind=='owner_silent' and o.dedupe_key.startswith('s:') and (s is None or o.dedupe_key!='s:'+(s.episode_id or '')):
             return 'episode_ended',False,None
@@ -1913,7 +1976,7 @@ class Poller:
         # gates still apply. Other wakes retain the existing hold/drop ordering.
         from .commands import wake_quiet_until
         quiet=wake_quiet_until(self,w,self.due_at(w,o))
-        message_held='' if quiet is not None and is_promise(w) else self.message_hold_reason(w,s)
+        message_held='' if quiet is not None and is_promise(w) else self.message_hold_reason(w,s,o)
         if quiet is not None and not message_held:
             return 'quiet_hours',w.kind not in RECURRING_KINDS,quiet if math.isfinite(quiet) else None
         mute=self.policy.unanswered_gate(w,s.unanswered_count)
@@ -2017,14 +2080,14 @@ class Poller:
             return
         if timeout=='ack_timeout':
             s.cas_occurrence(w.id,o.dedupe_key,'pending','dead',error='ack_timeout')
-            self.notice(w.session_key,'A wake was not acknowledged after three attempts.')
+            self.never_began(w,o)
             self.terminal_one_shot(s.get_wake(w.id))
             governor.error(self,s.get_wake(w.id))
             return
         if cache_line is None:
             cache_line='' if s.connection.in_transaction else self.cache_line(w)
         held_by=o.error  # Claim clears the stored deferral; retain it for this prompt.
-        message_held=self.message_hold_reason(w,session)
+        message_held=self.message_hold_reason(w,session,o)
         if is_keep_warm(w):
             # A keep-warm ping never speaks, whatever holds apply.
             if not o.force_silent and not s.update_occurrence(w.id,o.dedupe_key,'pending',force_silent=True): return
@@ -2056,11 +2119,11 @@ class Poller:
         span_id=span_id_from_key(o.dedupe_key)
         if (w.role or w.trigger_json.get('own_time') or w.trigger_json.get('report_back')) and not message_held and not o.force_silent and (
                 not span_id or not any(prior.started_at is not None for prior in s.span_occurrences(span_id))):
-            report_lines,shown=held_report_lines(s,w.session_key,payload_ok=bool(w.trigger_json.get('report_back')),
+            report_lines,shown=held_report_lines(s,w.session_key,engine=self,payload_ok=bool(w.trigger_json.get('report_back')),
                 agreed_only=bool(w.trigger_json.get('report_back') and (self.policy.unanswered_gate(w,session.unanswered_count)
                                                                         or self.policy.asleep(session,self.clock.now()))))
             if report_lines:
-                reports='\n'.join(['Held for the owner (their limits held these earlier). If you message them this turn, include what still matters:', *report_lines])
+                reports='\n'.join(['Held for the owner (their limits held these earlier). If you message them this turn, include what still matters. Each line says when it was for; a reminder from then may be out of date, so name that time:', *report_lines])
                 s.set_meta('report_shown:'+o.id,json.dumps(shown))
         handoffs=''
         handoff_key='handoff_shown:'+o.id
@@ -2188,6 +2251,7 @@ class Poller:
             if count>=5:
                 if self.supersede_claimed(o): return
                 s.cas_occurrence(w.id,o.dedupe_key,'claimed','dead',attempt=o.attempt,error='inject_failed')
+                if w.kind not in RECURRING_KINDS: self.never_began(w,o,'refused it five times')  # A repeating wake just runs again.
                 self.terminal_one_shot(s.get_wake(w.id))
                 governor.error(self,s.get_wake(w.id))
             else: self.refund_claimed(o,'inject_failed')
@@ -2431,6 +2495,7 @@ class Poller:
         seconds=parse_duration(args['next_check'])
         left=self.put_offs_left(w)
         if left is None: return None,'next_check ignored: this wake cannot be put off'
+        if w.status not in {'active','paused'}: return None,f'next_check ignored: this wake is already {w.status} and does not come back'
         if self.moved(w,o): return None,'next_check ignored: you already gave this wake a new time'
         if args['outcome']=='done': return None,'next_check ignored: outcome=done ends this wake; use progress or no_change to have it come back'
         if args['notify']: return None,('next_check ignored: '+('your summary is kept for the owner' if o.held_reason.startswith('message_held:') else
@@ -2470,7 +2535,9 @@ class Poller:
         return max(0,LATER_MAX-self.times_put_off(w)) if self._latest_put_off(w)>=LATER_MIN_S else 0
 
     def times_put_off(self,w):
-        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
+        """Put-offs of the one-time wake only: `back_at:` marks them. A next_check from its time as a repeating wake has no mark (#430)."""
+        return sum(o.state in {'done','interrupted'} and bool(o.next_check_s) and bool(self.store.get_meta('back_at:'+o.id))
+                   for o in self.store.list_occurrences(w.id)) if w.kind=='at' else 0
 
     def times_unanswered(self,w):
         """Turns of a one-time wake that ended without `respond`, or that a restart cut off before they did anything."""

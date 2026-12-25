@@ -27,7 +27,7 @@ def asked_in_chat(wake):
     """A recurring reminder the agent set because the owner asked for it in their own message (#467).
 
     It lasts like one set with /pulse add, and no reply is not a no. What it costs still counts as the agent's, so it is not
-    owner_class. In quiet hours and at the daily message limit it works silently and its message waits, as before.
+    owner_class. At the daily message limit, and in quiet hours unless it comes at a time they named, it works silently and its message waits.
     With `self` the agent chooses the times, so that stays its own."""
     return (bool(wake.owner_requested) and wake.creator == 'agent' and wake.kind in {'every', 'cron'} and wake.parent_wake_id is None
             and not wake.babysit and not wake.role and not wake.trigger_json.get('builtin'))
@@ -170,6 +170,13 @@ def is_direct_chat(platform, chat_type, chat_id) -> bool:
     return platform in ONE_TO_ONE_DM_PLATFORMS
 
 
+def known_zone(name) -> bool:
+    try:
+        return bool(name) and isinstance(name, str) and bool(ZoneInfo(name))
+    except Exception:  # Not only for a missing one: 'America' is a folder.
+        return False
+
+
 def zone_name(tz, now=0.0, *, localtime=False) -> str:
     """A readable zone name (#172): the IANA key; for the zone read from /etc/localtime (localtime=True), the name that
     file links to; otherwise the zone's own abbreviation. A missing key alone never says where a zone came from."""
@@ -192,6 +199,17 @@ def zone_name(tz, now=0.0, *, localtime=False) -> str:
 def cap_counts(store, session_key, exclude_id=None, *, for_owner=False) -> tuple[int, int]:
     """Settings-owned built-ins never consume user wake slots."""
     return store.active_wake_counts(session_key, exclude_id, for_owner=for_owner)
+
+
+def nearly_full(store, policy, session_key, *, for_owner=False):
+    """How full this chat, or else the profile, is from nine tenths of its limit of open wakes on; '' before (#469).
+    Counted as the refusal counts it."""
+    here, everywhere = cap_counts(store, session_key, for_owner=for_owner)
+    for used, limit, where, setting in ((here, policy.max_active, 'This chat has', 'max_active'),
+                                        (everywhere, policy.max_active_profile, 'The chats of this profile together have', 'max_active_profile')):
+        if used * 10 >= limit * 9:
+            return f'{where} {used} of {limit} open wakes now ({setting}); at {limit} new ones are refused.'
+    return ''
 
 
 def unknown_kind(kind):
@@ -274,6 +292,7 @@ class Policy:
     ledger_days: int = 30
     clock: Clock = field(default_factory=SystemClock, repr=False, compare=False)
     profile_timezone: str = field(default="", repr=False, compare=False)
+    followed_timezone: str = field(default="", repr=False, compare=False)  # Set by another plugin (Runtime.follow_timezone).
 
     @classmethod
     def from_settings(cls, settings: Mapping[str, Any], *, clock: Clock | None = None,
@@ -281,7 +300,7 @@ class Policy:
         defaults = cls()
         values = {}
         for f in fields(cls):
-            if f.name in {"clock", "profile_timezone"} or f.name not in settings:
+            if f.name in {"clock", "profile_timezone", "followed_timezone"} or f.name not in settings:
                 continue
             value, default = settings[f.name], getattr(defaults, f.name)
             if value is None:
@@ -393,10 +412,14 @@ class Policy:
         """The effective zone's name and where it comes from, for status and desk (#172)."""
         if self.timezone:
             return self.timezone, "plugin setting"
+        if known_zone(self.followed_timezone):
+            return self.followed_timezone, "another plugin"
         return self.inherited_timezone()
 
-    def inherited_timezone(self) -> tuple[str, str]:
-        """The zone the plugin follows when its own `timezone` setting is blank: Hermes', then TZ, then the system's."""
+    def inherited_timezone(self, at: float | None = None) -> tuple[str, str]:
+        """The zone the plugin follows when neither its own `timezone` setting nor another plugin sets one: Hermes', then TZ,
+        then the system's. A zone without an IANA name goes by its abbreviation at `at`, by default now."""
+        at = self.clock.now() if at is None else at
         if self.profile_timezone:
             try:
                 ZoneInfo(self.profile_timezone)
@@ -407,7 +430,7 @@ class Policy:
             from hermes_time import get_timezone
             tz = get_timezone()
             if tz is not None:
-                return zone_name(tz, self.clock.now()), "Hermes"
+                return zone_name(tz, at), "Hermes"
         except Exception:
             pass
         if os.environ.get("TZ"):
@@ -419,9 +442,9 @@ class Policy:
         # resolved_timezone returns, not the system zone.
         try:
             with open("/etc/localtime", "rb") as source:
-                return zone_name(ZoneInfo.from_file(source), self.clock.now(), localtime=True), "system"
+                return zone_name(ZoneInfo.from_file(source), at, localtime=True), "system"
         except (OSError, ValueError):
-            return zone_name(datetime.fromtimestamp(self.clock.now()).astimezone().tzinfo, self.clock.now()), "system"
+            return zone_name(datetime.fromtimestamp(at).astimezone().tzinfo, at), "system"
 
     def timezone_pin_notice(self) -> str:
         """A plugin `timezone` that differs from the zone Hermes sets: shown so a stale pin isn't mistaken for Hermes' zone (#172)."""
@@ -443,6 +466,8 @@ class Policy:
                 return ZoneInfo(self.timezone)
             except (ZoneInfoNotFoundError, ValueError) as exc:
                 raise ValueError(f"invalid timezone: {self.timezone}") from exc
+        if known_zone(self.followed_timezone):
+            return ZoneInfo(self.followed_timezone)
         if self.profile_timezone:
             try:
                 return ZoneInfo(self.profile_timezone)
@@ -536,7 +561,8 @@ class Policy:
         if wake.role and babysit:
             return Gate(False, 'role_not_babysit')
         if (wake.creator == "user" and not wake.role or asked_in_chat(wake)) and created_in != "human_turn":
-            return Gate(False, "owner_item")
+            return Gate(False, "owner_item", "This one is the owner's: only a turn of theirs can change it. If it is the one running now and they want it later, "
+                        "put it off with next_check where that is offered; otherwise do it in their next turn.")
         if action not in {"update", "resume", "pause", "cancel", "off"}:
             return Gate(False, "unknown_action")
         if action == "pause" and wake.status != "active":

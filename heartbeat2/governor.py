@@ -7,6 +7,7 @@ from dataclasses import replace
 from datetime import datetime
 import json
 import logging
+import re
 from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
 from .policy import cap_counts, is_keep_warm, only_owner_ends, owner_recurring, runs_until_stopped
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration, zone
@@ -76,6 +77,19 @@ def owner_replied(wake):
     """The owner's word to go on is the reply a wake paused as ignored was waiting for: its count starts again (#450). Without
     this, its next run would pause it before anyone could reply. The other counts stay: a good run clears those itself."""
     return {'ignored_streak':0} if wake.status=='paused' and wake.status_reason=='governor:ignored' else {}
+
+
+def first_cron(engine,wake,minimum):
+    """The next cron time from now on. The minimum gap of the owner's reminder holds between two of its own times, as in `time_due`: setting,
+    resuming or running it shortly before one never drops that one (#481). The agent's own wakes keep the gap from now."""
+    now,expr,tz=engine.clock.now(),wake.trigger_json['cron'],engine.policy.resolved_timezone()
+    if not only_owner_ends(wake) or not minimum: return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum or 0)
+    last=None
+    for o in engine.store.list_occurrences(wake.id):
+        if o.state=='skipped' or not o.dedupe_key.startswith('t:'): continue
+        try: last=max(last or 0,float(o.dedupe_key[2:]))
+        except ValueError: last=now  # an unknown time counts as just now
+    return next_cron(expr,now=now if last is None else max(now,last+minimum-.000001),timezone=tz)
 
 
 def begin_again(engine,wake):
@@ -148,7 +162,7 @@ def owner_answer(engine,wake,answer):
             updates['base_interval_s']=max(w.base_interval_s or p.interval_floor(w),interval)
         if w.kind in RECURRING_KINDS:
             updates['eff_interval_s']=interval
-            updates['next_due_at']=(next_cron(w.trigger_json['cron'],now=engine.clock.now(),timezone=p.resolved_timezone(),minimum_interval_s=interval)
+            updates['next_due_at']=(first_cron(engine,w,interval)
                 if w.kind=='cron' else next_every(engine.clock.now(),interval,anchor=w.trigger_json.get('at') if w.kind=='every' else None,timezone=p.resolved_timezone(),since=w.next_due_at,**engine.timing(w)))
         if answer=='slow' and w.kind in PROBE_KINDS:
             interval=max(p.probe_floor_seconds,parse_duration(w.trigger_json.get('check_every',p.probe_floor_seconds)))
@@ -161,6 +175,12 @@ def owner_answer(engine,wake,answer):
         s.set_meta('card:'+w.id,'')
         engine.signal()
         return {'ok':True,'cadence_s':interval,'cache':engine.cache_line(w,seconds=interval)} if answer=='slow' else {'ok':True}
+
+
+def last_time(s,w):
+    """The newest scheduled time this wake came for. Its turn may have started much later, and a run by hand is none."""
+    times=[float(o.dedupe_key[2:]) for o in s.list_occurrences(w.id) if o.state!='skipped' and re.fullmatch(r't:[0-9.]+',o.dedupe_key)]
+    return max(times,default=w.last_fired_at or float('inf'))
 
 
 def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
@@ -189,6 +209,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
         from .cache import interval
         eff=interval(w,eff,ttl,floor)
         updates['eff_interval_s']=eff
+        stale=[]
         try:
             scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
         except ValueError:
@@ -211,7 +232,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
 
             def next_due(minimum):
                 if scheduled is None:
-                    return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum)
+                    return first_cron(engine,w,minimum)
                 # The poller took up this tick at created_at; time_due measured from the same moment, so a turn that
                 # started late (chat spacing, a busy chat, a hold) doesn't push the next tick back.
                 picked_up=anchor.created_at or scheduled
@@ -261,6 +282,11 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
                     due=plan(due,due)
             updates['next_due_at']=due
             if not_after is not None: updates['next_due_at']=min(updates['next_due_at'],not_after)
+        # After a move west its local time can lie ahead again on the day it already came (#443): then the time already set stands.
+        use=s.zone_in_use()
+        if (use.get('before') and (w.kind=='cron' or w.trigger_json.get('at')) and eff>=(w.eff_interval_s or 0) and not stale
+                and w.next_due_at is not None and use['at']>=last_time(s,w)):
+            updates['next_due_at']=max(updates['next_due_at'],w.next_due_at)
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
         w=s.get_wake(w.id)

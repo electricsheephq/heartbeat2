@@ -1,5 +1,6 @@
 """A bounded, read-only view of this chat's responsibilities and budgets."""
 import json
+from datetime import datetime
 from types import SimpleNamespace
 
 from .commands import QUIET_ALL_DAY, _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window, still_arrives
@@ -33,7 +34,13 @@ def agreed_reports(store, session_key):
             if (w := store.get_wake(o.wake_id)) is not None and w.status != 'cancelled' and agreed_watcher(w)]
 
 
-def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_only=False) -> tuple[list[str], list[tuple[str, str]]]:
+def _due(occurrence) -> float:
+    """When a run was for: its scheduled time (after downtime it starts later), else when it started."""
+    try: return float(occurrence.dedupe_key.removeprefix('t:'))
+    except ValueError: return occurrence.started_at or occurrence.ended_at
+
+
+def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_only=False, engine=None) -> tuple[list[str], list[tuple[str, str]]]:
     # Results of turns that read outside text go only to the owner and the fenced report-back turn (#137).
     # Under the unanswered mute a report-back passes on only the results of watchers the owner asked for (#108).
     pending = [o for o in (agreed_reports(store, session_key) if agreed_only else store.held_reports(session_key))
@@ -44,7 +51,13 @@ def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_on
         w = store.get_wake(o.wake_id)
         title = _plain(_clip(_oneline(w.title or w.note), 60))
         summary = _plain(_clip(_oneline(o.summary), 280 if one_shot(w) else 160))  # A one-time wake has no next turn to say the rest.
-        lines.append(f'- {title} ({o.wake_id}): {summary}')
+        # "Take your tablet" from Monday evening must not read like one from today.
+        when = ''
+        if engine is not None:
+            due = _due(o)
+            day = datetime.fromtimestamp(due, engine.policy.resolved_timezone()).strftime('%a %Y-%m-%d %H:%M %Z')
+            when = f', {day}, {_age(engine.clock.now() - due)} ago'
+        lines.append(f'- {title} ({o.wake_id}{when}): {summary}')
     if len(pending) > limit:
         lines.append(f'- … {len(pending) - limit} more after these (they come back next time)')
     return lines, [(o.wake_id, o.dedupe_key) for o in shown]
