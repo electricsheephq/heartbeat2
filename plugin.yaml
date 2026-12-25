@@ -72,7 +72,7 @@ config_schema:
     type: str
     default: "22:00-08:00"
     label: "Quiet hours"
-    description: "HH:MM-HH:MM, may cross midnight; blank for none. Due one-shots wait until the end. A recurring reminder you set with /pulse add still comes at its time, unless it comes more often than every 4 hours. The agent's own recurring work keeps running inside them, with its messages held."
+    description: "HH:MM-HH:MM, may cross midnight; blank for none. Due one-shots wait until the end. A recurring reminder you set with /pulse add and a time of day still comes at that time, unless it comes more often than every 4 hours. The agent's own recurring work keeps running inside them, with its messages held."
   quiet_hours_urgent:
     type: bool
     default: false
