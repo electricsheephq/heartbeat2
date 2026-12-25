@@ -8,7 +8,7 @@ from datetime import datetime
 import json
 import logging
 from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
-from .policy import cap_counts, is_keep_warm, is_owner, only_owner_ends, runs_until_stopped
+from .policy import cap_counts, is_keep_warm, only_owner_ends, owner_recurring, runs_until_stopped
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration, zone
 
 VALUABLE = {'progress','done','needs_attention'}
@@ -17,7 +17,7 @@ NAG_S = 4*3600  # an owner's reminder that comes more often is a nag: settled si
 
 def stays_unanswered(w):
     """A recurring reminder the owner set: no reply is not a no, so it neither pauses nor slows down for one (#427)."""
-    return is_owner(w) and runs_until_stopped(w)
+    return owner_recurring(w) and runs_until_stopped(w)
 
 
 def value(engine,o):
@@ -103,7 +103,7 @@ def paused_reminder(wake):
 
 def limit_skipped(engine,wake,reason):
     """Keep that a daily limit dropped a run of a recurring reminder the owner set, until they hear of it."""
-    if reason not in LIMIT_SETTINGS or not is_owner(wake) or wake.kind not in RECURRING_KINDS: return
+    if reason not in LIMIT_SETTINGS or not owner_recurring(wake): return
     s=engine.store
     row=json.loads(s.get_meta('limit_skip:'+wake.id) or '{}')
     setting,what=LIMIT_SETTINGS[reason]

@@ -13,7 +13,7 @@ import uuid
 from .model import Session, RECURRING_KINDS, TIME_KINDS, reads_outside_text, span_id_from_key
 from .grants import PRIVATE_CLOSED, close_private_group, destination_changed, grant_scope, observed_thread, private_chat
 from . import delivery, fallback, governor, serving
-from .policy import LOCAL_SURFACES, is_direct_chat, is_keep_warm, is_owner
+from .policy import LOCAL_SURFACES, is_direct_chat, is_keep_warm, owner_recurring
 from .wake_text import moved_line
 
 MARKER = re.compile(r'^⟦pulse o:([^\s]+) a:(\d+)(?: n:([0-9a-f]{16}))?⟧(?:\s|$)')
@@ -1242,7 +1242,7 @@ class Intake:
             for w in s.list_wakes(key):
                 card=s.get_meta('card:'+w.id)
                 if can_speak and owner_turn and (skipped:=governor.limit_notice(e,w)): lines.append(skipped)
-                if card and is_owner(w) and w.kind in RECURRING_KINDS and w.status_reason=='governor:ignored':
+                if card and owner_recurring(w) and w.status_reason=='governor:ignored':
                     if can_speak and owner_turn:  # Like the keep-warm line: only the owner can answer it.
                         lines.append(governor.paused_reminder(w))
                         s.set_meta('card:'+w.id,'')

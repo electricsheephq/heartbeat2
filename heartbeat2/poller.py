@@ -23,7 +23,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
                     FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
-from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_owner, is_watcher, one_shot, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps
+from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
 from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
@@ -2419,7 +2419,7 @@ class Poller:
         # Each report-back carries its own batch of held results, so a matching summary can still be new (#137).
         # A one-time wake speaks twice only if it was moved, so the second time is wanted (#408). So is every time of a
         # repeating reminder the owner set, whatever its words (#425).
-        if not o.notify or not o.summary.strip() or w.kind=='at' or w.trigger_json.get('report_back') or is_owner(w) and w.kind in RECURRING_KINDS: return None
+        if not o.notify or not o.summary.strip() or w.kind=='at' or w.trigger_json.get('report_back') or owner_recurring(w): return None
         return next((x for x in self.store.list_occurrences(w.id,state='done') if x.delivered and x.summary_hash==o.summary_hash
                      and x.ended_at is not None and 0<=self.clock.now()-x.ended_at<=86400),None)
 

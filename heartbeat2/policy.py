@@ -23,9 +23,24 @@ def is_owner(wake):
     return wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin') and not wake.agent_edited
 
 
+def asked_in_chat(wake):
+    """A recurring reminder the agent set because the owner asked for it in their own message (#467).
+
+    It lasts and speaks like one set with /pulse add. What it costs still counts as the agent's, so it is not owner_class.
+    With `self` the agent chooses the times, so that stays its own."""
+    return (bool(wake.owner_requested) and wake.creator == 'agent' and wake.kind in {'every', 'cron'} and wake.parent_wake_id is None
+            and not wake.babysit and not wake.role and not wake.trigger_json.get('builtin'))
+
+
 def only_owner_ends(wake):
-    """A repeating wake the owner set. The agent can't cancel it from its own turn, so `done` there means done for this time (#457)."""
-    return wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin') and wake.kind in RECURRING_KINDS
+    """A repeating wake the owner set or asked for. The agent can't cancel it from its own turn, so `done` there means done for this time (#457)."""
+    return asked_in_chat(wake) or (wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin')
+                                   and wake.kind in RECURRING_KINDS)
+
+
+def owner_recurring(wake):
+    """A recurring reminder that is still as the owner wanted it: the agent hasn't changed it by itself."""
+    return only_owner_ends(wake) and not wake.agent_edited
 
 
 def runs_until_stopped(wake):
@@ -45,7 +60,7 @@ def owner_class(wake):
 def sleeps(wake):
     """The agent's own work, which sleeps once the owner has been away `sleep_after_days` (#62). Owner wakes, reminders and
     watchers the owner asked for, and the owner's keep-warm still run."""
-    return not owner_class(wake) and not agreed_watcher(wake) and not is_keep_warm(wake)
+    return not owner_class(wake) and not owner_recurring(wake) and not agreed_watcher(wake) and not is_keep_warm(wake)
 
 
 def agreed_watcher(wake):
@@ -58,8 +73,8 @@ def agreed_watcher(wake):
 
 
 def goes_first(wake):
-    """The owner's own wake, or a watcher they asked for: it never waits behind a promise that can't speak."""
-    return owner_class(wake) or agreed_watcher(wake)
+    """The owner's own wake, or one they asked for: it never waits behind a promise that can't speak."""
+    return owner_class(wake) or owner_recurring(wake) or agreed_watcher(wake)
 
 
 def is_watcher(wake):
@@ -67,7 +82,7 @@ def is_watcher(wake):
 
 
 def holds_messages(wake):
-    return not is_owner(wake) and (wake.kind in RECURRING_KINDS or is_watcher(wake))
+    return not is_owner(wake) and not owner_recurring(wake) and (wake.kind in RECURRING_KINDS or is_watcher(wake))
 
 
 def one_shot(wake):
@@ -519,7 +534,7 @@ class Policy:
             return Gate(False, 'builtin_settings_owned', 'Keep-warm is the owner\'s: they turn it on and off with /pulse warm on|off.')
         if wake.role and babysit:
             return Gate(False, 'role_not_babysit')
-        if wake.creator == "user" and not wake.role and created_in != "human_turn":
+        if (wake.creator == "user" and not wake.role or asked_in_chat(wake)) and created_in != "human_turn":
             return Gate(False, "owner_item")
         if action not in {"update", "resume", "pause", "cancel", "off"}:
             return Gate(False, "unknown_action")
@@ -689,7 +704,7 @@ class Policy:
         return bool(self.sleep_after_days) and last is not None and now - last >= self.sleep_after_days * 86400
 
     def unanswered_gate(self, wake: Wake, unanswered_count: int) -> str | None:
-        if unanswered_count >= self.max_unanswered and not owner_class(wake) and not agreed_watcher(wake):
+        if unanswered_count >= self.max_unanswered and not goes_first(wake):
             return "held_unanswered" if is_watcher(wake) else "unanswered"
         return None
 

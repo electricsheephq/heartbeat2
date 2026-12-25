@@ -6,7 +6,7 @@ import re
 
 from .clock import Clock
 from .model import Wake, Occurrence, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER
-from .policy import LOCAL_SURFACES, is_promise, owner_requested, agreed_watcher, only_owner_ends, owner_class
+from .policy import LOCAL_SURFACES, is_promise, owner_requested, agreed_watcher, asked_in_chat, goes_first, only_owner_ends, owner_class
 from .schedule import zone
 
 HOLD_LABELS = {
@@ -136,7 +136,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
     local = datetime.fromtimestamp(now, zone(timezone))
     label = ("role" if wake.role else "check-in" if wake.kind == "owner_silent"
              else "wake" if wake.kind in TIME_KINDS else "watcher")
-    owner = "you at the owner's request" if owner_requested(wake) or agreed_watcher(wake) else "you" if wake.creator == "agent" else "the owner"
+    owner = "you at the owner's request" if owner_requested(wake) or agreed_watcher(wake) or asked_in_chat(wake) else "you" if wake.creator == "agent" else "the owner"
     owner_age = _age(now - session.last_human_at) if session.last_human_at is not None else "unknown"
     why = wake.reason or trigger_summary or wake.kind
     if held_by in HOLD_LABELS:
@@ -223,7 +223,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                     "with what to tell them, in your own words, early enough to still be of use; if it is refused or only proposed, say it now. "
                     "Routine results never need a message. Then " + respond]
     else:
-        contract = live_contract(owner_age, respond, asked=owner_class(wake) or agreed_watcher(wake), puts_left=puts_left,
+        contract = live_contract(owner_age, respond, asked=goes_first(wake), puts_left=puts_left,
                                  late=say_late)
     finished = 'the work is finished for good'
     settled = '- If the chat shows the note\'s subject was settled after this wake was armed, end it silently: outcome="done", notify=false.'

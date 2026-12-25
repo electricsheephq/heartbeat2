@@ -77,7 +77,7 @@ def test_requested_reminder_bypasses_daily_caps(engine, cap):
 
 
 # A watcher the owner asks for is no longer a negative control: tests/test_108_agreed_watchers.py (#108 item 1).
-@pytest.mark.parametrize('control', ['undeclared', 'internal', 'empty', 'every', 'stale'])
+@pytest.mark.parametrize('control', ['undeclared', 'internal', 'empty', 'self', 'stale'])
 def test_negative_controls(engine, control):
     if control == 'internal':
         engine.intake.pre_llm_call(session_id='sid', turn_id='internal',
@@ -87,11 +87,11 @@ def test_negative_controls(engine, control):
         if control == 'stale':
             engine.intake.pre_llm_call(session_id='sid', turn_id='later',
                                      user_message='Internal event', platform='telegram')
-    kind = 'every' if control == 'every' else 'subagent_done' if control == 'watcher' else 'at'
+    kind = 'self' if control == 'self' else 'subagent_done' if control == 'watcher' else 'at'
     w, result = create(engine, requested=control != 'undeclared', kind=kind)
     assert flag(w) is False
     if control != 'undeclared':
-        assert result.get('owner_asked_ignored') == ('not_one_shot_or_watcher' if kind != 'at' else 'not_owner_turn')
+        assert result.get('owner_asked_ignored') == ('not_for_this_kind' if kind != 'at' else 'not_owner_turn')
     else:
         assert 'owner_asked_ignored' not in result
     finish(engine)
