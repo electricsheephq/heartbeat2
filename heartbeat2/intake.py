@@ -749,12 +749,12 @@ class Intake:
         e.terminal_one_shot(s.get_wake(w.id))
 
     def _stopped_by_message(self,key):
-        """Hermes before 0.23 shows us the message that interrupted a turn only after the turn's end (#458)."""
+        """Hermes before 0.23 never shows the message that interrupted a turn to the dispatch hook: the turn that answers it is the first sign (#458)."""
         e,s=self.engine,self.engine.store
         wake_id,dedupe=self.stopped_turns.pop(key,('',''))
         o=s.get_occurrence(wake_id,dedupe) if wake_id else None
         if o is None or o.error!='owner_interrupted' or o.ended_at is None or e.clock.now()-o.ended_at>NEW_STOP_S: return
-        if self.owner_stops.get(key,0)>=(o.claimed_at or o.started_at or 0): return
+        if max(self.owner_stops.get(key,0),self.new_stops.get(key,0),self.new_sent.get(key,(0,))[0])>=(o.started_at or 0): return
         with s.atomic():
             w=s.get_wake(wake_id)
             if e._silent_promise(w,o): return  # that one is named already
@@ -826,7 +826,6 @@ class Intake:
         command=text.lstrip()  # as Hermes reads it
         if key and not re.match(r'/[\w-]+(@\S+)?(\s|$)',command):  # "/etc/hosts ok?" is no command
             self.owner_wrote[key]=self.engine.clock.now()
-            self._stopped_by_message(key)
         elif key and (STOP_COMMAND.match(command) or NEW_COMMAND.match(command)):
             self.owner_wrote.pop(key,None)
             if STOP_COMMAND.match(command): self.owner_stops[key]=self.engine.clock.now()
@@ -902,7 +901,8 @@ class Intake:
         if identity is None: return None
         key=identity.session_key
         before=s.get_session(key)  # as it was before this turn's own message counts
-        owner_seen=key in self.inbounds or self.owner_turns.get(session_id)==turn_id
+        dispatched=key in self.inbounds
+        owner_seen=dispatched or self.owner_turns.get(session_id)==turn_id
         self.inbounds.discard(key)
         said=self.inbound_ids.pop(key,None)
         self.anchors[session_id]=(turn_id,OriginState.anchor(conversation_history))
@@ -987,6 +987,7 @@ class Intake:
         if previous and turn_id and previous.turn_id and previous.turn_id!=turn_id:
             # Apply the new owner row before terminal cleanup of a prior flight.
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
+        if owner_seen and not (dispatched or message_seen or parsed or agent_turn): self._stopped_by_message(key)
         with s.thread_lock:
             self.bindings[session_id]=key
             self.turns[session_id]=turn_id
@@ -1601,10 +1602,9 @@ class Intake:
                 if not s.backend and interrupted and 'gateway_shutdown' in reason: cause='restart'
                 if reason=='new_command': cause='session_reset'
                 # A voice note or photo interrupts the turn under the same reason as /stop (#458). Only /stop is a wish for silence.
-                began=o.claimed_at or o.started_at or 0
-                if owner_interrupt and self.owner_stops.get(key,0)<began:
-                    if self.owner_wrote.get(key,0)>began: cause='owner_message'
-                    elif not s.backend: self.stopped_turns[key]=(o.wake_id,o.dedupe_key)  # the message may still be on its way here
+                if owner_interrupt and self.owner_stops.get(key,0)<(o.started_at or 0):
+                    if self.owner_wrote.get(key,0)>(o.claimed_at or o.started_at or 0): cause='owner_message'
+                    elif not s.backend: self.stopped_turns[key]=(o.wake_id,o.dedupe_key)  # the answer to a message may still follow
                 if s.backend and interrupted:
                     if reason in {'interrupted_by_system(turn_liveness_watchdog)',
                                   'interrupted_during_api_call(turn_liveness_watchdog)'}: cause='watchdog'
