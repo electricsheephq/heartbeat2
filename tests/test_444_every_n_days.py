@@ -150,15 +150,22 @@ def test_a_turn_that_ends_after_midnight_does_not_bring_it_back_the_same_day(eng
     assert engine.store.get_wake(wake.id).next_due_at == due + days * DAY
 
 
-def test_a_next_check_chosen_in_a_run_by_hand_counts_from_that_day(engine):
-    wake = arm(engine, '1d')
+@pytest.mark.parametrize('wrote', [False, True])
+@pytest.mark.parametrize('every, check, days', [('1d', '3d', 3), ('2d', '4d', 4), ('7d', '10d', 10)])
+@pytest.mark.parametrize('hours', [1, 13])  # the same evening, or the next morning before the time of day
+def test_a_next_check_chosen_in_a_run_by_hand_counts_from_that_day(engine, hours, every, check, days, wrote):
+    wake = arm(engine, every)
     due = go(engine, wake.next_due_at)
     engine.tick(); start(engine); finish(engine)
-    engine.clock.advance(3600)
-    assert engine.store.add_occurrence(wake.id, 'run:1')
+    engine.clock.advance(hours * 3600)
+    assert engine.store.add_occurrence(wake.id, 'r:1')
     engine.tick(); assert len(engine.ctx.calls) == 2
-    start(engine); finish(engine, next_check='3d')
-    assert engine.store.get_wake(wake.id).next_due_at == due + 3 * DAY
+    start(engine)
+    if wrote: engine.intake.human(KEY, 'telegram')
+    finish(engine, next_check=check)
+    if wrote: governor._late(engine, wake.id, True)
+    today = due if hours == 1 else due + DAY
+    assert engine.store.get_wake(wake.id).next_due_at == today + days * DAY
 
 
 def test_an_owner_writing_the_next_day_does_not_bring_it_sooner(engine):
