@@ -4,14 +4,16 @@ from types import SimpleNamespace as N
 
 import pytest
 
+from conftest import clock  # noqa: F401
+from heartbeat2.model import Session
 from heartbeat2.poller import UNANSWERED_MAX
 from test_408_later import close, respond
-from test_engine import KEY, arm, engine, session, start  # noqa: F401
+from test_engine import KEY, admit, arm, engine, session, start  # noqa: F401
 
 AGAIN = 'do not do that work twice'
 
 
-def call(name, **arguments):
+def call(name, /, **arguments):
     return N(function=N(name=name, arguments=json.dumps(arguments)))
 
 
@@ -93,8 +95,88 @@ def test_a_put_off_after_a_tool_still_does_its_work_later(engine):
 
 def test_a_child_agents_tools_or_another_turns_do_not_count(engine):
     arm(engine, creator='user'); engine.tick(); start(engine)
+    engine.intake.pre_api_request(session_id='sid', turn_id='turn', api_mode='chat_completions')
     for route in ({'platform': 'subagent'}, {'turn_id': 'other'}):
         engine.intake.post_api_request(**{'session_id': 'sid', 'turn_id': 'turn', 'usage': {}, 'assistant_message': N(tool_calls=[call('terminal')]), 'assistant_tool_call_count': 1, **route})
     engine.intake.post_api_request(session_id='sid', turn_id='turn', usage={}, assistant_message=N(tool_calls=None), assistant_tool_call_count=0)
     close(engine); session(engine, busy_since=None, busy_epoch=None); later(engine)
     assert AGAIN not in turn(engine)
+
+
+def test_a_codex_app_server_turn_shows_no_request_at_all(engine):
+    # Hermes runs it outside its own loop: neither pre_api_request nor post_api_request comes.
+    arm(engine, creator='user'); engine.tick(); start(engine); close(engine)
+    session(engine, busy_since=None, busy_epoch=None); later(engine)
+    assert AGAIN in turn(engine)
+
+
+def cut_off(engine):
+    """A turn that an error ended before its first model answer."""
+    engine.tick(); start(engine)
+    engine.intake.pre_api_request(session_id='sid', turn_id='turn', api_mode='chat_completions')
+    engine.interrupt(engine.store.list_occurrences(engine.store.list_wakes()[0].id)[-1], 'restart')
+    engine.intake.flights.clear(); session(engine, busy_since=None, busy_epoch=None)
+
+
+def test_a_look_that_never_ran_does_not_use_up_the_last_try(engine):
+    w = arm(engine, creator='user', note='Take your pills.'); turn(engine, call('memory')); later(engine)
+    cut_off(engine); later(engine)
+    assert AGAIN in turn(engine); later(engine)
+    engine.tick(); assert len(engine.ctx.calls) == 3 and engine.store.get_wake(w.id).status == 'done'
+
+
+def test_all_the_tries_together_stay_limited(engine):
+    arm(engine, creator='user'); turn(engine, call('memory')); later(engine)
+    for _ in range(UNANSWERED_MAX): cut_off(engine); later(engine)
+    assert len(engine.ctx.calls) == UNANSWERED_MAX + 1
+    engine.tick(); assert len(engine.ctx.calls) == UNANSWERED_MAX + 1
+
+
+def change(engine, w, **what):
+    """The owner asks for something else in a turn of their own."""
+    admit(engine, mid=f'm{engine.clock.now()}', text='Again later, please.')
+    engine.intake.pre_llm_call(session_id='sid', turn_id='own', user_message='Again later, please.', platform='telegram')
+    out = engine.tool.handle({'action': 'update', 'id': w.id, **what}, session_id='sid')
+    engine.intake.on_session_end(session_id='sid', turn_id='own', completed=True, failed=False, interrupted=False)
+    session(engine, busy_since=None, busy_epoch=None)
+    assert out.get('ok'), out
+
+
+@pytest.mark.parametrize('what', [{'trigger': {'at': 'in 20m'}}, {'note': 'Send the invoices to Bob.'}])
+def test_a_new_time_or_note_is_new_work(engine, what):
+    w = arm(engine, creator='user', note='Send the report.'); turn(engine, call('send_message'))
+    change(engine, w, **what); engine.clock.advance(1201)
+    text = turn(engine)
+    assert AGAIN not in text and 'Do the work the note describes' in text
+
+
+def test_a_move_in_the_same_turn_is_new_work(engine):
+    w = arm(engine, owner_requested=True, note='Check the shop. If it is closed, look again later.')
+    engine.tick(); start(engine); engine.intake.pre_api_request(session_id='sid', turn_id='turn', api_mode='chat_completions')
+    used = lambda *calls: engine.intake.post_api_request(session_id='sid', turn_id='turn', usage={}, assistant_message=N(tool_calls=list(calls)), assistant_tool_call_count=len(calls))
+    used(call('web_search')); used(PULSE)
+    assert engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'at': 'in 20m'}}, session_id='sid').get('ok')
+    used(call('memory')); close(engine); session(engine, busy_since=None, busy_epoch=None); engine.clock.advance(1201)
+    assert AGAIN not in turn(engine)
+
+
+def test_another_change_keeps_what_is_known(engine):
+    w = arm(engine, creator='user'); turn(engine, call('send_message')); change(engine, w, title='Report'); later(engine)
+    assert AGAIN in turn(engine)
+
+
+@pytest.mark.parametrize('arguments', [{'name': 'pulse'}, {'calls': {'name': 'pulse'}}, {'calls': '[{"name": "pulse"}]'}])
+def test_every_form_hermes_accepts_of_pulse_through_the_bridge_is_no_work(engine, arguments):
+    arm(engine, creator='user'); turn(engine, call('tool_call', **arguments)); later(engine)
+    assert AGAIN not in turn(engine)
+
+
+@pytest.mark.parametrize('late, window', [(1800, 3600), (7200, 3600)])
+def test_a_late_or_missed_one_does_not_contradict_the_look(clock, late, window):
+    from test_wake_live_thread import at_wake, render, setup
+    setup(clock); wake = at_wake(clock, creator='agent', owner_requested=True); chat = Session('s')
+    said = {worked: render(clock, wake, chat, late_by_s=late, late_window_s=window, downtime_s=late, unanswered=1, worked=worked) for worked in (False, True)}
+    if late > window:
+        assert 'if an earlier turn did it, say that instead' in said[True] and 'say that instead' not in said[False]
+    else:
+        assert 'deliver it now' in said[False] and 'deliver it now' not in said[True] and 'say that it is late' in said[True] and AGAIN in said[True]

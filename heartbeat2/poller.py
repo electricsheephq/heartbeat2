@@ -41,6 +41,7 @@ EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 # An owner's one-time wake whose turn never answered comes back this soon, and this often.
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
+OTHER_WORK = 'other'  # worked:<occurrence>: that turn began before the wake got its present time or note
 # So many turns that ended without an answer are named in full until the owner writes; the rest only by id.
 UNANSWERED_NAMED, UNANSWERED_MORE = 5, 'More wakes ended without an answer; check what they did, and tell the owner if it still matters: '
 CUT_OFF = {'restart': 'A restart', 'failed': 'An error', 'session_reset': 'A new conversation', 'session_switched': 'A new conversation', 'owner_message': 'A message from the owner'}  # a turn's end that nobody chose
@@ -2456,10 +2457,16 @@ class Poller:
 
     def worked_unanswered(self,w):
         """Turns of a one-time wake without an answer, from the first that ran a tool on: its work may be done (#459)."""
-        turns=[o for o in self.store.list_occurrences(w.id) if self._unanswered(o)] if w.kind=='at' else []
+        s=self.store
+        turns=[o for o in s.list_occurrences(w.id) if self._unanswered(o) and not self._nothing_done(o)
+               and s.get_meta('worked:'+o.id)!=OTHER_WORK] if w.kind=='at' else []
         # An agent that runs its own tools (Codex app server, ACP) doesn't show them.
-        ran=[bool(self.store.get_meta('worked:'+o.id)) or self.store.get_meta('hermes_tools:'+o.id)=='' for o in turns]
+        ran=[bool(s.get_meta('worked:'+o.id)) or not s.get_meta('hermes_tools:'+o.id) for o in turns]
         return len(turns)-ran.index(True) if True in ran else 0
+
+    def new_work(self,w):
+        """The wake got another time or note: what its turns did until now doesn't count as this work (#459)."""
+        for o in self.store.list_occurrences(w.id): self.store.set_meta('worked:'+o.id,OTHER_WORK)
 
     def _nothing_done(self,o):
         """A restart or an error cut this turn off before its first model answer, and Hermes was to run its tools, so none has run."""

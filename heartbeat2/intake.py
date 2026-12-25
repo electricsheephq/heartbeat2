@@ -272,8 +272,13 @@ def ran_tools(message,count):
     if message is None: return bool(count)
     def called(name,arguments):
         if name!='tool_call': return [name]
-        try: calls=(json.loads(arguments) if isinstance(arguments,str) else arguments)['calls']
-        except (TypeError,ValueError,KeyError): return ['']
+        # Hermes also takes one call without a list, and the list as JSON text.
+        try:
+            calls=json.loads(arguments) if isinstance(arguments,str) else arguments
+            calls=calls.get('calls',calls)
+            if isinstance(calls,str): calls=json.loads(calls)
+        except (AttributeError,ValueError): return ['']
+        if isinstance(calls,dict): calls=[calls]
         return [c.get('name') if isinstance(c,dict) else '' for c in calls] if isinstance(calls,list) else ['']
     names=[]
     for tool in getattr(message,'tool_calls',None) or []:
@@ -1495,7 +1500,8 @@ class Intake:
         o=s.get_occurrence(f.wake_id,f.dedupe_key)
         if o and o.attempt==f.attempt:
             s.set_meta('provider_error:'+o.id,'')
-            if o.state=='started' and ran_tools(kwargs.get('assistant_message'),kwargs.get('assistant_tool_call_count')): s.set_meta('worked:'+o.id,'1')
+            if (o.state=='started' and ran_tools(kwargs.get('assistant_message'),kwargs.get('assistant_tool_call_count'))
+                    and not s.get_meta('worked:'+o.id)): s.set_meta('worked:'+o.id,'1')
         with s.atomic():
             o=s.get_occurrence(f.wake_id,f.dedupe_key)
             if o and o.state=='started':

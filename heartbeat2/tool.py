@@ -641,6 +641,7 @@ class Tool:
                         if updated.kind=='at' and w.next_due_at!=updated.next_due_at:
                             for own in e.store.list_occurrences(w.id):  # The new time replaces a put-off from the same turn.
                                 if own.state=='started' and own.next_check_s and e.moved(updated,own): e.store.update_occurrence(w.id,own.dedupe_key,'started',attempt=own.attempt,next_check_s=None)
+                    if action=='update' and updated.kind=='at' and updates.keys() & {'note','kind','trigger_json','next_due_at'}: e.new_work(updated)
                     if asked and updates and (updated.owner_requested or is_owner(updated)):
                         # The claim is the agent's; the owner's own message shows whether it's true (#364).
                         mid = e.intake.owner_messages.get(session_id)

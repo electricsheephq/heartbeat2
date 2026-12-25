@@ -174,7 +174,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         else:
             say_late = True
             lines.append(f"This reminder was due {due_local:%a %d %b %H:%M} and is {_age(late_by_s)} late: "
-                         "deliver it now and say it is late.")
+                         + ("say that it is late." if worked else "deliver it now and say it is late."))
     if wake.scratch:
         lines.append(f"Scratch: {escape_text(wake.scratch)}")
     if desk and (wake.role or wake.trigger_json.get('own_time')):
@@ -209,7 +209,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
     respond = 'call pulse(action="respond", outcome=…, notify=true|false, summary=…); notify is required.'
     if missed:
         contract = ['Contract: report only. Do not do the work the note describes: it is too late for that. Tell the owner in one line that '
-                    'this reminder was missed, what it was and when it was due, then call pulse(action="respond", outcome="done", notify=true, summary=…).']
+                    'this reminder was missed, what it was and when it was due' + ('; if an earlier turn did it, say that instead' if worked else '') + ', then call pulse(action="respond", outcome="done", notify=true, summary=…).']
     elif worked:
         contract = ['Contract: do not do that work twice. First look at what was done. If it was done, only tell the owner so. Do it now only if it certainly was not '
                     'done; if you cannot tell, do not try it again: tell the owner what is unclear. If it was only a reminder, remind them now. This is the last try. '
