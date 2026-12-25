@@ -2,7 +2,8 @@
 import pytest
 
 from test_475_named_time import at, e, pulse  # noqa: F401
-from test_engine import engine, session  # noqa: F401
+from test_408_later import close, respond
+from test_engine import engine, session, start  # noqa: F401
 from test_v0113 import create, finish, owner_turn
 
 LINE = "name the time it was for"
@@ -52,3 +53,17 @@ def test_the_agents_own_wake_gets_no_extra_line(e):
 def test_after_an_outage_it_is_said_once(e):
     e.clock.wall = at('15T12:00'); once(e, 'in 30m'); e.clock.wall = at('15T14:00')
     text = sent(e, '15T15:00'); assert text.count('This reminder was due') == 1
+
+
+def test_after_a_put_off_the_agents_own_time_is_not_named(e):
+    e.clock.wall = at('15T12:00'); once(e, 'in 30m'); sent(e, '15T13:00'); start(e)
+    respond(e, outcome='progress', notify=False, next_check='45m'); close(e)
+    session(e, busy_since=e.clock.now(), busy_epoch=e.epoch); assert sent(e, '15T13:45') is None; session(e, busy_since=None, busy_epoch=None)
+    text = sent(e, '15T14:30'); assert 'you put it off 1' in text and 'held by a busy chat' in text and LINE not in text
+
+
+@pytest.mark.parametrize('trigger, named', [({'kind': 'every', 'every': '2h'}, False), ({'kind': 'every', 'every': '1d', 'at': '13:00'}, True), ({'kind': 'cron', 'cron': '0 13 * * *'}, True)])
+def test_a_repeating_one_only_with_a_time_of_day(e, trigger, named):
+    e.clock.wall = at('15T11:00'); owner_turn(e); create(e, kind=trigger['kind'], trigger=trigger, requested=True); finish(e); e.clock.wall = at('15T12:55')
+    session(e, busy_since=e.clock.now(), busy_epoch=e.epoch); assert sent(e, '15T13:40') is None; session(e, busy_since=None, busy_epoch=None)
+    text = sent(e, '15T14:10'); assert text and 'held by a busy chat' in text and (LINE in text) == named
