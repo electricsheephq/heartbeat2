@@ -174,13 +174,18 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
             if not_after is not None and not kept: due=min(due,not_after)
             updates['next_due_at']=due
         else:
-            # The stored time is on the wake's schedule, also a new one given while this turn ran or waited. Only another
-            # interval (a next check, a backoff) counts from the time this turn was due, or from now after a run by hand.
-            since=w.next_due_at if fire is None or eff==w.eff_interval_s else scheduled
-            updates['next_due_at']=next_every(engine.clock.now(),eff,
-                anchor=w.trigger_json.get('at') if w.kind=='every' else None,
-                timezone=p.resolved_timezone(),jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),
-                since=since,**engine.timing(w))
+            now,at=engine.clock.now(),w.trigger_json.get('at') if w.kind=='every' else None
+            days=bool(at) and eff%86400==0
+            plan=lambda now,since:next_every(now,eff,anchor=at,timezone=p.resolved_timezone(),
+                jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),since=since,**engine.timing(w))
+            if days and eff==w.eff_interval_s and (w.next_due_at or 0)>now:
+                due=w.next_due_at  # on the wake's schedule already, also a new one given while this turn ran or waited
+            else:
+                # Another interval (a next check, a backoff) counts from the day this turn was due, or was run by hand.
+                due=plan(now,scheduled if scheduled is not None else None if fire is not None else w.next_due_at)
+                if days and fire is not None and scheduled is None and local_day(due,p.resolved_timezone())==local_day(now,p.resolved_timezone()):
+                    due=plan(due,due)
+            updates['next_due_at']=due
             if not_after is not None: updates['next_due_at']=min(updates['next_due_at'],not_after)
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
