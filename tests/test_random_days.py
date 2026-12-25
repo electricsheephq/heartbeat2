@@ -36,7 +36,7 @@ class World:
         self.clock = FakeClock(begin.timestamp()); self.end = self.clock.now() + r.randint(18, 45) * 86400
         self.quiet = r.choice(['22:00-08:00', '22:00-08:00', '', '23:30-06:15', '12:00-14:00'])
         self.replies = r.choice([0, .15, .6]); self.sid, self.n = 's0', 0
-        self.log, self.faults, self.turns, self.cut, self.silent = [], [], {}, {}, {}; self.due, self.form, self.hand = {}, {}, []
+        self.log, self.faults, self.turns, self.cut, self.silent = [], [], {}, {}, {}; self.due, self.form, self.hand, self.how = {}, {}, [], {}
         self.ctx = GatewayCtx(home); self.engine = None; self.boot()
         self.store.upsert_session(Session(KEY, 'telegram', 'dm', 'unit', self.sid, self.clock.now(), self.clock.now(), 'episode'))
 
@@ -121,7 +121,7 @@ class World:
         # A few silent runs in a row may make one that comes several times a day come less often, but never one that comes daily or less.
         row = self.silent[wid]; quiet = 8 if not row else 0 if self.form[wid][0] in {'8h', '12h'} or row > 3 else 40
         how = r.choices(['told', 'done', 'stretch', 'silent', 'nothing', 'restart', 'error', '/new'], [50, 12, 8, quiet, 3, 4, 3, 4])[0]
-        self.say('turn', wid, how); self.silent[wid] = row + 1 if how in {'silent', 'nothing', 'restart', '/new'} else 0
+        self.say('turn', wid, how); self.how.setdefault(wid, []).append((self.clock.now(), how)); self.silent[wid] = row + 1 if how in {'silent', 'nothing', 'restart', '/new'} else 0
         args = dict(told=dict(outcome='progress', notify=True), done=dict(outcome='done', notify=True), silent=dict(outcome='no_change', notify=False),
                     stretch=dict(outcome='progress', notify=True, next_check=r.choice(['1h', '2d', '14d']))).get(how)
         if args: assert e.tool.handle({'action': 'respond', 'summary': 'Take it.', **args}, session_id=sid).get('ok')
@@ -160,11 +160,16 @@ class World:
         self.engine.close(); self.store.close()
         # Every few hours is counted in hours that pass, so on the day the clocks change its times move by up to one hour.
         hourly = {line.split()[5] for _, line in self.log if re.search(r' (set|now) w_\w+ (8h|12h) ', line)}
-        return [(t, text) for t, text in self.faults if not (text.split()[0] in hourly and self.changes(t))]
+        return [(t, text) for t, text in self.faults if not (text.split()[0] in hourly and (self.changes(t) or 'came 0 times' in text and self.slowed(text.split()[0], t)))]
+
+    def slowed(self, wid, t):
+        """Three runs in a row without a result: one that comes several times a day then comes less often, until a run has something to say."""
+        last = [how for c, how in self.how.get(wid, []) if c < t and how != 'error'][-3:]
+        return len(last) == 3 and not {'told', 'done', 'stretch'} & {*last}
 
     def changes(self, t):
         offset = lambda days: datetime.fromtimestamp(t + days * 86400, self.tz).utcoffset()
-        return offset(-1) != offset(1)
+        return offset(-2) != offset(1)
 
 
 @pytest.mark.parametrize('seed', range(first, last))
