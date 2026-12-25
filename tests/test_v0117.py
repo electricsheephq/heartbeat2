@@ -157,7 +157,8 @@ def test_reminder_setting_bounds(value):
     ({'owner_requested':True,'parent_wake_id':'parent'}, 14),
     ({'creator':'user','agent_edited':True}, 14),
     ({'owner_requested':True,'babysit':True}, 1/6),
-    ({'owner_requested':True,'kind':'every'}, 14),
+    ({'owner_requested':True,'kind':'self'}, 14), ({'kind':'every'}, 14),
+    ({'owner_requested':True,'kind':'every'}, float('inf')),  # runs until the owner stops it (#467)
 ])
 def test_lifetime_helper_owner_one_shots_only(engine, changes, days):
     w = Wake(KEY, 'Check.', 'at', **{k:v for k,v in changes.items() if k != 'kind'})

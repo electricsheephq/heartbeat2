@@ -52,12 +52,20 @@ def test_a_move_past_its_expiry_keeps_the_owners_limits(engine, added):
 
 
 @pytest.mark.parametrize('edit', [
-    {**LATER, 'note': 'Buy the pills.'}, {'note': 'Buy the pills.'}, {**LATER, 'urgent': True}, {'until': {'expires': 'in 3h'}},
+    {**LATER, 'urgent': True}, {'until': {'expires': 'in 3h'}},
     {**LATER, 'until': {'owner_replies': True}}, EVERY, {'trigger': {'kind': 'subagent_done'}}])  # one of another sort is a new request
-def test_only_a_changed_time_keeps_it(engine, added, edit):
+def test_only_a_changed_time_or_text_keeps_it(engine, added, edit):
     w = added(); owner_turn(engine)
     call(engine, {'action': 'update', 'id': w.id, 'owner_asked': True, **edit})
     assert engine.store.get_wake(w.id).agent_edited
+
+
+@pytest.mark.parametrize('edit', [{**LATER, 'note': 'Buy the pills.'}, {'note': 'Buy the pills.'}])
+def test_a_new_text_they_asked_for_keeps_it(engine, added, edit):  # (#467)
+    for asked in (True, False):
+        w = added(); owner_turn(engine)
+        call(engine, {'action': 'update', 'id': w.id, 'owner_asked': asked, **edit})
+        got = engine.store.get_wake(w.id); assert got.note == 'Buy the pills.' and got.agent_edited is not asked
 
 
 def test_a_claim_outside_the_owners_turn_keeps_nothing(engine, added):

@@ -200,7 +200,7 @@ config_schema:
     type: int
     default: 14
     label: "Longest lifetime (days)"
-    description: "The agent's recurring wakes, watchers and follow-ups expire by then; agent recurring wakes default to 7 days. Recurring reminders you set with /pulse add run until you stop them. Maximum 3650 (ten years)."
+    description: "The agent's recurring wakes, watchers and follow-ups expire by then; agent recurring wakes default to 7 days. Recurring reminders you set with /pulse add or ask for in chat run until you stop them. Maximum 3650 (ten years)."
   max_reminder_days:
     type: int
     default: 365
@@ -264,7 +264,7 @@ config_schema:
     type: int
     default: 3
     label: "Ignored messages before pausing"
-    description: "Delivered messages with no reply in the engagement window. A recurring reminder you set with /pulse add goes on instead, and says so once."
+    description: "Delivered messages with no reply in the engagement window. A recurring reminder you set with /pulse add or ask for in chat goes on instead, and says so once."
   error_pause_after:
     type: int
     default: 5
