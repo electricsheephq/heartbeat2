@@ -2100,9 +2100,11 @@ class Poller:
         from .wake_text import offers_stop_hint
         offered=not is_keep_warm(w) and offers_stop_hint(w,session,stop_hint=self.policy.stop_hint,
             stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',message_held=message_held)
-        if self.asks_still_wanted(w,message_held):
-            s.set_meta(STILL_ASKED_PREFIX+o.id,'1')
-            offered=False  # the question takes its place
+        if w.ignored_streak<self.policy.ignored_pause_after and s.get_meta('keeps_on:'+w.id): s.set_meta('keeps_on:'+w.id,'')  # they replied since
+        line='still_wanted' if self.asks_still_wanted(w,message_held) else 'keeps_on' if self.says_it_keeps_on(w,message_held) else ''
+        if line:
+            s.set_meta(STILL_ASKED_PREFIX+o.id,line)
+            offered=False  # that line takes its place
         s.set_meta('stop_hint_offered:'+o.id,'1' if offered else '')
         from .wake_text import live_thread
         # Classified as rendered; counted below only if the injector accepts this first attempt.
@@ -2261,7 +2263,7 @@ class Poller:
              max_messages=self.policy.max_messages_per_day,governor_hint=governor.hint(self,w),late_by_s=late,
              after_restart=not backend_reinject and bool(s.get_meta('recovered:'+o.id)),held_by=held_by,message_held=message_held,
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
-             ask_still_wanted=self.asks_still_wanted(w,message_held),backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
+             ask_still_wanted=self.asks_still_wanted(w,message_held),keeps_on=self.says_it_keeps_on(w,message_held),backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
              put_off=put_off,unanswered=self.times_unanswered(w),worked=bool(self.worked_unanswered(w)),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
@@ -2273,6 +2275,11 @@ class Poller:
         message of one that comes only every few weeks (#452)."""
         return (runs_until_stopped(w) and w.expires_at is None and w.max_fires is None and not message_held
                 and self.clock.now()-float(self.store.get_meta('still_wanted:'+w.id) or w.created_at)>=max(STILL_WANTED_S,2*(w.eff_interval_s or 0)))
+
+    def says_it_keeps_on(self,w,message_held=''):
+        """The owner's reminder got no reply several times in a row. The next one says, once, that it goes on until they say stop (#427)."""
+        return (governor.stays_unanswered(w) and not message_held and w.ignored_streak>=self.policy.ignored_pause_after
+                and not self.store.get_meta('keeps_on:'+w.id))
 
     def terminal_one_shot(self,w):
         if not one_shot(w) or w.status!='active' or w.next_due_at is not None: return

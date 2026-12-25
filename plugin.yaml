@@ -264,7 +264,7 @@ config_schema:
     type: int
     default: 3
     label: "Ignored messages before pausing"
-    description: "Delivered messages with no reply in the engagement window."
+    description: "Delivered messages with no reply in the engagement window. A recurring reminder you set with /pulse add goes on instead, and says so once."
   error_pause_after:
     type: int
     default: 5

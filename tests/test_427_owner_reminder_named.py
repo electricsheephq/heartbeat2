@@ -39,7 +39,9 @@ def runs(e, w):
 
 
 def ignored(e, w):
-    while e.store.get_wake(w.id).status == 'active': assert runs(e, w)
+    """As older versions left it: three runs without a reply, and it paused. It no longer pauses by itself."""
+    for _ in range(3): assert runs(e, w)
+    e.store.cas_wake(w.id, 'active', ignored_streak=3); governor.pause(e, e.store.get_wake(w.id), 'ignored')
     assert e.store.get_wake(w.id).status_reason == 'governor:ignored'
 
 
@@ -54,11 +56,11 @@ def by_agent(e, w, **args):
 @pytest.mark.parametrize('go_on', [lambda e, w: pulse(e, 'keep ' + w.id), lambda e, w: pulse(e, 'resume ' + w.id),
                                    lambda e, w: pulse(e, 'resume all'), lambda e, w: pulse(e, 'slow ' + w.id),
                                    lambda e, w: by_agent(e, w, owner_asked=True)], ids=['keep', 'resume', 'resume all', 'slow', 'asked in chat'])
-def test_a_reminder_the_owner_wants_to_go_on_gets_three_more_tries(e, added, go_on):
+def test_a_reminder_the_owner_wants_to_go_on_goes_on(e, added, go_on):
     w = added(DAILY); ignored(e, w); go_on(e, w)
     assert policy.is_owner(e.store.get_wake(w.id))
-    assert runs(e, w) and runs(e, w) and e.store.get_wake(w.id).status == 'active'
-    assert runs(e, w) and e.store.get_wake(w.id).status_reason == 'governor:ignored'
+    for _ in range(5): assert runs(e, w)
+    assert e.store.get_wake(w.id).status == 'active'
 
 
 @pytest.mark.parametrize('go_on', [lambda e, w: pulse(e, 'resume ' + w.id),
@@ -74,10 +76,10 @@ def test_a_daily_reminder_goes_on_however_often_the_owner_says_so(e, added, go_o
 def test_older_messages_do_not_pause_it_again(e, added, go_on):
     """Several messages lie in the reply window when it pauses. The owner's word answers those too."""
     e.policy = replace(e.policy, max_messages_per_day=6); w = added('every 1h Stretch.')
-    while e.store.get_wake(w.id).status == 'active':
+    while e.store.get_wake(w.id).ignored_streak < 3:
         e.clock.advance(600); before = len(e.ctx.calls); e.tick()
         if len(e.ctx.calls) > before: start(e); respond(e, outcome='progress', notify=True, summary='Stretch!'); close(e)
-    assert e.store.get_wake(w.id).status_reason == 'governor:ignored'
+    governor.pause(e, e.store.get_wake(w.id), 'ignored'); assert e.store.get_wake(w.id).status_reason == 'governor:ignored'
     pulse(e, f'{go_on} {w.id}'); e.policy = replace(e.policy, max_messages_per_day=0)
     for _ in range(40): e.clock.advance(600); e.tick()
     got = e.store.get_wake(w.id); assert (got.status, got.ignored_streak) == ('active', 0)
@@ -86,7 +88,7 @@ def test_older_messages_do_not_pause_it_again(e, added, go_on):
 def test_the_agent_alone_does_not_count_as_a_reply(e, added):
     w = added(DAILY); ignored(e, w); by_agent(e, w)
     assert not e.store.get_meta('ratio_since:' + w.id)
-    assert runs(e, w) and e.store.get_wake(w.id).status_reason == 'governor:ignored'
+    assert runs(e, w) and e.store.get_wake(w.id).ignored_streak == 4
 
 
 def test_after_another_pause_the_count_goes_on(e, added):

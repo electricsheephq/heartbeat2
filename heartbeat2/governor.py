@@ -8,14 +8,20 @@ from datetime import datetime
 import json
 import logging
 from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
-from .policy import cap_counts, is_keep_warm, is_owner, only_owner_ends
+from .policy import cap_counts, is_keep_warm, is_owner, only_owner_ends, runs_until_stopped
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration, zone
 
 VALUABLE = {'progress','done','needs_attention'}
 NAG_S = 4*3600  # an owner's reminder that comes more often is a nag: settled six times in a row, it pauses and the owner is asked
 
 
+def stays_unanswered(w):
+    """A recurring reminder the owner set: no reply is not a no, so it neither pauses nor slows down for one (#427)."""
+    return is_owner(w) and runs_until_stopped(w)
+
+
 def value(engine,o):
+    if o.delivered and stays_unanswered(engine.store.get_wake(o.wake_id)): return 1  # it did its job by being said
     # Ignored deliveries retain their existing ratio/engagement semantics.
     if engine.store.get_meta('ignored:'+o.id):
         return 0
@@ -278,7 +284,7 @@ def pause_rule(engine,w,*,ignore_idle=False):
     history=[o for o in s.list_occurrences(w.id) if o.state=='done' and o.ended_at is not None and o.ended_at>since
              and not new_gate_work(s,o) and not (settled_this_time(w,o) and not value(engine,o))][-20:] if idle_rules else []
     return ('noop' if idle_rules and w.noop_streak>=p.noop_pause_after else
-            'ignored' if w.ignored_streak>=p.ignored_pause_after else
+            'ignored' if w.ignored_streak>=p.ignored_pause_after and not stays_unanswered(w) else
             'error' if w.error_streak>=p.error_pause_after else
             'ratio' if len(history)>=12 and sum(value(engine,o) for o in history)/len(history)<.1 else None)
 
