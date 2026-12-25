@@ -110,6 +110,12 @@ def test_a_repeating_one_whose_answer_did_not_get_out_is_named(engine, seen):
     assert cut(engine, seen).count(w.id) == 1
 
 
+@pytest.mark.parametrize('command', ['/status', '/queue and the milk'])
+def test_a_command_before_the_photo_does_not_hide_it(engine, command):
+    w = running(engine, worked=True); admit(engine, mid='c', text=command); end(engine)
+    assert follow(engine).count(w.id) == 1 and got(engine, w)[1] == 'interrupted:owner_message'
+
+
 def test_a_stop_nobody_reported_is_not_undone_by_the_next_message(engine):
     # The Stop button of an app that shows this chat sends no hook. Later messages reach the dispatch hook, the interrupting one never did.
     w = running(engine, worked=True); end(engine); engine.clock.advance(20); admit(engine, mid='thanks', text='Not needed, thanks.')
