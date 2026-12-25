@@ -8,6 +8,7 @@ import sqlite3
 
 from .policy import MESSAGING_PLATFORMS
 from . import fallback
+from .store import STILL_ASKED_PREFIX
 
 UNDELIVERED = 'undelivered:'
 OBLIGATION = 'delivery_obligation:'
@@ -132,6 +133,7 @@ def _settle(engine, candidate, obligation, now):
                     WHERE wake_id=? AND dedupe_key=? AND state='done' AND delivered=1""",
                 (wid, dedupe)).rowcount:
             store.set_meta(OBLIGATION+o.id, obligation_id)
+            if store.get_meta(STILL_ASKED_PREFIX+o.id): store.set_meta('still_wanted:'+wid, '')  # the question never arrived
             uncounted = bool(silent and session.unanswered_count)
             receipt = {'at': now, 'reason': _reason(state, error), 'uncounted': uncounted}
             wake = store.get_wake(wid)

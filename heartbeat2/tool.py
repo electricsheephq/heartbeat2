@@ -66,8 +66,8 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                'that re-arms later to get around a limit. '
                'For a one-time "at" wake or a watcher the owner asks for in their current message, set owner_asked=true: '
                "a reminder then fires like the owner's own (not muted, not capped); a watcher's alerts are not held by the "
-               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs: "
-               "without it, moving or resuming one makes it yours. Never set it for your own follow-ups or your own changes.")
+               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause, resume or end-date a reminder of theirs: "
+               "without it, such a change makes it yours. Never set it for your own follow-ups or your own changes.")
 SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 # A wake orphaned at a session boundary can come back (orphaned within ORPHAN_RESUME_DAYS); a one-shot that came due
 # meanwhile fires once, late, up to ORPHAN_LATE_LIMIT_S late. Other orphans stay ended.
@@ -551,6 +551,11 @@ class Tool:
                             elif args.get('owner_asked') is True and evidence and budget < (ceiling or self.engine.policy.role_budget(w)):
                                 # A lowering the owner asked for becomes their ceiling; it can only narrow, never widen.
                                 owner_lowered = True
+                        if (action == 'update' and runs_until_stopped(w) and new_kind not in RECURRING_KINDS
+                                and e.clock.now()-w.created_at >= e.policy.max_lifetime_days*86400):
+                            # A watcher or one-time wake has a lifetime, counted from when it was created.
+                            return {'error':'too_old','detail':f'This reminder is older than {e.policy.max_lifetime_days:g} days, so it can\'t become a '
+                                    f'watcher or a one-time wake. Create a new one, then cancel {w.id}.'}
                         late_due = self.orphan_due(w) if orphan else None
                         late_due = late_due if late_due is not None and late_due <= e.clock.now() else None
                         try:
@@ -575,10 +580,12 @@ class Tool:
                                 and candidate.kind in PROBE_KINDS | EVENT_KINDS and changed <= set(timing)
                                 and all(getattr(candidate,k) == getattr(w,k) for k in ('title','reason','urgent')))
                             # The owner asked for a new time, and only for that: their /pulse add reminder stays theirs (#364).
+                            # An end they asked for doesn't take it from them either (#452).
+                            own = {*timing,'expires_at','max_fires'} if runs_until_stopped(w) else set(timing)
                             moved_for_owner = (asked and not w.role
                                 and w.kind in TIME_KINDS and candidate.kind in TIME_KINDS and (w.kind == 'at') == (candidate.kind == 'at')
                                 and (candidate.kind != 'self' or w.kind == 'self')
-                                and changed & set(timing) and changed <= {*timing,'expires_at'})
+                                and changed & own and changed <= {*own,'expires_at'})
                             if w.creator == 'user' and changed and not watch_conversion and not moved_for_owner:
                                 candidate = replace(candidate,agent_edited=True)
                                 result = self.prepare(candidate,{'until':until},reschedule=fresh,reparse_deadline=fresh)
@@ -594,6 +601,11 @@ class Tool:
                                     result = replace(result,wake=replace(result.wake,next_due_at=max(due,w.next_due_at or due)))
                                 candidate = result.wake
                                 clamps.update(result.clamped)
+                            if w.kind == 'at' and runs_until_stopped(candidate) and 'expires' not in until:
+                                # Only the owner's word makes a one-time reminder of theirs one without an end (#452). A minute less
+                                # than the full lifetime tells the agent's end from the date older versions gave (Poller.reconcile).
+                                candidate = replace(candidate,expires_at=None if asked else min(
+                                    candidate.expires_at-60,max(e.clock.now()+7*86400,(candidate.next_due_at or 0)+3600)))
                             if w.status_reason == 'watch_requested':
                                 candidate = replace(candidate,status_reason='')
                         if w.creator == 'agent' and not w.trigger_json.get('builtin') and w.parent_wake_id is None:
@@ -786,7 +798,9 @@ class Tool:
                              'Muted: it is dropped unless you reply first.')
             if p.wake_spacing_minutes>0 and (w.kind in TIME_KINDS or watcher or w.kind=='owner_silent'):
                 parts.append(f'Wakes are at least {p.wake_spacing_minutes:g} min apart, so it can land a few minutes late.')
-        if w.expires_at is not None: parts.append(f'Expires {local(w.expires_at)}.')
+        if w.expires_at is not None:
+            year=datetime.fromtimestamp(w.expires_at,p.resolved_timezone()).strftime(' %Y') if w.expires_at-e.clock.now()>300*86400 else ''
+            parts.append(f'Expires {local(w.expires_at)}{year}.')
         elif runs_until_stopped(w) and w.max_fires is None: parts.append('Runs until you stop it.')
         if w.cancel_on_reply: parts.append('Cancels if you reply.')
         text=' '.join(parts)

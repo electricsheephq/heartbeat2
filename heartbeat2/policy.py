@@ -650,7 +650,7 @@ class Policy:
         now = self.clock.now()
         if not ((wake.role or wake.trigger_json.get('builtin') or runs_until_stopped(wake)) and wake.expires_at is None):
             max_life = self.max_life_s(wake)
-            # The implicit expiry stays max_lifetime_days for every wake; only a long owner
+            # The implicit expiry stays max_lifetime_days for every other wake; only a long owner
             # reminder outlives it, via the hard end and Tool.feasible's due-based grace.
             base_life = min(self.max_lifetime_days * 86400, 4 * 3600) if wake.babysit else self.max_lifetime_days * 86400
             default_life = min(base_life, 7 * 86400) if wake.creator == "agent" and wake.kind in RECURRING_KINDS else min(base_life, max_life)

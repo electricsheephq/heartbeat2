@@ -312,6 +312,12 @@ class Poller:
                             field='event filter' if reason=='invalid_trigger_event' else 'fire_on'
                             self.notice(w.session_key,f'A watcher ({w.id}) used an unsupported {field} and could never fire, so it was stopped. Ask me to set it up again.')
                             noticed.add(w.session_key)
+            for w in s.list_wakes():
+                # Nobody chose this date: versions before #452 gave it to every recurring reminder as it was set. It goes here,
+                # before anything can end or resume the reminder by it.
+                if (runs_until_stopped(w) and w.status in {'active','paused','orphaned'} and w.expires_at is not None
+                        and abs(w.expires_at-w.created_at-self.policy.max_lifetime_days*86400)<5):
+                    s.cas_wake(w.id,w.status,expected_version=w.version,expires_at=None)
             for o in s.list_occurrences() if self.process_start else []:
                 if o.state in {'claimed','started'} and s.backend:
                     if self._own_claim(o) or self._foreign_backend_claim(o): continue
@@ -1361,10 +1367,6 @@ class Poller:
             w=s.get_wake(w.id)
         # Retain the existing schedule decisions, isolated per wake/savepoint.
         if w.status=='active':
-            if runs_until_stopped(w) and w.expires_at is not None and abs(w.expires_at-w.created_at-self.policy.max_lifetime_days*86400)<5:
-                # Nobody chose this date: versions before #452 gave it to every recurring reminder as it was set.
-                s.cas_wake(w.id,'active',expected_version=w.version,expires_at=None)
-                w=s.get_wake(w.id)
             owed=self.owner_turn_owed(w,now) or is_promise(w) and bool(s.list_occurrences(w.id,state='started'))  # its turn ends it
             if w.expires_at is not None and w.expires_at<=now and not owed:
                 self.promise_expired(w,now)
@@ -2097,8 +2099,10 @@ class Poller:
         from .wake_text import offers_stop_hint
         offered=not is_keep_warm(w) and offers_stop_hint(w,session,stop_hint=self.policy.stop_hint,
             stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',message_held=message_held)
+        if self.asks_still_wanted(w,message_held):
+            s.set_meta(STILL_ASKED_PREFIX+o.id,'1')
+            offered=False  # the question takes its place
         s.set_meta('stop_hint_offered:'+o.id,'1' if offered else '')
-        if self.asks_still_wanted(w,message_held): s.set_meta(STILL_ASKED_PREFIX+o.id,'1')
         from .wake_text import live_thread
         # Classified as rendered; counted below only if the injector accepts this first attempt.
         live=None if o.attempt>1 or is_keep_warm(w) else live_thread(w,session,self.clock.now(),message_held=message_held)
@@ -2264,9 +2268,10 @@ class Poller:
                   if w.role or w.trigger_json.get('own_time') else '')
 
     def asks_still_wanted(self,w,message_held=''):
-        """The owner's reminder without an end asks this in its own message, 30 days after it was set or last asked (#452)."""
+        """The owner's reminder without an end asks this in its own message, 30 days after it was set or last asked, and not in every
+        message of one that comes only every few weeks (#452)."""
         return (runs_until_stopped(w) and w.expires_at is None and w.max_fires is None and not message_held
-                and self.clock.now()-float(self.store.get_meta('still_wanted:'+w.id) or w.created_at)>=STILL_WANTED_S)
+                and self.clock.now()-float(self.store.get_meta('still_wanted:'+w.id) or w.created_at)>=max(STILL_WANTED_S,2*(w.eff_interval_s or 0)))
 
     def terminal_one_shot(self,w):
         if not one_shot(w) or w.status!='active' or w.next_due_at is not None: return

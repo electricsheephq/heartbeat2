@@ -200,7 +200,7 @@ config_schema:
     type: int
     default: 14
     label: "Longest lifetime (days)"
-    description: "Recurring wakes, watchers and agent follow-ups expire by then; agent recurring wakes default to 7 days. Maximum 3650 (ten years)."
+    description: "The agent's recurring wakes, watchers and follow-ups expire by then; agent recurring wakes default to 7 days. Recurring reminders you set with /pulse add run until you stop them. Maximum 3650 (ten years)."
   max_reminder_days:
     type: int
     default: 365
