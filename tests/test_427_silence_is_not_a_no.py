@@ -110,6 +110,15 @@ def say_nothing(e, w):
     respond(e, outcome='no_change', notify=False, summary=''); close(e); session(e, busy_since=None, busy_epoch=None)
 
 
+def test_made_a_watcher_after_a_long_silence_it_starts_afresh(engine):
+    w, _ = add(engine)
+    for _ in range(6): say(engine, w)
+    pulse(engine, f'watch {w.id}'); owner_turn(engine)
+    out = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'file', 'path': '/x/y.log'}}, session_id='sid')
+    got = engine.store.get_wake(w.id); assert out.get('ok') and not got.agent_edited and got.kind == 'file', out
+    assert got.ignored_streak == 0 and governor.pause_rule(engine, got) is None
+
+
 def test_errors_still_pause_it(engine):
     w, _ = add(engine)
     assert governor.pause_rule(engine, replace(w, error_streak=engine.policy.error_pause_after)) == 'error'
