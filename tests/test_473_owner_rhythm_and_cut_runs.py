@@ -54,6 +54,14 @@ def test_a_run_that_was_cut_off_is_named_once(engine, cause):  # noqa: F811
     assert engine.store.get_wake(w.id).next_due_at == due
 
 
+@pytest.mark.parametrize('cause, urgent, named', [('restart', False, True), ('failed', False, False), ('restart', True, False)])
+def test_a_provider_error_is_named_only_when_a_restart_hid_it(engine, cause, urgent, named):  # noqa: F811
+    w = running(engine, worked=True, **DAILY); engine.store.connection.execute('UPDATE wakes SET urgent=? WHERE id=?', (urgent, w.id))
+    o = engine.store.list_occurrences(w.id)[-1]; engine.store.set_meta('provider_error:' + o.id, 'server')
+    assert engine.interrupt(o, cause) and engine.store.get_occurrence(w.id, o.dedupe_key).error == 'provider_error:server'
+    assert any(f'A restart cut off a repeating reminder of the owner ({w.id})' in n for n in told(engine)) == named
+
+
 def test_a_second_cut_waits_until_the_first_was_read(engine):  # noqa: F811
     w = running(engine, worked=True, **DAILY); engine.interrupt(engine.store.list_occurrences(w.id)[-1], 'restart')
     engine.store.add_occurrence(w.id, 'again'); o = engine.store.get_occurrence(w.id, 'again')

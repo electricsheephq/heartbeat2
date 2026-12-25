@@ -2365,7 +2365,7 @@ class Poller:
                 s.cas_wake(w.id,w.status,expected_version=w.version,**{k:getattr(w,k)+v for k,v in counts.items()})
                 self.ledger(w,**counts)
                 self.terminal_one_shot(s.get_wake(w.id))
-                self.name_cut_by_message(s.get_wake(w.id),s.get_occurrence(o.wake_id,o.dedupe_key))
+                self.name_cut_by_message(s.get_wake(w.id),s.get_occurrence(o.wake_id,o.dedupe_key),restart=cause=='restart')
             if count_error or provider: governor.error(self,s.get_wake(w.id))
             self.end_max_fires(s.get_wake(w.id))
             health=json.loads(s.get_meta('provider_health') or '{}') if provider else {}
@@ -2516,19 +2516,21 @@ class Poller:
                     f'"{escape_text(" ".join(w.note.split())[:120])}". Tell the owner if it still matters.')
         return False
 
-    def name_cut_by_message(self,w,o):
+    def name_cut_by_message(self,w,o,*,restart=False):
         """A repeating wake keeps its next time; the agent hears that this one didn't reach the owner (#458)."""
         if one_shot(w) or not (o.outcome is None or o.notify): return
         if o.error=='owner_message': return self.name_unanswered(w,o)
         # Whatever else cut off a reminder the owner counts on, that day's one is gone. A Stop by the owner was their choice.
+        # A restart while Hermes was retrying after a provider error leaves nobody to report that error; an urgent wake has its own notice.
+        error='restart' if restart and not provider_exempt(w) else o.error
         chat=self.store.get_session(w.session_key)
-        if (not (o.error in CUT_OFF or o.error in {'interrupted','no_session_end'}) or o.delivered or not only_owner_ends(w) or w.status!='active'
+        if (not (error in CUT_OFF or o.error in {'interrupted','no_session_end'}) or o.delivered or not only_owner_ends(w) or w.status!='active'
                 or self.store.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS or not chat.enabled): return
         mark=f' cut off a repeating reminder of the owner ({w.id})'
         if mark in (self.store.get_meta('notice:'+w.session_key) or ''): return  # Not read yet: one line is enough.
         from .wake_text import escape_text
         when=datetime.fromtimestamp(o.started_at or self.clock.now(),zone(self.policy.resolved_timezone()))
-        self.notice_first(5,' cut off a repeating reminder of the owner (',w.session_key,f'{CUT_OFF.get(o.error,"An interruption")}{mark} on {when:%a %d %b %H:%M}: '
+        self.notice_first(5,' cut off a repeating reminder of the owner (',w.session_key,f'{CUT_OFF.get(error,"An interruption")}{mark} on {when:%a %d %b %H:%M}: '
                           f'"{escape_text(" ".join(w.note.split())[:120])}". Its message may not have been sent. '
                           'Check what is already done, and tell the owner.',' more repeating reminder(s) of the owner were cut off; pulse list shows them.')
 
