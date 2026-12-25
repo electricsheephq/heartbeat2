@@ -151,7 +151,7 @@ Do the work, then call:
 {"action":"respond","outcome":"no_change","notify":false,"summary":"CI still pending","scratch":"PR 123: last checked required build."}
 ```
 
-Outcomes: `progress` (you did something useful, even silently), `no_change` (nothing to do), `done` (finished for good; on a repeating wake that ends every later time, so answer `no_change` when only this time is settled. A repeating reminder the owner set comes again anyway: only they end it), `blocked`, `needs_attention`.
+Outcomes: `progress` (you did something useful, even silently), `no_change` (nothing to do), `done` (finished for good. On a repeating wake it ends every later time: when only this time is settled, answer `progress` with `notify=false` and a one-line summary. A repeating reminder the owner set with `/pulse add` comes again anyway, because only they end it), `blocked`, `needs_attention`.
 - In messaging chats, notify=false → your final reply is not posted; the work still counts. Write no text alongside tool calls on a wake turn: Hermes can post that text even when you stay silent. Never type silence markers in messaging chats.
 - In Desktop and TUI chats everything you write shows in the window. When notify=false, still call pulse respond, then reply with exactly `[SILENT]` and nothing else. While messages are held, reply with exactly `[SILENT]` even when you respond with notify=true: HeartBeat keeps the summary, not your reply.
 - `notify=true` delivers one short, specific message. Do not guilt an absent owner or mention machinery, IDs or ledgers in that message.

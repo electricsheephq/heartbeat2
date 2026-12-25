@@ -223,12 +223,13 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
                                  late=say_late)
     finished = 'the work is finished for good'
     settled = '- If the chat shows the note\'s subject was settled after this wake was armed, end it silently: outcome="done", notify=false.'
-    if only_owner_ends(wake):
+    if only_owner_ends(wake) and (wake.max_fires is None or fire < wake.max_fires):
         finished = 'it is settled for this time'
         settled = ('- If the chat shows it is already settled for this time, say nothing: outcome="done", notify=false. It comes again by itself; '
-                   'only the owner ends it.')
+                   f'only the owner ends it. If it is over for good, tell them once that /pulse stop {wake.id} ends it.')
     elif wake.kind in RECURRING_KINDS:
-        settled += ' That ends every later time too: if only this time is settled, answer no_change instead.'
+        settled = ('- If the chat shows the note\'s subject was settled after this wake was armed, say nothing. Settled only for this time, and wanted again '
+                   'next time: outcome="progress", notify=false and a one-line summary. Settled for good: outcome="done", notify=false, which ends every later time too.')
     lines += [
         *contract,
         f'- outcome: progress when you did something useful, even silently (always include a summary of what you did, written as a plain sentence, since the owner sees role summaries on the desk; silent progress without one counts as idle); no_change when there was nothing to do; done when {finished}; blocked or needs_attention when you need the owner.',
