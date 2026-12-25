@@ -41,9 +41,10 @@ EVENT_FILTER_FIELDS = ('emojis','message_id','task_id','board')
 LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 # An owner's one-time wake whose turn never answered comes back this soon, and this often.
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
+OTHER_WORK = 'other'  # worked:<occurrence>: that turn began before the wake got its present time or note
 # So many turns that ended without an answer are named in full until the owner writes; the rest only by id.
 UNANSWERED_NAMED, UNANSWERED_MORE = 5, 'More wakes ended without an answer; check what they did, and tell the owner if it still matters: '
-CUT_OFF = {'restart': 'A restart', 'failed': 'An error', 'session_reset': 'A new conversation', 'session_switched': 'A new conversation'}  # a turn's end that nobody chose
+CUT_OFF = {'restart': 'A restart', 'failed': 'An error', 'session_reset': 'A new conversation', 'session_switched': 'A new conversation', 'owner_message': 'A message from the owner'}  # a turn's end that nobody chose
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 IDLE_MARK_S = 60      # how often an app poller with nothing to do still writes a sign of life
@@ -2277,7 +2278,7 @@ class Poller:
              late_window_s=self.policy.late_window_s() if reminder else None,downtime_s=downtime,
              backend_reinject=backend_reinject,moved=bool(s.get_meta('moved:'+w.id)),
              cache_line=cache_line,marker_tag=tag,handoffs=handoffs,held_reports=held_reports,
-             put_off=put_off,unanswered=self.times_unanswered(w),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
+             put_off=put_off,unanswered=self.times_unanswered(w),worked=bool(self.worked_unanswered(w)),first_due=self.first_unanswered_due(w),puts_left=self.put_offs_left(w),
              desk=render_desk(self,session,clock=self.clock,timezone=self.policy.resolved_timezone(),policy=self.policy,
                               measure=lambda text: len(escape_text(text)),turn=o)
                   if w.role or w.trigger_json.get('own_time') else '')
@@ -2362,6 +2363,7 @@ class Poller:
                 s.cas_wake(w.id,w.status,expected_version=w.version,**{k:getattr(w,k)+v for k,v in counts.items()})
                 self.ledger(w,**counts)
                 self.terminal_one_shot(s.get_wake(w.id))
+                self.name_cut_by_message(s.get_wake(w.id),s.get_occurrence(o.wake_id,o.dedupe_key))
             if count_error or provider: governor.error(self,s.get_wake(w.id))
             self.end_max_fires(s.get_wake(w.id))
             health=json.loads(s.get_meta('provider_health') or '{}') if provider else {}
@@ -2480,6 +2482,19 @@ class Poller:
     def _unanswered(self,o):
         return o.state=='done' and o.outcome=='unreported' or self._nothing_done(o)
 
+    def worked_unanswered(self,w):
+        """Turns of a one-time wake without an answer, from the first that ran a tool on: its work may be done (#459)."""
+        s=self.store
+        turns=[o for o in s.list_occurrences(w.id) if self._unanswered(o) and not self._nothing_done(o)
+               and s.get_meta('worked:'+o.id)!=OTHER_WORK] if w.kind=='at' else []
+        # An agent that runs its own tools (Codex app server, ACP) doesn't show them.
+        ran=[bool(s.get_meta('worked:'+o.id)) or not s.get_meta('hermes_tools:'+o.id) for o in turns]
+        return len(turns)-ran.index(True) if True in ran else 0
+
+    def new_work(self,w):
+        """The wake got another time or note: what its turns did until now doesn't count as this work (#459)."""
+        for o in self.store.list_occurrences(w.id): self.store.set_meta('worked:'+o.id,OTHER_WORK)
+
     def _nothing_done(self,o):
         """A restart or an error cut this turn off before its first model answer, and Hermes was to run its tools, so none has run."""
         return (o.state=='interrupted' and o.error in CUT_OFF and not o.api_calls and o.outcome is None
@@ -2488,16 +2503,20 @@ class Poller:
     def retry_unanswered(self,w):
         """Bring the owner's one-time wake back after a turn that told them nothing, a few times, then leave a notice (#408).
 
-        The agent's own work isn't repeated: it may be done already. In an app the owner has seen what the turn wrote."""
+        The agent's own work isn't repeated: it may be done already. After a turn that ran a tool, the owner's comes back once, to look first. In an app the owner has seen what the turn wrote."""
         chat=self.store.get_session(w.session_key)
         if self.store.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS: return False
         if not owner_class(w) or self.put_offs_left(w) is None: return False
-        if self.times_unanswered(w)<=UNANSWERED_MAX and self._latest_put_off(w)>=LATER_MIN_S:
+        if self.times_unanswered(w)<=UNANSWERED_MAX and self.worked_unanswered(w)<2 and self._latest_put_off(w)>=LATER_MIN_S:
             return self.store.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=self.clock.now()+UNANSWERED_RETRY_S)
         from .wake_text import escape_text
         self.notice(w.session_key,f'A one-time wake ({w.id}) ended without an answer and will not be tried again: '
                     f'"{escape_text(" ".join(w.note.split())[:120])}". Tell the owner if it still matters.')
         return False
+
+    def name_cut_by_message(self,w,o):
+        """A repeating wake keeps its next time; the agent hears that this one didn't reach the owner (#458)."""
+        if o.error=='owner_message' and (o.outcome is None or o.notify) and not one_shot(w): self.name_unanswered(w,o)
 
     def name_unanswered(self,w,o):
         """Leave the agent one notice about a turn that ended without `respond`; for a repeating wake, one until a run is answered.
