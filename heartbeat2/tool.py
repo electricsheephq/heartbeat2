@@ -1144,6 +1144,7 @@ class Tool:
             back=f"{datetime.fromtimestamp(due,zone(e.policy.resolved_timezone())):%a %H:%M}"
             result['later']=(f'Put off, but quiet hours hold it until {back}. If that is too late, respond again with notify=true and say it now.' if quiet else
                              f'Put off: this same wake comes back about {back}. Nothing is sent now.')
+            if w.status=='paused': result['later']='Put off, but this wake is paused: it comes back only once it is resumed. Nothing is sent now.'
             if w.cancel_on_reply: result['later']+=' It is cancelled if the owner writes first, as it was set up.'
         elif w.kind=='at' and not e.moved(w,o) and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
             result['ends']=('This ends the reminder: it does not come back and the owner has not been told. '
