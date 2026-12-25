@@ -54,6 +54,11 @@ def test_a_quiet_command_still_holds_it(e):
     w, _ = ask(e, SEVEN); e.clock.wall = at('15T06:30'); pulse(e, 'quiet for 3h'); assert heard(e, w, '15T12:00') == [('15T07:00', False)]
 
 
+def test_asked_for_during_a_quiet_command_the_receipt_says_only_that_it_waits(e):
+    e.clock.wall = at('15T05:30'); pulse(e, 'quiet for 4h'); _, receipt = ask(e, SEVEN, when='15T05:31')
+    assert 'comes anyway' not in receipt and 'Quiet hours hold its messages until Thu 15 Oct 09:30.' in receipt
+
+
 def test_a_run_by_hand_is_not_at_the_named_time(e):
     w, _ = ask(e, SEVEN); e.clock.wall = at('15T03:00'); pulse(e, f'run {w.id}'); assert heard(e, w, '15T06:00')[0][1] is False
 
