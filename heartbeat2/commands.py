@@ -13,7 +13,7 @@ from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, 
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps, nearly_full, only_owner_ends
-from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
+from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION, zone
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
@@ -314,6 +314,7 @@ def _item(engine, wake, today_budget=None):
     role = f' · today {today_budget[0]}/{today_budget[1]}' if today_budget else ''
     if is_keep_warm(wake) and wake.status == 'active' and wake.next_due_at is None: due = 'no ping due now: ' + _no_ping_reason(engine, wake)
     kind = 'keep-warm' if is_keep_warm(wake) else wake.kind
+    if wake.kind == 'cron' and (days := _cron_days(wake.trigger_json.get('cron', ''))): kind += f' ({days})'
     held = app_closed_hold(engine, wake)
     if not engine.store.backend and wake.chat_type!='dm' and wake.platform in MESSAGING_PLATFORMS:
         chat=engine.store.get_session(wake.session_key)
@@ -427,7 +428,34 @@ def _ledger(engine, key, days):
     return '\n'.join(lines)
 
 
+DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+DAY = r'(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs?(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)s?'
+EVERY_DAY = re.compile(r'every (?P<other>(?:second|other|2nd)\s+)?(?P<days>days?|weekdays?|weekends?|'+DAY+r'\s*-\s*'+DAY+'|'
+                       +DAY+r'(?:(?:\s*(?:,\s*and\b|,|\band\b|&|/)\s*|\s+)'+DAY+r'\b)*)\s+(?P<note>.+)', re.I|re.DOTALL)
+ANOTHER_TIME = re.compile(r'(?:and|&|or)\s+(?:at\s+)?(?:\d{1,2}:\d{2}|\d{1,2}\s*[ap]\.?m\b|'+DAY+r'\b)', re.I)
+
+
+def _weekdays(text):
+    """The days that `every …` names, Monday = 0; empty for every day."""
+    text = text.lower().rstrip('s')
+    if text == 'day': return []
+    if text == 'weekday': return [0, 1, 2, 3, 4]
+    if text == 'weekend': return [5, 6]
+    days = [DAYS.index(x[:3].lower()) for x in re.findall(DAY, text, re.I)]
+    if '-' in text: return sorted((days[0]+n)%7 for n in range((days[1]-days[0])%7+1))
+    return sorted({*days})
+
+
+def _cron_days(expr):
+    """'Mon, Wed, Fri 07:30' for a cron with one time of day on given weekdays, else ''."""
+    match = re.fullmatch(r'(\d{1,2}) (\d{1,2}) \* \* ([0-7](?:[,-][0-7])*)', expr)
+    if not match: return ''
+    days = {n%7 for part in match[3].split(',') for a, _, b in [part.partition('-')] for n in range(int(a), int(b or a)+1)}
+    return ', '.join(DAYS[n].title() for n in range(7) if (n+1)%7 in days) + f' {int(match[2]):02d}:{int(match[1]):02d}'
+
+
 def _add(engine, session, text, *, role=False):
+    start = None  # the weekday the first one falls on (#486)
     clock = re.fullmatch(r'(\d{1,2}):(\d{2})(?:\s*([ap])\.?m\b\.?)?\s+(.+)', text, re.I|re.DOTALL)
     match = re.fullmatch(r'in (?P<duration>'+DURATIONS+r')\s+(?P<note>.+)', text, re.I|re.DOTALL)
     if role and text.startswith('self '):
@@ -442,25 +470,36 @@ def _add(engine, session, text, *, role=False):
     elif match:
         trigger, note = {'kind':'at','at':'in '+match['duration']}, match['note']
     else:
-        match = re.fullmatch(r'every (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
+        named = EVERY_DAY.fullmatch(text)
+        match = named or re.fullmatch(r'every (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
         if match:
-            trigger, note = {'kind':'every','every':match['duration']}, match['note']
+            trigger, note = {'kind':'every','every':'1d' if named else match['duration']}, match['note']
             if re.match(r'at\s+\d',note):
-                anchor=re.fullmatch(r'at\s+(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm)\b)?\s+(.+)',note,re.I|re.DOTALL)
+                anchor=re.fullmatch(r'at\s+(\d{1,2})(?::(\d{2}))?(?:\s*([ap])\.?m\b\.?)?\s+(.+)',note,re.I|re.DOTALL)
                 if not anchor or anchor[2] is None and anchor[3] is None:
                     raise ValueError('use at H:MM, 9am or 9:00pm followed by a note')
                 hour,minute=int(anchor[1]),int(anchor[2] or 0)
                 if minute>59 or (not anchor[3] and hour>23) or (anchor[3] and not 1<=hour<=12):
                     raise ValueError('invalid clock anchor')
-                if anchor[3]: hour=hour%12+(12 if anchor[3].lower()=='pm' else 0)
+                if anchor[3]: hour=hour%12+(12 if anchor[3].lower()=='p' else 0)
                 trigger['at']=f'{hour:02d}:{minute:02d}'
                 note=anchor[4]
+                if ANOTHER_TIME.match(note): raise ValueError('a reminder takes one time of day: add another one for the second time')
+            elif re.match(r'on\s+'+DAY+r'\b',note,re.I): raise ValueError('name the day first: every Friday at 9:00 <note>, or every second Friday at 9:00 <note>')
+            if named:
+                if 'at' not in trigger: raise ValueError(f'put the time right after the day: every {_oneline(named["days"])} at 18:00 <note>')
+                days = _weekdays(named['days'])
+                if named['other'] and not days: trigger['every'] = '2d'
+                elif named['other'] and len(days) != 1: raise ValueError('every second takes one weekday: every second Friday at 18:00 <note>')
+                if len(days) == 1: start, trigger['every'] = days[0], '14d' if named['other'] else '7d'
+                elif days and len(days) < 7:
+                    trigger = {'kind':'cron','cron':f'{minute} {hour} * * '+('1-5' if days == [0,1,2,3,4] else ','.join(str((d+1)%7) for d in days))}
         else:
             match = re.fullmatch(r'when silent (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
-            if not match: raise ValueError('use add in 2h <note>, add 16:30 <note>, every 1d at 09:00 <note>, or when silent 24h <note>')
+            if not match: raise ValueError('use add in 2h <note>, add 16:30 <note>, every 1d at 09:00 <note>, every Monday at 18:00 <note>, or when silent 24h <note>')
             parse_duration(match['duration'])
             trigger, note = {'kind':'owner_silent','after':match['duration']}, match['note']
-    if role and trigger['kind'] not in {'every','self'}:
+    if role and trigger['kind'] not in {'every','cron','self'}:
         raise ValueError('role_needs_recurring')
     with engine.store.atomic():
         session=engine.store.get_session(session.session_key)
@@ -470,9 +509,15 @@ def _add(engine, session, text, *, role=False):
             armed_session_id=session.current_session_id, title=_clip(note,80))
         _activation(engine,session,wake)
         result = engine.tool.prepare(wake, {'trigger':trigger})
+        if start is not None:
+            tz = engine.policy.resolved_timezone()
+            due = next_every(engine.clock.now(),86400,anchor=trigger['at'],timezone=tz)  # The next such time of day, then on to the weekday.
+            while datetime.fromtimestamp(due,zone(tz)).weekday() != start: due = next_every(due,86400,anchor=trigger['at'],timezone=tz,since=due)
+            result = replace(result,wake=engine.tool.feasible(replace(result.wake,next_due_at=due)))
         created = engine.store.create_wake(result.wake)
+    # Its days are at least one day apart: the least gap a cron gets by default says nothing here.
     full = nearly_full(engine.store,engine.policy,session.session_key,for_owner=True)
-    return (_item(engine, created)+_clamps(result.clamped)+'\n'+engine.tool.cache_result(created)+'\n'+engine.tool.receipt(created,session)
+    return (_item(engine, created)+('' if created.kind == 'cron' else _clamps(result.clamped))+'\n'+engine.tool.cache_result(created)+'\n'+engine.tool.receipt(created,session)
             +(f'\n{full} /pulse list shows the ones in this chat; you can raise the limit in the settings.' if full else ''))
 
 
