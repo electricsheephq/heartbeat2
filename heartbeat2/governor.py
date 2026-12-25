@@ -83,7 +83,11 @@ def first_cron(engine,wake,minimum):
     resuming or running it shortly before one never drops that one (#481). The agent's own wakes keep the gap from now."""
     now,expr,tz=engine.clock.now(),wake.trigger_json['cron'],engine.policy.resolved_timezone()
     if not only_owner_ends(wake) or not minimum: return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum or 0)
-    last=max((float(o.dedupe_key[2:]) for o in engine.store.list_occurrences(wake.id) if o.dedupe_key.startswith('t:') and o.state!='skipped'),default=None)
+    last=None
+    for o in engine.store.list_occurrences(wake.id):
+        if o.state=='skipped' or not o.dedupe_key.startswith('t:'): continue
+        try: last=max(last or 0,float(o.dedupe_key[2:]))
+        except ValueError: continue
     return next_cron(expr,now=now if last is None else max(now,last+minimum-.000001),timezone=tz)
 
 
