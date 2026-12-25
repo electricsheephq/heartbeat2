@@ -218,7 +218,8 @@ def test_its_wake_says_that_the_owner_asked(engine):
         texts.append(engine.ctx.calls[-1][0]); start(engine); respond(engine, outcome='no_change', notify=False, summary=''); close(engine)
         engine.store.cas_wake(w.id, 'active', status='cancelled'); session(engine, busy_since=None, busy_epoch=None)
     assert "you at the owner's request" in texts[0] and "you at the owner's request" not in texts[1]
-    contract = [x[x.index('respond'):] for x in texts]; assert contract[0] != contract[1]
+    told = 'They asked to be told and this wake can\'t be put off'
+    assert told in texts[0] and told not in texts[1]
 
 
 def test_the_tool_text_asks_for_the_line():
