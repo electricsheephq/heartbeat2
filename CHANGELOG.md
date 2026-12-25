@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **A wake that never got its turn is named.** When Hermes refused a one-time reminder five times (over about 20 minutes), the reminder ended and nobody was told. When Hermes took a wake three times and never began its turn, the agent only heard that "a wake" had failed. Now the agent hears which wake it was, what it is about and, for a one-time wake, when it was due, and tells you with your next message. A refused watcher alert is named too. A repeating wake that was refused is not, because it runs again. (#436, #442)
 - **The agent's own one-time wake is postponed by a limit, not dropped.** A follow-up the agent promised by itself used to end as failed, and nobody was told, when a limit held it. Now:
   - While you haven't answered its last messages, or at the daily message limit, it does its work silently, and you hear the result after your next message.
   - At the daily turn or spend limit it waits for the next day. In a chat asleep after `sleep_after_days` it waits for your next message.

@@ -77,7 +77,7 @@ def test_scheduled_tick_gets_all_three_attempts(engine, tick_during_refund):
     assert (scheduled.state, scheduled.error, scheduled.attempt) == ('dead', 'ack_timeout', 3)
     assert engine.store.get_occurrence(wake.id, run.dedupe_key).state == 'superseded'
     assert len(engine.ctx.calls) == 4  # One manual accept, then three scheduled accepts.
-    assert 'A wake was not acknowledged after three attempts.' in json.loads(engine.store.get_meta('notice:'+KEY))
+    assert any(f'({wake.id}) never began: ' in line for line in json.loads(engine.store.get_meta('notice:'+KEY)))
 
 
 def test_due_tick_keeps_manual_run_waiting_for_topic_owner(topic):
