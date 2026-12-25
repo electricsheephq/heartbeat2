@@ -57,7 +57,7 @@ def lineage(monkeypatch):
             assert kind == 'stale-sibling' and parent in next_key
 
     monkeypatch.setitem(sys.modules, 'hermes_state', SimpleNamespace(SessionDB=SessionDB))
-    return SimpleNamespace(child=child, db=SessionDB, rows=rows, reads=reads)
+    return SimpleNamespace(child=child, db=SessionDB, rows=rows, reads=reads, next_key=next_key)
 
 
 def arm(e, **fields):
