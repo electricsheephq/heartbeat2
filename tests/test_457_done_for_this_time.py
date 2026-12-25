@@ -120,6 +120,14 @@ def test_days_it_spoke_and_the_owner_answered_count_for_it(engine):
     assert engine.store.get_wake(wake.id).status == 'active'
 
 
+@pytest.mark.parametrize('hours', [12, 24])
+def test_days_with_nothing_to_do_between_settled_days_do_not_add_up(engine, hours):
+    wake = owned(engine, trigger_json={'every': f'{hours}h'}, base_interval_s=hours * 3600, eff_interval_s=hours * 3600)
+    for n in range(24):
+        due, _, _ = run(engine, wake, outcome='done' if n % 3 else 'no_change', summary='')
+        assert engine.store.get_wake(wake.id).next_due_at == due + hours * 3600
+
+
 @pytest.mark.parametrize('creator', ['user', 'agent'])
 def test_the_hint_to_cancel_goes_only_to_whom_may(engine, creator):
     wake = replace(owned(engine, creator), noop_streak=engine.policy.suggest_gate_after)
