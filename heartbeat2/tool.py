@@ -66,8 +66,8 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                'that re-arms later to get around a limit. '
                'For a one-time "at" wake or a watcher the owner asks for in their current message, set owner_asked=true: '
                "a reminder then fires like the owner's own (not muted, not capped); a watcher's alerts are not held by the "
-               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause, resume or end-date a reminder of theirs: "
-               "without it, such a change makes it yours. Never set it for your own follow-ups or your own changes.")
+               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs, or to give it an end: "
+               "without it, moving, resuming or ending one makes it yours. Never set it for your own follow-ups or your own changes.")
 SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 # A wake orphaned at a session boundary can come back (orphaned within ORPHAN_RESUME_DAYS); a one-shot that came due
 # meanwhile fires once, late, up to ORPHAN_LATE_LIMIT_S late. Other orphans stay ended.
@@ -531,6 +531,10 @@ class Tool:
                         base = (replace(w,owner_requested=True) if action == 'update' and w.creator == 'agent'
                                 and not w.trigger_json.get('builtin') and w.parent_wake_id is None
                                 and args.get('owner_asked') is True and evidence and new_kind == 'at' else w)
+                        becomes_endless = action == 'update' and not runs_until_stopped(w) and runs_until_stopped(replace(w,kind=new_kind))
+                        if becomes_endless:
+                            # Only the owner's word makes another reminder of theirs one without an end (#452); else its end stays.
+                            base = replace(base,expires_at=None if asked else w.expires_at or e.clock.now()+e.policy.max_lifetime_days*86400)
                         budget_clamps = {}
                         request = args
                         budget = args.get('budget',{}).get('turns_per_day')
@@ -556,6 +560,10 @@ class Tool:
                             # A watcher or one-time wake has a lifetime, counted from when it was created.
                             return {'error':'too_old','detail':f'This reminder is older than {e.policy.max_lifetime_days:g} days, so it can\'t become a '
                                     f'watcher or a one-time wake. Create a new one, then cancel {w.id}.'}
+                        runs = (args.get('until') or {}).get('max_fires')
+                        if action == 'update' and type(runs) is int and 0 < runs <= w.fires:
+                            return {'error':'already_run','detail':f'max_fires counts every run since it was set, and {w.id} has run {w.fires} times. '
+                                    f'For {runs} more, set max_fires to {w.fires+runs}.'}
                         late_due = self.orphan_due(w) if orphan else None
                         late_due = late_due if late_due is not None and late_due <= e.clock.now() else None
                         try:
@@ -601,11 +609,6 @@ class Tool:
                                     result = replace(result,wake=replace(result.wake,next_due_at=max(due,w.next_due_at or due)))
                                 candidate = result.wake
                                 clamps.update(result.clamped)
-                            if w.kind == 'at' and runs_until_stopped(candidate) and 'expires' not in until:
-                                # Only the owner's word makes a one-time reminder of theirs one without an end (#452). A minute less
-                                # than the full lifetime tells the agent's end from the date older versions gave (Poller.reconcile).
-                                candidate = replace(candidate,expires_at=None if asked else min(
-                                    candidate.expires_at-60,max(e.clock.now()+7*86400,(candidate.next_due_at or 0)+3600)))
                             if w.status_reason == 'watch_requested':
                                 candidate = replace(candidate,status_reason='')
                         if w.creator == 'agent' and not w.trigger_json.get('builtin') and w.parent_wake_id is None:
@@ -629,6 +632,8 @@ class Tool:
                     updates = {k:v for k,v in asdict(candidate).items() if k not in {'id','session_key','created_at','updated_at','version'} and v != getattr(w,k)}
                     if (updates or gate_changed) and not e.store.cas_wake(w.id,w.status,expected_version=w.version,**updates):
                         return {'error':'concurrent_change'}
+                    if action == 'update' and becomes_endless:  # reconcile() must not take this end for one an older version gave
+                        e.store.set_meta('end_kept:'+w.id,'' if candidate.expires_at is None else '1')
                     if gate_changed:
                         e.store.set_meta('gate_handed:'+w.id,'')
                         e.store.set_meta('gate_check:'+w.id,'')

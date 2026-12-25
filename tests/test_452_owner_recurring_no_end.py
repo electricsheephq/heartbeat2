@@ -109,15 +109,28 @@ def test_only_an_old_recurring_one_of_the_owners_loses_its_date(engine):
     assert all(engine.store.get_wake(i).expires_at for i in ids)
 
 
+@pytest.mark.parametrize('text', ['in 10d Call mum.', 'when silent 24h Ask how the trip went.'])
 @pytest.mark.parametrize('age', [0, 9])
 @pytest.mark.parametrize('asked', [True, False])
-def test_only_the_owners_word_makes_a_one_time_one_endless(engine, asked, age):
-    w, _ = add(engine, 'in 10d Call mum.'); engine.clock.advance(age * DAY); owner_turn(engine)
+def test_only_the_owners_word_makes_another_one_endless(engine, asked, age, text):
+    w, _ = add(engine, text); engine.clock.advance(age * DAY); owner_turn(engine)
     out = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'every', 'every': '1d'}, 'owner_asked': asked}, session_id='sid')
     now = engine.store.get_wake(w.id); assert out.get('ok') and now.kind == 'every', out
     assert ('Runs until you stop it.' in str(out)) == asked and ('Expires' in str(out)) == (not asked)
-    upgraded(engine); end = engine.store.get_wake(w.id).expires_at
-    assert end is None if asked else end <= engine.clock.now() + 7 * DAY
+    upgraded(engine)
+    assert engine.store.get_wake(w.id).expires_at == (None if asked else w.expires_at)
+
+
+def test_the_owner_can_make_a_one_time_one_a_rare_one(engine):
+    w, _ = add(engine, 'in 2h Change the water filter.'); owner_turn(engine)
+    out = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'every', 'every': '30d'}, 'owner_asked': True}, session_id='sid')
+    assert out.get('ok') and engine.store.get_wake(w.id).expires_at is None, out
+
+
+def test_one_without_any_date_gets_an_end_unless_the_owner_asked(engine):
+    w, _ = add(engine, 'in 2h Call mum.'); engine.store.cas_wake(w.id, 'active', expires_at=None); owner_turn(engine)
+    out = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'every', 'every': '1d'}}, session_id='sid')
+    assert out.get('ok') and engine.store.get_wake(w.id).expires_at, out
 
 
 @pytest.mark.parametrize('trigger', [{'kind': 'at', 'at': 'in 2h'}, {'kind': 'file', 'path': '/x/y.log', 'pattern': 'FAILED'}])
@@ -137,6 +150,34 @@ def test_an_end_the_owner_asks_for_leaves_it_theirs(engine, until):
     assert ASK not in run(engine, w)
 
 
+def test_three_more_times_is_counted_from_now(engine):
+    w, _ = add(engine)
+    for _ in range(5): run(engine, w)
+    owner_turn(engine)
+    ask = lambda n: engine.tool.handle({'action': 'update', 'id': w.id, 'until': {'max_fires': n}, 'owner_asked': True}, session_id='sid')
+    out = ask(3); assert out['error'] == 'already_run' and 'set max_fires to 8' in out['detail'] and engine.store.get_wake(w.id).max_fires is None
+    assert ask(8).get('ok')
+    for _ in range(3): run(engine, w)
+    engine.clock.advance(2 * DAY); engine.tick()
+    assert engine.store.get_wake(w.id).status != 'active' and engine.store.get_wake(w.id).fires == 8
+
+
+def test_an_end_set_in_chat_ends_it_on_that_day(engine):
+    w, _ = add(engine); owner_turn(engine)
+    assert engine.tool.handle({'action': 'update', 'id': w.id, 'until': {'expires': 'in 5d'}, 'owner_asked': True}, session_id='sid').get('ok')
+    end = engine.store.get_wake(w.id).expires_at; upgraded(engine)
+    while engine.store.get_wake(w.id).next_due_at < end: run(engine, w)
+    engine.clock.advance(DAY); engine.tick()
+    assert engine.store.get_wake(w.id).status == 'expired' and engine.store.get_wake(w.id).fires in {4, 5}
+
+
+def test_a_chosen_end_wins_when_a_one_time_one_becomes_recurring(engine):
+    w, _ = add(engine, 'in 2h Call mum.'); owner_turn(engine)
+    out = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'every', 'every': '1d'}, 'until': {'expires': 'in 20d'},
+                              'owner_asked': True}, session_id='sid')
+    assert out.get('ok') and engine.store.get_wake(w.id).expires_at == engine.clock.now() + 20 * DAY, out
+
+
 def test_an_end_the_agent_sets_by_itself_makes_it_the_agents(engine):
     w, _ = add(engine); owner_turn(engine)
     assert engine.tool.handle({'action': 'update', 'id': w.id, 'until': {'expires': 'in 40d'}}, session_id='sid').get('ok')
@@ -147,12 +188,6 @@ def test_an_end_years_away_shows_its_year(engine):
     w, _ = add(engine); owner_turn(engine)
     out = engine.tool.handle({'action': 'update', 'id': w.id, 'until': {'expires': 'in 3000d'}, 'owner_asked': True}, session_id='sid')
     assert ' 2034.' in str(out) or ' 2033.' in str(out), out
-
-
-def test_a_rare_one_the_agent_made_recurring_runs_at_least_once(engine):
-    w, _ = add(engine, 'in 2d Call mum.'); owner_turn(engine)
-    out = engine.tool.handle({'action': 'update', 'id': w.id, 'trigger': {'kind': 'every', 'every': '10d'}}, session_id='sid')
-    now = engine.store.get_wake(w.id); assert out.get('ok') and now.next_due_at < now.expires_at, out
 
 
 def test_the_question_says_when_to_stop_and_only_then(engine):

@@ -316,7 +316,8 @@ class Poller:
                 # Nobody chose this date: versions before #452 gave it to every recurring reminder as it was set. It goes here,
                 # before anything can end or resume the reminder by it.
                 if (runs_until_stopped(w) and w.status in {'active','paused','orphaned'} and w.expires_at is not None
-                        and abs(w.expires_at-w.created_at-self.policy.max_lifetime_days*86400)<5):
+                        and abs(w.expires_at-w.created_at-self.policy.max_lifetime_days*86400)<5
+                        and not s.get_meta('end_kept:'+w.id)):
                     s.cas_wake(w.id,w.status,expected_version=w.version,expires_at=None)
             for o in s.list_occurrences() if self.process_start else []:
                 if o.state in {'claimed','started'} and s.backend:
