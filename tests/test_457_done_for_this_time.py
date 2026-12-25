@@ -40,7 +40,8 @@ def test_the_agents_own_repeating_wake_still_ends_with_done(engine):
     wake = owned(engine, 'agent')
     _, text, told = run(engine, wake)
     assert engine.store.get_wake(wake.id).status == 'done' and 'stays' not in told
-    assert 'if only this time is settled, answer outcome="progress", notify=false and a one-line summary' in text
+    assert 'Settled only for this time, and wanted again next time: outcome="progress", notify=false and a one-line summary.' in text
+    assert 'Settled for good: outcome="done", notify=false, which ends every later time too.' in text
 
 
 @pytest.mark.parametrize('kind, trigger', [('every', None), ('cron', {'cron': '5 21 * * *'})])
@@ -75,7 +76,7 @@ def test_which_wakes_done_ends(engine, changes, ends):
 
 @pytest.mark.parametrize('kind, trigger', [('cron', {'cron': '5 21 * * *'}), ('self', {})])
 def test_a_cron_and_a_self_paced_reminder_of_the_owner_go_on_too(engine, kind, trigger):
-    wake = owned(engine, kind=kind, trigger_json=trigger)
+    wake = owned(engine, kind=kind, trigger_json=trigger, **({'base_interval_s': None, 'eff_interval_s': None} if kind == 'cron' else {}))
     for _ in range(14): due, _, told = run(engine, wake)
     after = engine.store.get_wake(wake.id)
     assert after.status == 'active' and due < after.next_due_at <= due + DAY + 900 and '/pulse stop' in told['stays']
