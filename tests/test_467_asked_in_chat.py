@@ -214,7 +214,8 @@ def test_its_costs_stay_the_agents(engine):
 def test_its_wake_says_that_the_owner_asked(engine):
     texts = []
     for asked in (True, False):
-        w, _ = ask(engine, asked=asked); engine.clock.advance(w.next_due_at - engine.clock.now() + 1); engine.tick()
+        w, _ = ask(engine, asked=asked); engine.clock.advance(w.next_due_at - engine.clock.now() + 1)
+        session(engine, last_human_at=engine.clock.now() - 60); engine.tick()  # in the middle of a chat
         texts.append(engine.ctx.calls[-1][0]); start(engine); respond(engine, outcome='no_change', notify=False, summary=''); close(engine)
         engine.store.cas_wake(w.id, 'active', status='cancelled'); session(engine, busy_since=None, busy_epoch=None)
     assert "you at the owner's request" in texts[0] and "you at the owner's request" not in texts[1]
