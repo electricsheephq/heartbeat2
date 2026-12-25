@@ -77,6 +77,8 @@ class World:
         form, clock, trigger = self.choose()
         out = self.owner(lambda: self.engine.tool.handle({'action': 'update', 'id': wid, 'owner_asked': True, 'trigger': trigger}, session_id=self.sid))
         assert out.get('ok'), out
+        if out['receipt'].startswith('Paused'):  # After six runs in a row without a result; the owner is told, and here they want it on.
+            out = self.owner(lambda: self.engine.tool.handle({'action': 'resume', 'id': wid, 'owner_asked': True}, session_id=self.sid)); assert out.get('ok'), out
         self.say('now', wid, form, clock, '|', str(out.get('receipt'))[:160]); self.set(wid, form, clock, str(out.get('receipt')))
 
     def by_hand(self, wid):
