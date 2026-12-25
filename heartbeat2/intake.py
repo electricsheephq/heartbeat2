@@ -824,7 +824,7 @@ class Intake:
         # Only an admitted owner inbound vetoes crash-replay recognition.
         if key: self.inbounds.add(key); self.inbound_ids[key]=mid
         command=text.lstrip()  # as Hermes reads it
-        if key and not command.startswith('/'):
+        if key and not re.match(r'/[\w-]+(@\S+)?(\s|$)',command):  # "/etc/hosts ok?" is no command
             self.owner_wrote[key]=self.engine.clock.now()
             self._stopped_by_message(key)
         elif key and (STOP_COMMAND.match(command) or NEW_COMMAND.match(command)):

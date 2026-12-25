@@ -35,7 +35,7 @@ def got(engine, w):
 
 @pytest.mark.parametrize('first', ['message', 'end'])  # Hermes before 0.23 shows the message only after it ended the turn
 @pytest.mark.parametrize('reason', ['interrupted_by_user', 'interrupted_during_api_call'])
-@pytest.mark.parametrize('text', ['', 'look at this', '/status'])
+@pytest.mark.parametrize('text', ['', 'look at this', '/etc/hosts ok?', '/status'])
 def test_a_reminder_interrupted_before_its_first_answer_comes_again(engine, first, reason, text):
     w = running(engine)
     if first == 'end': end(engine, reason); engine.clock.advance(2)
