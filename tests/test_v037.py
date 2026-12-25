@@ -11,9 +11,10 @@ from test_v0113 import owner_turn
 
 SUMMARY = 'Prepared the release notes for the owner.'
 OWNER_HEADER = ("HeartBeat 2.0: while the owner's limits held your messages, your wake turns "
-                'finished these and wanted to tell the owner. In this reply, tell them what still matters, briefly:')
+                'finished these and wanted to tell the owner. In this reply, tell them what still matters, briefly. Each line says when the turn ran: a reminder from then may be out of date, so say when it was for:')
 WAKE_HEADER = ('Held for the owner (their limits held these earlier). '
-               'If you message them this turn, include what still matters:')
+               'If you message them this turn, include what still matters. '
+               'Each line says when the turn ran: a reminder from then may be out of date, so say when it was for:')
 
 
 def desk(e):

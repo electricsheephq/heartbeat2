@@ -33,7 +33,7 @@ def agreed_reports(store, session_key):
             if (w := store.get_wake(o.wake_id)) is not None and w.status != 'cancelled' and agreed_watcher(w)]
 
 
-def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_only=False) -> tuple[list[str], list[tuple[str, str]]]:
+def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_only=False, engine=None) -> tuple[list[str], list[tuple[str, str]]]:
     # Results of turns that read outside text go only to the owner and the fenced report-back turn (#137).
     # Under the unanswered mute a report-back passes on only the results of watchers the owner asked for (#108).
     pending = [o for o in (agreed_reports(store, session_key) if agreed_only else store.held_reports(session_key))
@@ -44,7 +44,10 @@ def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_on
         w = store.get_wake(o.wake_id)
         title = _plain(_clip(_oneline(w.title or w.note), 60))
         summary = _plain(_clip(_oneline(o.summary), 280 if one_shot(w) else 160))  # A one-time wake has no next turn to say the rest.
-        lines.append(f'- {title} ({o.wake_id}): {summary}')
+        # "Take your tablet" from Monday evening must not read like one from today.
+        ran = o.started_at or o.ended_at
+        when = f', {_time(engine, ran)}, {_age(engine.clock.now() - ran)} ago' if engine is not None else ''
+        lines.append(f'- {title} ({o.wake_id}{when}): {summary}')
     if len(pending) > limit:
         lines.append(f'- … {len(pending) - limit} more after these (they come back next time)')
     return lines, [(o.wake_id, o.dedupe_key) for o in shown]
