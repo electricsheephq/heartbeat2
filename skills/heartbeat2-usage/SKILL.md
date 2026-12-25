@@ -151,13 +151,13 @@ Do the work, then call:
 {"action":"respond","outcome":"no_change","notify":false,"summary":"CI still pending","scratch":"PR 123: last checked required build."}
 ```
 
-Outcomes: `progress` (you did something useful, even silently), `no_change` (nothing to do), `done` (finished for good. On a repeating wake it ends every later time: when only this time is settled, answer `progress` with `notify=false` and a one-line summary. A repeating reminder the owner set with `/pulse add` comes again anyway, because only they end it), `blocked`, `needs_attention`.
+Outcomes: `progress` (you did something useful, even silently), `no_change` (nothing to do), `done` (finished for good. On a repeating wake it ends every later time: when only this time is settled, answer `progress` with `notify=false` and a one-line summary. A repeating reminder the owner set with `/pulse add` or asked you for comes again anyway, because only they end it), `blocked`, `needs_attention`.
 - In messaging chats, notify=false → your final reply is not posted; the work still counts. Write no text alongside tool calls on a wake turn: Hermes can post that text even when you stay silent. Never type silence markers in messaging chats.
 - In Desktop and TUI chats everything you write shows in the window. When notify=false, still call pulse respond, then reply with exactly `[SILENT]` and nothing else. While messages are held, reply with exactly `[SILENT]` even when you respond with notify=true: HeartBeat keeps the summary, not your reply.
 - `notify=true` delivers one short, specific message. Do not guilt an absent owner or mention machinery, IDs or ledgers in that message.
 - Scratch is your notebook for this wake: it replaces the prior scratch. Scratch and next_check commit only when the turn completes successfully. `next_check` paces `self` and role wakes that aren't cron, and can only slow an `every` wake of your own down; on one the owner set or asked for it is ignored; probes ignore it and a cron wake follows its schedule. **On a one-time wake it means "not now, later":** with `notify=false` and an outcome other than `done`, the same wake comes back then (5 minutes to 24 hours, up to six times), and still counts as the owner's if they asked for it. Don't arm a new wake for that. That holds even if the turn is then cut off, though its scratch doesn't. Read the result: quiet hours can hold it much longer than you asked. If it says NOT put off, nothing is scheduled and the owner hasn't been told: respond again and say it, or end it. The last respond wins. `outcome`, `notify`, `summary`, `next_check` and `scratch` go only with `respond`; any other action refuses them.
 
-For an `every`, `self` or role wake (not cron), you may request the next check:
+For an `every`, `self` or role wake of your own (not cron), you may request the next check:
 
 ```json
 {"action":"respond","outcome":"progress","notify":false,"summary":"Drafted the 0.4 notes","next_check":"6h"}

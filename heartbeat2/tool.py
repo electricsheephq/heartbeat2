@@ -58,7 +58,7 @@ DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (no
                'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), '
                'tuck (text), withdraw (id), list (optional before), or import (path, split, optional state). '
                'During a wake turn, use respond to set '
-               'outcome and notify, optionally scratch/next_check; outcome=progress with notify=false and a summary is real work, never counted as idle. On a one-time wake, notify=false with next_check puts it off: the same wake comes back then. Bounds and clamps are reported. Never type silence markers. '
+               'outcome and notify, optionally scratch/next_check; outcome=progress with notify=false and a summary is real work, never counted as idle. On a one-time wake, notify=false with next_check puts it off: the same wake comes back then; on a repeating reminder of the owner next_check is ignored. Bounds and clamps are reported. Never type silence markers. '
                'Results include a `cache` line; pick intervals the line marks warm. '
                'Results include a receipt line; tell the owner what it says, not a promise of your own. '
                'If a result is proposed (armed=false and its receipt names a /pulse ok command), nothing is set yet: say so first and ask the owner to send that command; never call it set, done or scheduled. '
@@ -1112,8 +1112,9 @@ class Tool:
                 clamps['next_check']='next_check ignored: a cron wake follows its schedule; update the trigger to change it'
             elif w.kind == 'every' and only_owner_ends(w):
                 # A next check would skip runs the owner counts on, without their knowing (#473).
-                clamps['next_check']=('next_check ignored: the owner set how often this comes, and it stays. If they want to skip some, '
-                                      f'they can send /pulse pause {w.id} for 2d, or ask you in a message of their own')
+                clamps['next_check']=("next_check ignored: the owner set how often this comes, and next_check can't change it. For one more "
+                                      'reminder sooner, arm a one-time wake. To skip the next one of a daily reminder, the owner can send '
+                                      f'/pulse pause {w.id} for 1d, or ask you in their next message')
             else:
                 requested=parse_duration(args['next_check'])
                 bounded=max(requested,w.pacing_min_s or e.policy.interval_floor(w))

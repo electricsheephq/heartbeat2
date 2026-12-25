@@ -2529,7 +2529,7 @@ class Poller:
         from .wake_text import escape_text
         when=datetime.fromtimestamp(o.started_at or self.clock.now(),zone(self.policy.resolved_timezone()))
         self.notice_first(5,' cut off a repeating reminder of the owner (',w.session_key,f'{CUT_OFF.get(o.error,"An interruption")}{mark} on {when:%a %d %b %H:%M}: '
-                          f'"{escape_text(" ".join(w.note.split())[:120])}". Its message may not have been sent; the next run comes as planned. '
+                          f'"{escape_text(" ".join(w.note.split())[:120])}". Its message may not have been sent. '
                           'Check what is already done, and tell the owner.',' more repeating reminder(s) of the owner were cut off; pulse list shows them.')
 
     def name_unanswered(self,w,o):
