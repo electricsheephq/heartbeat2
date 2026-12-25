@@ -55,8 +55,10 @@ def test_the_confirmation_names_the_first_time_in_quiet_hours(e):
     assert '05:00 is in your quiet hours; it comes anyway.' in reply
 
 
-def test_a_run_by_hand_leaves_its_next_time_alone(e):
+@pytest.mark.parametrize('slowed', [False, True])  # after silent runs it came once a day; the answer to this run ends that
+def test_a_run_by_hand_leaves_its_next_time_alone(e, slowed):
     w, _ = add(e, 'every 8h at 21:00 Take the tablet'); turns(e, w, '16T06:00')
+    if slowed: e.store.cas_wake(w.id, 'active', noop_streak=4, eff_interval_s=86400)
     due = e.store.get_wake(w.id).next_due_at; assert due == at('16T13:00')
     e.clock.wall = at('16T10:00'); assert w.id in pulse(e, f'run {w.id}')
     assert sorted(set(hours(turns(e, w, '16T21:30')))) == [10, 13, 21]

@@ -255,8 +255,8 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
             if at and eff==w.eff_interval_s and (w.next_due_at or 0)>now:
                 due=w.next_due_at  # on the wake's schedule already, also a new one given while this turn ran or waited, or a run by hand
             else:
-                # Another interval (a next check, a backoff) counts from the day this turn was due, or was run by hand.
-                due=plan(now,scheduled if scheduled is not None else None if fire is not None else w.next_due_at)
+                # Another interval (a next check, a backoff) counts from the day this turn was due, or was run by hand; hours count on from its schedule.
+                due=plan(now,scheduled if scheduled is not None else None if days and fire is not None else w.next_due_at)
                 if days and fire is not None and scheduled is None and local_day(due,p.resolved_timezone())==local_day(now,p.resolved_timezone()):
                     due=plan(due,due)
             updates['next_due_at']=due
