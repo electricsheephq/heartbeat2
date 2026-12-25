@@ -32,3 +32,12 @@ def test_a_turn_the_crash_did_cut_off_is_still_settled(engine):
     engine.store.connection.execute("UPDATE occurrences SET pid=1, epoch='1:0:dead.x'"); engine.store.connection.commit()
     new = restarted(engine); new.tick()
     assert (new.store.list_occurrences(w.id)[-1].state, new.store.list_occurrences(w.id)[-1].error) == ('interrupted', 'restart')
+
+
+def test_an_invalid_flight_does_not_keep_the_turn(engine):
+    session(engine, busy_since=None, busy_epoch=None)
+    w = arm(engine); engine.tick(); start(engine)
+    engine.store.connection.execute("UPDATE occurrences SET pid=1, epoch='1:0:dead.x'"); engine.store.connection.commit()
+    for flight in engine.intake.flights.values(): flight.invalid = True  # a resume note replayed the prompt
+    engine.process_start = True; engine.reconcile()
+    assert (engine.store.list_occurrences(w.id)[-1].state, engine.store.list_occurrences(w.id)[-1].error) == ('interrupted', 'restart')
