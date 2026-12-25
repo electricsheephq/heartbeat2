@@ -87,7 +87,7 @@ def first_cron(engine,wake,minimum):
     for o in engine.store.list_occurrences(wake.id):
         if o.state=='skipped' or not o.dedupe_key.startswith('t:'): continue
         try: last=max(last or 0,float(o.dedupe_key[2:]))
-        except ValueError: continue
+        except ValueError: last=now  # an unknown time counts as just now
     return next_cron(expr,now=now if last is None else max(now,last+minimum-.000001),timezone=tz)
 
 
