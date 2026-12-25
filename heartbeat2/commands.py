@@ -12,7 +12,7 @@ from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
+from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, only_owner_ends, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
 from .schedule import parse_at, parse_duration, previous_clock, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
@@ -20,7 +20,7 @@ DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r'
 LIST_RECENT_FINISHED = 10
 FINISHED_STATUSES = FINISHED_WAKE_STATUSES
 QUIET_ALL_DAY = float('inf')
-NAMED_LATE_S = 3600  # a repeating reminder this late is no longer at the time its owner named
+NAMED_LATE_S = 3600  # a reminder this late is no longer at the time its owner named
 AWAITING_OWNER_TEXT = 'waiting for your next message in this chat'
 HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h <note> | '
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
@@ -104,11 +104,11 @@ def named_times(engine, w, due):
 def at_named_time(engine, w, due, now):
     """Whether this is a reminder of the owner's that comes now, at a time they named: quiet hours don't hold it. A repeating one
     would never come otherwise (#475). One that comes more often than every four hours still pauses at night, and
-    one that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
+    any that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
     if w.kind == 'at':
         # "Thursday at 6": they knew it was in the night. A second try or a put-off in the same quiet hours comes too (#487).
         named, hours_end = named_once(engine, w, due), lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
-        return named is not None and hours_end(named) is not None and hours_end(named) == hours_end(due) == hours_end(now)
+        return named is not None and now - due <= NAMED_LATE_S and hours_end(named) is not None and hours_end(named) == hours_end(due) == hours_end(now)
     if w.kind not in RECURRING_KINDS or not is_owner(w) or now - due > NAMED_LATE_S: return False
     if not named_times(engine, w, due): return False
     if w.kind == 'every': return w.base_interval_s >= governor.NAG_S
@@ -129,8 +129,14 @@ def comes_in_quiet_hours(engine, w, due):
 
 def night_reminders(engine, key):
     """The end of the answer to `/pulse quiet 22:00-08:00`: the owner's reminders that these hours don't hold."""
+    chat = engine.store.get_session(key)
+    if chat is None or not chat.enabled: return ''
+    def at_night(w):
+        due = w.next_due_at  # Asked for in these quiet hours, or urgent: neither needs a named time.
+        if quiet_until(engine, key, now=due, timed=False) is not None and wake_quiet_until(engine, w, due, now=due) is None: return due
+        return comes_in_quiet_hours(engine, w, due)
     came = sorted(((t, w) for w in engine.store.list_wakes(key) if w.status == 'active' and w.kind in TIME_KINDS and w.next_due_at is not None
-                  and (t := comes_in_quiet_hours(engine, w, w.next_due_at)) is not None), key=lambda x: x[0])
+                   and (owner_class(w) or only_owner_ends(w)) and (t := at_night(w)) is not None), key=lambda x: x[0])
     if not came: return ''
     when = lambda t, w: f'{datetime.fromtimestamp(t, engine.policy.resolved_timezone()):{"%a %d %b %H:%M" if w.kind == "at" else "%H:%M"}}'
     names = ', '.join(f'"{_clip(_oneline(w.title or w.note), 40)}" ({when(t, w)})' for t, w in came[:3])

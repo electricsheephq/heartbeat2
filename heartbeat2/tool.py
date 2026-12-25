@@ -52,7 +52,7 @@ RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
 DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake, or a running wake a session switch or /new orphaned while this conversation stayed live (id=orphaned for all; the owner resumes the rest); '
-               'cancel to end it; off to stop checks for this chat. A JSON command or supported event watcher can set handoff_to '
+               'cancel to end it; off to stop checks for this chat. For a one-time reminder give trigger.at the clock time the owner named, or their span ("in 26h"); if they named neither, pick a time outside quiet hours. A JSON command or supported event watcher can set handoff_to '
                'to feed a same-chat role without a turn of its own. Use span with optional minutes and turns during own time '
                'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
                'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), '

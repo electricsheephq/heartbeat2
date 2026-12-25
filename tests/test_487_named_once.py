@@ -46,7 +46,13 @@ def test_in_the_day_nothing_is_said(e):
 def test_quiet_for_still_holds_it(e):
     w, _ = ask(e, '2026-10-14T23:00'); e.clock.wall = at('14T21:30')
     assert 'Still coming' not in pulse(e, 'quiet for 3h')
-    assert not runs(e, w, '14T23:00') and runs(e, w, '15T00:31')
+    assert not runs(e, w, '14T23:00') and not runs(e, w, '15T00:31') and runs(e, w, '15T08:00')  # An hour and a half late: not in the night any more.
+
+
+@pytest.mark.parametrize('when, comes', [('15T06:55', True), ('15T07:05', False)])
+def test_one_that_is_over_an_hour_late_waits(e, when, comes):
+    w, _ = ask(e, '2026-10-15T06:00'); assert runs(e, w, when) is comes
+    assert comes or runs(e, w, '15T08:00')
 
 
 def test_a_put_off_in_the_same_night_comes_and_one_into_the_next_waits(e):
@@ -73,6 +79,15 @@ def test_new_quiet_hours_name_what_still_comes(e):
     assert pulse(e, 'quiet 22:00-08:00').endswith(' and 1 more (/pulse list).')
     assert pulse(e, 'quiet off') == 'Quiet for this chat: off.'
     assert pulse(e, 'quiet default') == 'Quiet hours follow your settings again: none'
+
+
+def test_one_asked_for_in_these_quiet_hours_and_an_urgent_one_are_named(e):
+    e.clock.wall = at('14T23:00'); ask(e, 'in 2h', note='Oven')
+    assert pulse(e, 'quiet 22:00-08:00') == 'Quiet for this chat: 22:00-08:00. Still coming then: "Oven" (Thu 15 Oct 01:00).'
+    e.policy = e.policy.__class__.from_settings(dict(quiet_hours='22:00-08:00', quiet_hours_urgent=True, timezone='UTC', wake_spacing_minutes=0), clock=e.clock)
+    w, _ = ask(e, 'in 30h', note='Server'); e.store.connection.execute('UPDATE wakes SET urgent=1 WHERE id=?', (w.id,))
+    assert '"Server" (Fri 16 Oct 05:00)' in pulse(e, 'quiet 22:00-08:00')
+    pulse(e, 'off'); assert pulse(e, 'quiet 22:00-08:00') == 'Quiet for this chat: 22:00-08:00.'
 
 
 def test_the_settings_quiet_hours_name_them_too(e):
