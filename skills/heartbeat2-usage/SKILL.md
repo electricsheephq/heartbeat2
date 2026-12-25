@@ -84,7 +84,7 @@ When the owner asks for a one-time reminder in their current message, set `owner
 
 When a create is refused, tell the owner why and what can be done. Never arm a stand-in or relay wake that re-arms later to get around a limit, and do not claim a refused reminder is set. If you need standing work, make it a role.
 
-For a one-time reminder use `kind: at`. `at` accepts `HH:MM`, `tomorrow HH:MM`, `in 10 minutes`, or an ISO date-time. Pass a clock time the owner named as that time and a span ("in 26 hours") as that span; if they named neither ("early tomorrow"), pick a time outside quiet hours, because a named one comes in them.
+For a one-time reminder use `kind: at`. `at` accepts `HH:MM`, `tomorrow HH:MM`, `in 10 minutes`, or an ISO date-time. Pass a clock time the owner named, or one that follows from their words ("an hour before my 6:30 train"), as that time, and a span ("in 26 hours", "in a bit") as a span. Only if they leave the time to you ("early tomorrow"), pick one outside quiet hours: any clock time you pass for them comes in quiet hours too. For "later tonight", asked during quiet hours, choose a time tonight.
 
 ## Examples
 

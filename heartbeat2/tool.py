@@ -52,7 +52,7 @@ RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
 DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake, or a running wake a session switch or /new orphaned while this conversation stayed live (id=orphaned for all; the owner resumes the rest); '
-               'cancel to end it; off to stop checks for this chat. For a one-time reminder give trigger.at the clock time the owner named, or their span ("in 26h"); if they named neither, pick a time outside quiet hours. A JSON command or supported event watcher can set handoff_to '
+               'cancel to end it; off to stop checks for this chat. For a one-time reminder give trigger.at the clock time the owner named or that follows from their words (an hour before a 6:30 train), or their span ("in 26h"); only if they leave the time to you ("early tomorrow"), pick one outside quiet hours. A JSON command or supported event watcher can set handoff_to '
                'to feed a same-chat role without a turn of its own. Use span with optional minutes and turns during own time '
                'or an owner turn to open a bounded series of own-time turns. In an owner-marked private chat during own time, '
                'use bridge with op=set (title, stopped_at, optional pointer), shelve, switch or done (id), '
@@ -594,7 +594,8 @@ class Tool:
                         # Lifetime fields revoke only when the agent set them, never via a policy re-clamp.
                         edited += [f for f,present in (('expires_at','expires' in until),('max_fires','max_fires' in until),
                                                         ('cancel_on_reply','owner_replies' in until),('babysit','babysit' in args)) if present]
-                        changed = {k for k in edited if getattr(candidate,k) != getattr(w,k)}
+                        same = lambda k,a,b: ({**a,'named_at':0} == {**b,'named_at':0} if k == 'trigger_json' else a == b)  # Added to an older one: no change.
+                        changed = {k for k in edited if not same(k,getattr(candidate,k),getattr(w,k))}
                         if action == 'update':
                             watch_conversion = (w.status_reason == 'watch_requested'
                                 and candidate.kind in PROBE_KINDS | EVENT_KINDS and changed <= set(timing)
@@ -811,7 +812,7 @@ class Tool:
                 skip=w.kind in RECURRING_KINDS  # Poller.gate drops a recurring tick in quiet hours before spacing
                 release=wake_quiet_until(e,w,due,now=due) if skip and not holds_messages(w) else None
                 if release and release!=QUIET_ALL_DAY and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
-                elif (named:=comes_in_quiet_hours(e,w,due)) is not None:
+                elif (named:=comes_in_quiet_hours(e,w,due)) is not None and wake_quiet_until(e,w,e.due_at(w),now=due) is None:
                     parts.append(f'{datetime.fromtimestamp(named,e.policy.resolved_timezone()):%H:%M} is in your quiet hours; it comes anyway.')
                 if p.wake_spacing_minutes>0 and (last:=e.last_turn(s,goes_first(w))) is not None and not (release and skip and due==release):
                     spacing=last+p.wake_spacing_minutes*60

@@ -1,5 +1,6 @@
 """A one-time reminder the owner asked for at a clock time they named comes at that time, also in quiet hours (#487). Quiet hours here: 22:00-08:00 UTC."""
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -49,6 +50,14 @@ def test_quiet_for_still_holds_it(e):
     w, _ = ask(e, '2026-10-14T23:00'); e.clock.wall = at('14T21:30')
     assert 'Still coming' not in pulse(e, 'quiet for 3h')
     assert not runs(e, w, '14T23:00') and not runs(e, w, '15T00:31') and runs(e, w, '15T08:00')  # An hour and a half late: not in the night any more.
+
+
+@pytest.mark.parametrize('when, until', [('2026-10-14T23:00', '08:00'), ('2026-10-14T23:45', '00:30')])
+def test_the_receipt_during_quiet_for_says_when_it_really_comes(e, when, until):
+    e.clock.wall = at('14T21:30'); pulse(e, 'quiet for 3h'); w, receipt = ask(e, when)
+    assert f'Quiet hours hold it until Thu 15 Oct {until}' in receipt, receipt
+    if until == '08:00': assert not runs(e, w, '15T00:31')
+    assert runs(e, w, '15T' + until)
 
 
 @pytest.mark.parametrize('when, comes', [('15T06:55', True), ('15T07:05', False)])
@@ -130,3 +139,16 @@ def test_a_moved_one_and_one_read_back_from_the_list(e):
     assert '06:00 is in your quiet hours; it comes anyway.' in out['receipt'], out
     owner_turn(e, 'span'); e.tool.handle({'action': 'update', 'id': w.id, 'owner_asked': True, 'trigger': {'kind': 'at', 'at': 'in 18h'}}, session_id='sid'); finish(e)
     assert 'named_at' not in e.store.get_wake(w.id).trigger_json and not runs(e, w, '15T06:01')
+
+
+def test_an_older_one_whose_title_alone_changes_stays_the_owners(e):
+    w, _ = ask(e, '2026-10-15T06:00'); old = {'kind': 'at', 'at': '2026-10-15T06:00'}
+    e.store.connection.execute('UPDATE wakes SET trigger_json=? WHERE id=?', (json.dumps(old), w.id)); owner_turn(e, 'title')
+    assert e.tool.handle({'action': 'update', 'id': w.id, 'title': 'Airport', 'trigger': old}, session_id='sid')['ok']; finish(e)
+    assert e.store.get_wake(w.id).owner_requested
+
+
+def test_a_receipt_given_over_an_hour_late_says_only_that_it_waits(e):
+    w, _ = ask(e, '2026-10-15T06:00'); e.clock.wall = at('15T07:10')
+    receipt = e.tool.receipt(e.store.get_wake(w.id), e.store.get_session(KEY))
+    assert 'comes anyway' not in receipt and 'Quiet hours hold it until Thu 15 Oct 08:00' in receipt

@@ -146,7 +146,9 @@ def wake_quiet_until(engine, w, due, *, now=None):
     release = quiet_until(engine, w.session_key, urgent=w.urgent, now=now)
     if release is None or not (asked_in_quiet_hours(engine, w, due, now) or at_named_time(engine, w, due, now)): return release
     until = json.loads(engine.store.get_meta('quiet:'+w.session_key) or '{}').get('until', 0)
-    return until if until > now else None
+    if until <= now: return None
+    # A one-time reminder that is over an hour late when the hold ends waits for the quiet hours after it as well.
+    return until if w.kind != 'at' or asked_in_quiet_hours(engine, w, due, until) or at_named_time(engine, w, due, until) else release
 
 
 def quiet_window(store, policy, key, now):
