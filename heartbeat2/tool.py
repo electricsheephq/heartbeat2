@@ -994,6 +994,9 @@ class Tool:
                     updates.update(base_interval_s=duration,eff_interval_s=duration)
             elif kind=='every' and w.base_interval_s is None:
                 raise ValueError('every requires a duration')
+        elif kind=='cron' and (w.kind,w.trigger_json.get('cron'))!=(kind,trigger.get('cron')):
+            # Other clock times start afresh: the interval of an old `every 7d` would let a daily cron come once a week.
+            updates.update(base_interval_s=None,eff_interval_s=None)
         pacing=args.get('pacing',{})
         for key,attr in (('min','pacing_min_s'),('max','pacing_max_s')):
             if key in pacing:

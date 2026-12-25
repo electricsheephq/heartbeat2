@@ -97,7 +97,7 @@ def test_too_many_without_a_reply_still_pause_it(engine, before, after):
 
 
 @pytest.mark.parametrize('when', ['in its turn', 'while it waits'])
-@pytest.mark.parametrize('every', ['7d', '2d'])
+@pytest.mark.parametrize('every', ['7d', '2d', '8h'])  # 8h: begins at 21:00, not at 13:00
 def test_a_new_schedule_given_before_a_late_turn_ends_stands(engine, when, every):
     wake = arm(engine, '7d', '23:30')
     go(engine, wake.next_due_at + 9 * 3600)  # the next morning

@@ -252,8 +252,8 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
             days=bool(at) and eff%86400==0
             plan=lambda now,since:next_every(now,eff,anchor=at,timezone=p.resolved_timezone(),
                 jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),since=since,**engine.timing(w))
-            if days and eff==w.eff_interval_s and (w.next_due_at or 0)>now:
-                due=w.next_due_at  # on the wake's schedule already, also a new one given while this turn ran or waited
+            if at and eff==w.eff_interval_s and (w.next_due_at or 0)>now:
+                due=w.next_due_at  # on the wake's schedule already, also a new one given while this turn ran or waited, or a run by hand
             else:
                 # Another interval (a next check, a backoff) counts from the day this turn was due, or was run by hand.
                 due=plan(now,scheduled if scheduled is not None else None if fire is not None else w.next_due_at)
