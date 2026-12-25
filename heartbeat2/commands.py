@@ -13,7 +13,7 @@ from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, 
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
-from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
+from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, zone, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
@@ -403,7 +403,13 @@ def _ledger(engine, key, days):
     return '\n'.join(lines)
 
 
+DAYS = ('mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun')
+DAY = r'(?:mon(?:day)?|tue(?:s(?:day)?)?|wed(?:nesday)?|thu(?:rs?(?:day)?)?|fri(?:day)?|sat(?:urday)?|sun(?:day)?)s?'
+EVERY_DAY = re.compile(r'every (?P<other>(?:second|other|2nd)\s+)?(?P<days>day|weekday|'+DAY+r'(?:\s*(?:,\s*and|,|and|&)\s*'+DAY+r')*)\s+(?P<note>.+)', re.I|re.DOTALL)
+
+
 def _add(engine, session, text, *, role=False):
+    start = None  # the weekday the first one falls on (#486)
     clock = re.fullmatch(r'(\d{1,2}):(\d{2})(?:\s*([ap])\.?m\b\.?)?\s+(.+)', text, re.I|re.DOTALL)
     match = re.fullmatch(r'in (?P<duration>'+DURATIONS+r')\s+(?P<note>.+)', text, re.I|re.DOTALL)
     if role and text.startswith('self '):
@@ -418,9 +424,10 @@ def _add(engine, session, text, *, role=False):
     elif match:
         trigger, note = {'kind':'at','at':'in '+match['duration']}, match['note']
     else:
-        match = re.fullmatch(r'every (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
+        named = EVERY_DAY.fullmatch(text)
+        match = named or re.fullmatch(r'every (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
         if match:
-            trigger, note = {'kind':'every','every':match['duration']}, match['note']
+            trigger, note = {'kind':'every','every':'1d' if named else match['duration']}, match['note']
             if re.match(r'at\s+\d',note):
                 anchor=re.fullmatch(r'at\s+(\d{1,2})(?::(\d{2}))?(?:\s*(am|pm)\b)?\s+(.+)',note,re.I|re.DOTALL)
                 if not anchor or anchor[2] is None and anchor[3] is None:
@@ -431,12 +438,21 @@ def _add(engine, session, text, *, role=False):
                 if anchor[3]: hour=hour%12+(12 if anchor[3].lower()=='pm' else 0)
                 trigger['at']=f'{hour:02d}:{minute:02d}'
                 note=anchor[4]
+            if named:
+                if 'at' not in trigger: raise ValueError(f'add a time: every {_oneline(named["days"])} at 18:00 <note>')
+                days = sorted({DAYS.index(x[:3].lower()) for x in re.findall(DAY,named['days'],re.I)}) if named['days'].lower() not in {'day','weekday'} else []
+                if named['other'] and named['days'].lower() == 'day': trigger['every'] = '2d'
+                elif named['other'] and len(days) != 1: raise ValueError('every second takes one weekday: every second Friday at 18:00 <note>')
+                if len(days) == 1: start, trigger['every'] = days[0], '14d' if named['other'] else '7d'
+                elif days or named['days'].lower() == 'weekday':
+                    on = ','.join(str((d+1)%7) for d in days) if days else '1-5'
+                    trigger = {'kind':'cron','cron':f'{minute} {hour} * * {on}'}
         else:
             match = re.fullmatch(r'when silent (?P<duration>'+DURATIONS+r'|\S+)\s+(?P<note>.+)', text, re.I|re.DOTALL)
-            if not match: raise ValueError('use add in 2h <note>, add 16:30 <note>, every 1d at 09:00 <note>, or when silent 24h <note>')
+            if not match: raise ValueError('use add in 2h <note>, add 16:30 <note>, every 1d at 09:00 <note>, every Monday at 18:00 <note>, or when silent 24h <note>')
             parse_duration(match['duration'])
             trigger, note = {'kind':'owner_silent','after':match['duration']}, match['note']
-    if role and trigger['kind'] not in {'every','self'}:
+    if role and trigger['kind'] not in {'every','cron','self'}:
         raise ValueError('role_needs_recurring')
     with engine.store.atomic():
         session=engine.store.get_session(session.session_key)
@@ -446,6 +462,11 @@ def _add(engine, session, text, *, role=False):
             armed_session_id=session.current_session_id, title=_clip(note,80))
         _activation(engine,session,wake)
         result = engine.tool.prepare(wake, {'trigger':trigger})
+        if start is not None:
+            tz = engine.policy.resolved_timezone()
+            due = next_every(engine.clock.now(),86400,anchor=trigger['at'],timezone=tz)  # The next such time of day, then on to the weekday.
+            while datetime.fromtimestamp(due,zone(tz)).weekday() != start: due = next_every(due,86400,anchor=trigger['at'],timezone=tz,since=due)
+            result = replace(result,wake=engine.tool.feasible(replace(result.wake,next_due_at=due)))
         created = engine.store.create_wake(result.wake)
     return _item(engine, created)+_clamps(result.clamped)+'\n'+engine.tool.cache_result(created)+'\n'+engine.tool.receipt(created,session)
 
