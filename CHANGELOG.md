@@ -18,6 +18,7 @@
   - If the reminder is more than an hour late, because HeartBeat was down or the chat was busy, quiet hours still skip that run.
   - A message at night counts toward the day's message limit like any other.
   - Recurring reminders that the agent set, also at your request, still hold their messages in quiet hours.
+- **`/pulse quiet for 3h` keeps this chat's own quiet hours.** It deleted them without a word: after `/pulse quiet 08:00-15:00` or `/pulse quiet off`, the hours from your settings (22:00 to 08:00 by default) applied again from then on. Now your own hours, or none, apply again when the time is over, and the reply says until when it is quiet. If you used it before, check with `/pulse status`.
 - **A reminder that used up its turn's model calls counts as delivered.** If the agent had already answered, Hermes still sent the reply, but HeartBeat recorded the wake as failed.
 - **A repeating reminder keeps its days and times when you don't reply.** HeartBeat planned the next time again six hours after a message you hadn't answered. An evening reminder every two days or every week then came every day until it was paused, and `every 1d` without a time slid six hours later each time. The next time now stands (without a time of day it still varies a little).
   - Whole days count from the day the reminder was due. A turn that comes or ends after midnight, a pause, `/pulse keep` or `/pulse resume` no longer moves it to another day.
