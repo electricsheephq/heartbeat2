@@ -811,7 +811,7 @@ class Tool:
                 skip=w.kind in RECURRING_KINDS  # Poller.gate drops a recurring tick in quiet hours before spacing
                 release=wake_quiet_until(e,w,due,now=due) if skip and not holds_messages(w) else None
                 if release and release!=QUIET_ALL_DAY and release>due: parts.append(f'Quiet hours skip its ticks until {local(release)}.'); due=release
-                elif skip and (named:=comes_in_quiet_hours(e,w,due)) is not None:
+                elif (named:=comes_in_quiet_hours(e,w,due)) is not None:
                     parts.append(f'{datetime.fromtimestamp(named,e.policy.resolved_timezone()):%H:%M} is in your quiet hours; it comes anyway.')
                 if p.wake_spacing_minutes>0 and (last:=e.last_turn(s,goes_first(w))) is not None and not (release and skip and due==release):
                     spacing=last+p.wake_spacing_minutes*60

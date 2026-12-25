@@ -80,6 +80,15 @@ def parse_at(value: str, *, now: float, timezone: str | tzinfo) -> float:
         raise ValueError(f"invalid time '{str(value)[:60]}': use HH:MM, tomorrow HH:MM, in 10m, or an ISO date-time") from None
 
 
+def previous_clock(at: float, text: str, timezone: str | tzinfo) -> float:
+    """The last time the clock showed this HH:MM, at `at` or before."""
+    tz = zone(timezone)
+    hour, minute = _hm(text.zfill(5))
+    date = datetime.fromtimestamp(at, tz).date()
+    named = _local_instant(datetime(date.year, date.month, date.day, hour, minute), tz)
+    return named if named <= at else _local_instant(datetime(date.year, date.month, date.day, hour, minute) - timedelta(days=1), tz)
+
+
 def _parse_at(value: str, *, now: float, timezone: str | tzinfo) -> float:
     tz = zone(timezone)
     text = value.strip()

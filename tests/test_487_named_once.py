@@ -1,0 +1,85 @@
+"""A one-time reminder the owner asked for at a clock time they named comes at that time, also in quiet hours (#487). Quiet hours here: 22:00-08:00 UTC."""
+import pytest
+
+from heartbeat2.schedule import previous_clock
+from test_475_named_time import add, at, e, pulse  # noqa: F401
+from test_418_quiet_asked import runs
+from test_408_later import respond, close
+from test_engine import KEY, engine, start  # noqa: F401
+from test_v0113 import create, finish, owner_turn
+
+
+def ask(e, when, **args):
+    owner_turn(e, 'ask'); w, result = create(e, trigger={'kind': 'at', 'at': when}, **args); finish(e)
+    return w, result['receipt']
+
+
+@pytest.mark.parametrize('when, due', [('2026-10-15T06:00', '15T06:00'), ('2026-10-15T06:00:00+00:00', '15T06:00'), ('tomorrow 06:00', '15T06:00'),
+                                       ('23:00', '14T23:00'), ('2026-10-17T22:00', '17T22:00'), ('2026-10-15T00:00', '15T00:00')])
+def test_a_named_time_comes_in_the_night_and_the_receipt_says_so(e, when, due):
+    w, receipt = ask(e, when)
+    assert w.next_due_at == at(due) and f'{due[3:]} is in your quiet hours; it comes anyway.' in receipt and 'Quiet hours hold' not in receipt
+    assert runs(e, w, due)
+
+
+@pytest.mark.parametrize('when, due', [('in 18h', '15T06:00'), ('+18h', '15T06:00'), ('2026-10-15', '15T00:00'), ('2026-10-15T06:00:20', '15T06:00')])
+def test_a_span_or_a_bare_date_waits(e, when, due):
+    w, receipt = ask(e, when)
+    assert 'comes anyway' not in receipt and 'Quiet hours hold it until' in receipt
+    assert not runs(e, w, due[:-1] + '1') and runs(e, w, '15T08:00')
+
+
+def test_the_agents_own_one_waits(e):
+    w, receipt = ask(e, '2026-10-15T06:00', owner_asked=False)
+    assert 'comes anyway' not in receipt and not runs(e, w, '15T06:00')
+
+
+def test_pulse_add_with_a_time_counts_too(e):
+    w, receipt = add(e, '23:00 Put the bin out')
+    assert '23:00 is in your quiet hours; it comes anyway.' in receipt and runs(e, w, '14T23:00')
+
+
+def test_in_the_day_nothing_is_said(e):
+    assert 'quiet hours' not in ask(e, '2026-10-15T15:00')[1].lower()
+
+
+def test_quiet_for_still_holds_it(e):
+    w, _ = ask(e, '2026-10-14T23:00'); e.clock.wall = at('14T21:30')
+    assert 'Still coming' not in pulse(e, 'quiet for 3h')
+    assert not runs(e, w, '14T23:00') and runs(e, w, '15T00:31')
+
+
+def test_a_put_off_in_the_same_night_comes_and_one_into_the_next_waits(e):
+    w, _ = ask(e, '2026-10-15T06:00'); assert runs(e, w, '15T06:00'); start(e)
+    respond(e, outcome='progress', notify=False, summary='Not yet.', next_check='20m'); close(e)
+    assert e.store.get_wake(w.id).next_due_at < at('15T06:30') and runs(e, w, '15T06:30'); start(e)
+    respond(e, outcome='progress', notify=False, summary='Not yet.', next_check='17h'); close(e)
+    assert not runs(e, w, '15T23:40') and runs(e, w, '16T08:00')
+
+
+def test_one_the_agent_moves_by_itself_is_no_longer_named_by_the_owner(e):
+    w, _ = ask(e, '2026-10-15T15:00'); e.store.connection.execute('UPDATE wakes SET owner_requested=0 WHERE id=?', (w.id,))
+    e.store.cas_wake(w.id, 'active', next_due_at=at('15T06:00'), trigger_json={'kind': 'at', 'at': '2026-10-15T06:00'})
+    assert not runs(e, w, '15T06:00')
+
+
+def test_new_quiet_hours_name_what_still_comes(e):
+    e.policy = e.policy.__class__.from_settings(dict(quiet_hours='', timezone='UTC', wake_spacing_minutes=0), clock=e.clock)
+    ask(e, '2026-10-15T06:00', note='Leave for the airport'); add(e, 'every 1d at 07:00 Take the tablet'); add(e, 'every 1d at 12:30 Lunch')
+    ask(e, 'in 18h', note='Look at the oven')
+    told = pulse(e, 'quiet 22:00-08:00')
+    assert told == 'Quiet for this chat: 22:00-08:00. Still coming then: "Leave for the airport" (Thu 15 Oct 06:00), "Take the tablet" (07:00).'
+    add(e, 'every 1d at 07:00 Water'); add(e, 'every 1d at 06:30 Stretch')
+    assert pulse(e, 'quiet 22:00-08:00').endswith(' and 1 more (/pulse list).')
+    assert pulse(e, 'quiet off') == 'Quiet for this chat: off.'
+    assert pulse(e, 'quiet default') == 'Quiet hours follow your settings again: none'
+
+
+def test_the_settings_quiet_hours_name_them_too(e):
+    ask(e, '2026-10-15T06:00', note='Leave for the airport')
+    assert pulse(e, 'quiet default') == 'Quiet hours follow your settings again: 22:00-08:00. Still coming then: "Leave for the airport" (Thu 15 Oct 06:00).'
+
+
+def test_the_last_time_the_clock_showed_it():
+    assert previous_clock(at('15T06:00'), '6:00', 'UTC') == at('15T06:00')
+    assert previous_clock(at('15T05:59'), '06:00', 'UTC') == at('14T06:00')
