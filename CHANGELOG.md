@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **A fault in own time no longer stops your reminders.** Two app chats that Hermes treated as one conversation can become separate again. If own time was on in both, every scheduler round then ended early, and no reminder in the profile came. We know of no real case. Such a chat now gets its own schedule, and a fault in own time, spans, postcards or keep-warm is logged and leaves reminders alone. (#429)
+- **A fault in own time no longer stops your reminders.** Two app chats that Hermes treated as one conversation can become separate again. If own time had been on in both and you turned it on again in the one that split off, every scheduler round ended early, and no reminder in the profile came. We know of no real case. Such a chat now gets its own schedule, and a fault in own time, spans, postcards or keep-warm is logged and leaves reminders alone. (#429)
 - **The agent's own one-time wake is postponed by a limit, not dropped.** A follow-up the agent promised by itself used to end as failed, and nobody was told, when a limit held it. Now:
   - While you haven't answered its last messages, or at the daily message limit, it does its work silently, and you hear the result after your next message.
   - At the daily turn or spend limit it waits for the next day. In a chat asleep after `sleep_after_days` it waits for your next message.

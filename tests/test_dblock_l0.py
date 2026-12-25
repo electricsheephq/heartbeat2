@@ -213,7 +213,7 @@ def test_tick_transactions_have_distinct_labels(engine, write_clock, caplog, mon
         engine.tick()
 
     labels = slow_writes(caplog)
-    assert [names[-1] for names, _, _ in labels] == ['Poller.tick.<locals>.postcards', 'Poller.tick', 'Poller.step']
+    assert [names[-1] for names, _, _ in labels] == ['Poller.tick', 'Poller.tick.<locals>.postcards', 'Poller.step']
     assert labels[0][1][-1] < labels[1][1][-1]
     assert labels[2][0] == ['Poller.times', 'Poller.step_wakes', 'Poller.step']  # A slow housekeeping step names its round.
 

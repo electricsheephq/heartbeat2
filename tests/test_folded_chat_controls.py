@@ -124,9 +124,15 @@ def test_a_chat_that_is_its_own_again_gets_its_own_schedule(hosts, lineage, monk
     assert 'on in this chat' in pulse(engine, 'owntime on'); engine.own_time()
     assert [w.id for w in store.list_wakes(K1, status='active')] == [own.id]
 
-    lineage.child(K0, K1); engine._chat_keys.clear(); engine.reconcile()  # The link is back: one schedule again.
+    hours = engine.policy.own_time_hours  # The setting off and on again brings back each chat's own schedule, not the one left behind.
+    active = [w.id for w in store.list_wakes(K0, status='active')] or ([child.id] if 'paused' in before else [])
+    for value in (0, hours): engine.policy = replace(engine.policy, own_time_hours=value); engine.own_time(); engine.own_time()
+    assert [w.id for w in store.list_wakes(K0, status='active')] == active and [w.id for w in store.list_wakes(K1, status='active')] == [own.id]
+
+    lineage.child(K0, K1); engine._chat_keys.clear(); engine._missing_chat_keys.clear()
+    engine.process_start = True; engine.reconcile()  # The link is back, and a restart folds them: one schedule again.
     for _ in range(3): engine.own_time()
-    assert not store.list_wakes(K1) and sum(w.status in {'active', 'paused'} for w in store.list_wakes(K0)) == 1
+    assert not store.list_wakes(K1) and sum(w.status in {'active', 'paused'} for w in store.list_wakes(K0)) == (after == 'on')
 
 
 def test_a_messaging_chat_whose_id_is_taken_gets_one_schedule_not_one_a_tick(engine):
@@ -137,3 +143,6 @@ def test_a_messaging_chat_whose_id_is_taken_gets_one_schedule_not_one_a_tick(eng
     engine.store.connection.execute("UPDATE wakes SET session_key='agent:telegram:dm:other' WHERE id=?", (first.id,))
     for _ in range(4): engine.own_time()
     own, = engine.store.list_wakes(KEY); assert own.id != first.id and own.version == 0
+    assert engine.store.cas_wake(own.id, 'active', status='cancelled', status_reason='command')  # Stopped by the owner, it stays stopped.
+    for _ in range(4): engine.own_time()
+    assert [(w.id, w.status) for w in engine.store.list_wakes(KEY)] == [(own.id, 'cancelled')]
