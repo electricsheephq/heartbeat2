@@ -26,7 +26,8 @@ def is_owner(wake):
 def asked_in_chat(wake):
     """A recurring reminder the agent set because the owner asked for it in their own message (#467).
 
-    It lasts and speaks like one set with /pulse add. What it costs still counts as the agent's, so it is not owner_class.
+    It lasts like one set with /pulse add, and no reply is not a no. What it costs still counts as the agent's, so it is not
+    owner_class. In quiet hours and at the daily message limit it works silently and its message waits, as before.
     With `self` the agent chooses the times, so that stays its own."""
     return (bool(wake.owner_requested) and wake.creator == 'agent' and wake.kind in {'every', 'cron'} and wake.parent_wake_id is None
             and not wake.babysit and not wake.role and not wake.trigger_json.get('builtin'))
@@ -82,7 +83,7 @@ def is_watcher(wake):
 
 
 def holds_messages(wake):
-    return not is_owner(wake) and not owner_recurring(wake) and (wake.kind in RECURRING_KINDS or is_watcher(wake))
+    return not is_owner(wake) and (wake.kind in RECURRING_KINDS or is_watcher(wake))
 
 
 def one_shot(wake):

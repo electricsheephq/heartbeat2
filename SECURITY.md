@@ -187,9 +187,9 @@ A gate runs no turn of its own. Its linked role keeps the usual caps, and gate m
 The optional `sleep_after_days` (off by default) goes further: once the owner has
 written nothing in a chat for that many days, the agent's own work there, roles and
 own time included, runs no turn until the owner writes again. The owner's own wakes
-(unless the agent has edited them), one-time reminders and watchers the owner asked
-for still run, and so does a report-back of those watchers' held results. Recurring
-reminders the agent arms for the owner and the built-in check-in sleep too.
+(unless the agent has edited them), reminders and watchers the owner asked for
+still run, and so does a report-back of those watchers' held results. Recurring
+reminders that were the agent's idea and the built-in check-in sleep too.
 Roles and own-time turns are full model turns with the conversation's normal tools;
 turn them on only in conversations whose tools you are happy to have run on their
 own.

@@ -156,12 +156,12 @@ config_schema:
     type: int
     default: 2
     label: "Unanswered messages before mute"
-    description: "Wakes you armed always fire; agent watchers wait for your reply; the agent's one-time wakes and recurring work keep running, with their messages held. Watchers you ask for in chat still send their alerts."
+    description: "Wakes you armed always fire; agent watchers wait for your reply; the agent's one-time wakes and recurring work keep running, with their messages held. Reminders you ask for in chat always fire too, and watchers you ask for still send their alerts."
   sleep_after_days:
     type: int
     default: 0
     label: "Sleep the agent's wakes after days without your message"
-    description: "0 is off. After this many days with no message from you in a chat, the agent's own wakes, roles, own time and watchers there run no turn until you write again (a /pulse command doesn't count). Its one-time wakes wait for you; its watchers keep checking and hold one result for your return, unless they expire first. Your own wakes, one-time reminders and watchers you asked for, and the keep-warm, still run; recurring reminders the agent arms for you sleep too. Set it longer than the check-in hours, or the built-in check-in never fires."
+    description: "0 is off. After this many days with no message from you in a chat, the agent's own wakes, roles, own time and watchers there run no turn until you write again (a /pulse command doesn't count). Its one-time wakes wait for you; its watchers keep checking and hold one result for your return, unless they expire first. Your own wakes, reminders and watchers you asked for, and the keep-warm, still run; recurring reminders that were the agent's idea sleep too. Set it longer than the check-in hours, or the built-in check-in never fires."
   min_interval_minutes:
     type: int
     default: 15

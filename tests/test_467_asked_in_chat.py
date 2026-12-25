@@ -110,7 +110,7 @@ def test_what_the_owner_asks_to_change_leaves_it_theirs(engine, args):
 def test_what_the_agent_changes_by_itself_makes_it_the_agents_but_never_ends_it(engine):
     w, _ = ask(engine); got, out = change(engine, w, note='And drink water.')
     assert out.get('ok') and got.agent_edited and got.expires_at is None and not policy.owner_recurring(got) and policy.only_owner_ends(got)
-    assert policy.holds_messages(got) and not governor.stays_unanswered(got)
+    assert not governor.stays_unanswered(got)
 
 
 def test_a_new_text_for_one_set_with_pulse_add(engine):
@@ -167,10 +167,20 @@ def test_a_long_receipt_keeps_that_line(engine):
     assert UNTIL in out['receipt'], out['receipt']
 
 
-def test_at_a_limit_and_in_quiet_hours_it_goes_like_one_set_with_pulse_add(engine):
+def test_in_quiet_hours_its_message_waits_and_is_not_lost(engine):
+    engine.policy = replace(engine.policy, quiet_hours='22:00-08:00', timezone='UTC')
+    w, out = ask(engine, trigger={'kind': 'cron', 'cron': '0 7 * * *'}); assert 'Quiet hours hold its messages until' in out['receipt']
+    engine.clock.advance(w.next_due_at - engine.clock.now() + 1); engine.tick(); start(engine)
+    respond(engine, outcome='progress', notify=True, summary='Time for the tablet.'); close(engine)
+    o, = engine.store.list_occurrences(w.id); assert o.state == 'done' and not o.delivered
+    engine.clock.advance(3600 + 60); admit(engine, mid='m9', text='morning')
+    told = engine.intake.pre_llm_call(session_id='sid', turn_id='t9', user_message='morning', platform='telegram')
+    assert 'Time for the tablet.' in str(told)
+
+
+def test_a_run_the_daily_turns_leave_out_is_named(engine):
     w, _ = ask(engine); own, _ = ask(engine, asked=False)
-    assert not policy.holds_messages(w) and policy.holds_messages(own)
-    for x in (w, own): governor.limit_skipped(engine, x, 'daily_message_cap')
+    for x in (w, own): governor.limit_skipped(engine, x, 'daily_model_cap')
     assert "the owner's reminder" in governor.limit_notice(engine, w) and not governor.limit_notice(engine, own)
 
 
@@ -199,3 +209,18 @@ def test_roles_and_babysitting_never_count(engine):
 def test_its_costs_stay_the_agents(engine):
     w, _ = ask(engine)
     assert not policy.owner_class(w) and not policy.is_owner(w)
+
+
+def test_its_wake_says_that_the_owner_asked(engine):
+    texts = []
+    for asked in (True, False):
+        w, _ = ask(engine, asked=asked); engine.clock.advance(w.next_due_at - engine.clock.now() + 1); engine.tick()
+        texts.append(engine.ctx.calls[-1][0]); start(engine); respond(engine, outcome='no_change', notify=False, summary=''); close(engine)
+        engine.store.cas_wake(w.id, 'active', status='cancelled'); session(engine, busy_since=None, busy_epoch=None)
+    assert "you at the owner's request" in texts[0] and "you at the owner's request" not in texts[1]
+    contract = [x[x.index('respond'):] for x in texts]; assert contract[0] != contract[1]
+
+
+def test_the_tool_text_asks_for_the_line():
+    from heartbeat2.tool import SCHEMA
+    assert 'a recurring one runs until they stop it: tell them so in one line' in SCHEMA['description']
