@@ -104,7 +104,8 @@ def next_every(now: float, interval_s: float, *, jitter_unit: float = 0,
                anchor: str | None = None, timezone: str | tzinfo = "UTC", cache_ttl=None, minimum_s=0,
                since: float | None = None) -> float:
     """The next time after `now`. `since` is a time of the same schedule: `every 2d at 21:05` counts its days from there,
-    so a turn that comes or ends after midnight, a pause or an answer never moves it to another day (#444)."""
+    so a turn that comes or ends after midnight, a pause or an answer never moves it to another day (#444). Without it the wake is new
+    and begins at its HH:MM."""
     interval_s = parse_duration(interval_s)
     if not math.isfinite(jitter_unit) or not -1 <= jitter_unit <= 1:
         raise ValueError("jitter_unit must be between -1 and 1")
@@ -124,6 +125,12 @@ def next_every(now: float, interval_s: float, *, jitter_unit: float = 0,
         candidate -= timedelta(days=(local.date() - datetime.fromtimestamp(since, tz).date()).days % (interval_s / 86400))
     stamp = _local_instant(candidate, tz)
     if stamp > now:
+        if since is not None and interval_s < 86400:
+            # After midnight `every 8h at 22:00` goes on from yesterday's 22:00: 06:00 and 14:00 are its times too. A time that is
+            # just before today's 22:00 is left out: 24 hours need not divide evenly (every 7h), and a day can have 23 or 25.
+            begun = _local_instant(candidate - timedelta(days=1), tz)
+            step = begun + (math.floor((now - begun) / interval_s) + 1) * interval_s
+            if stamp - step >= interval_s / 2: return step
         return stamp
     # Whole-day anchors retain local wall time over DST; shorter intervals are
     # elapsed time from today's anchor. Polling later reanchors at now (§9).
