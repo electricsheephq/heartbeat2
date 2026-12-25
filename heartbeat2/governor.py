@@ -25,6 +25,14 @@ def value(engine,o):
     return int(o.delivered and o.outcome in VALUABLE)
 
 
+def settled_today(w,o):
+    """The owner's reminder that comes once a day or less was already settled this time. That is no idling, however often (#457)."""
+    if o.outcome!='done' or not only_owner_ends(w): return False
+    try: due=float(o.dedupe_key[2:]) if o.dedupe_key.startswith('t:') else o.created_at
+    except ValueError: due=o.created_at
+    return max(w.base_interval_s or 0,(w.next_due_at or 0)-(due or 0) if w.kind=='cron' else 0)>=72000  # a day, or 23 hours when the clocks change
+
+
 def pause(engine,wake,rule):
     s=engine.store
     current=s.get_wake(wake.id)
@@ -207,7 +215,7 @@ def pause_rule(engine,w,*,ignore_idle=False):
     idle_rules=not ignore_idle and not w.trigger_json.get('own_time')
     since=float(s.get_meta('ratio_since:'+w.id) or '-inf')
     history=[o for o in s.list_occurrences(w.id) if o.state=='done' and o.ended_at is not None and o.ended_at>since
-             and not new_gate_work(s,o)][-20:] if idle_rules else []
+             and not new_gate_work(s,o) and not settled_today(w,o)][-20:] if idle_rules else []
     return ('noop' if idle_rules and w.noop_streak>=p.noop_pause_after else
             'ignored' if w.ignored_streak>=p.ignored_pause_after else
             'error' if w.error_streak>=p.error_pause_after else
@@ -230,7 +238,9 @@ def finish(engine,wake,occurrence,*,owner_replied=False):
             engine.ledger(w,**counts)
             return
         useful=value(engine,occurrence)
-        rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change' or only_owner_ends(w) and occurrence.outcome=='done'
+        rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change' or settled_today(w,occurrence)
+        # "Every 30 minutes until I've called": once that is settled, more silent turns are idling, and the owner is asked.
+        if only_owner_ends(w) and occurrence.outcome=='done' and not occurrence.delivered: useful=0
         # Wake totals and ledger message slots count attempts, even if the gateway later refuses delivery.
         s.cas_wake(w.id,w.status,expected_version=w.version,
             noop_streak=0 if useful else w.noop_streak if new_gate_work(s,occurrence) else w.noop_streak+int(not rest),

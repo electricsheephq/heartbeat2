@@ -1092,10 +1092,10 @@ class Tool:
         elif w.kind=='at' and not e.moved(w,o) and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
             result['ends']=('This ends the reminder: it does not come back and the owner has not been told. '
                             'Respond again with '+('next_check to put it off, or ' if e.put_offs_left(w) else '')+'notify=true to say it now.')
-        elif outcome=='done' and only_owner_ends(w) and w.next_due_at is not None and (w.max_fires is None or w.fires<w.max_fires):
-            comes=datetime.fromtimestamp(w.next_due_at,zone(e.policy.resolved_timezone()))
-            result['stays']=(f"Done for this time. It is the owner's repeating reminder, so it comes again {comes:%a %d %b %H:%M}. "
-                             f'Only the owner ends it: /pulse stop {w.id}.')
+        elif (outcome=='done' and only_owner_ends(w) and w.status=='active' and w.next_due_at is not None
+                and (w.max_fires is None or w.fires<w.max_fires) and (w.expires_at is None or w.next_due_at<w.expires_at)):
+            result['stays']=("Done for this time. It is the owner's repeating reminder, so it comes again by itself. "
+                             f'Only the owner ends it: with /pulse stop {w.id}, or by asking you in a message of their own.')
         if (is_promise(w) and args['notify'] and o.held_reason.startswith('message_held:')
                 and (outcome=='no_change' or not summary.strip())):
             result['held']=('Messages are held, and this answer keeps nothing for the owner. '

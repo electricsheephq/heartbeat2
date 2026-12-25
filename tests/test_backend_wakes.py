@@ -2030,6 +2030,8 @@ def test_gateway_matches_v0434(tmp_path, clock, monkeypatch):
     assert delayed == old_delayed
     assert len(current[-1][1]) >= 2
     for (status, calls, notices, tables), (old_status, old_calls, old_notices, old_tables) in zip(current, previous, strict=True):
+        # New since #457: what done means for a repeating wake.
+        calls = [(call[0].replace(' That ends every later time too: if only this time is settled, answer outcome="progress", notify=false and a one-line summary instead.', ''), *call[1:]) for call in calls]
         assert (status, calls, notices) == (old_status, old_calls, old_notices)
         for table, rows in tables.items():
             # Gateway epochs are pid-qualified since #262; the nonce is the same fixture value.
