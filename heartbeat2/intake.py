@@ -3,6 +3,7 @@ from collections import Counter
 from dataclasses import dataclass, field, fields, replace
 from functools import wraps
 import hashlib
+import importlib.util
 import hmac
 import json
 import logging
@@ -264,6 +265,34 @@ MERGE_SEPARATOR = '\n\n'  # agent/agent_runtime_helpers.py _merge_consecutive_us
 COMPACTION_MARKERS = ('--- END OF CONTEXT SUMMARY', '[STILL IN PROGRESS — this is the active request')
 STEER_COMMAND = re.compile(r'^/(steer|s)(@\S+)?(\s|$)',re.I)
 NEW_COMMAND = re.compile(r'^/(new|reset)(@\S+)?(\s|$)',re.I)
+STOP_COMMAND = re.compile(r'^/stop(@\S+)?(\s|$)',re.I)
+
+
+def ran_tools(message,count):
+    """Did this answer call a tool that may do something? HeartBeat's own `pulse` and the search for tools don't (#459)."""
+    if message is None: return bool(count)
+    def called(name,arguments):
+        if name!='tool_call': return [name]
+        # Hermes also takes one call without a list, and the list as JSON text.
+        try:
+            calls=json.loads(arguments) if isinstance(arguments,str) else arguments
+            calls=calls.get('calls',calls)
+            if isinstance(calls,str): calls=json.loads(calls)
+        except (AttributeError,ValueError): return ['']
+        if isinstance(calls,dict): calls=[calls]
+        return [c.get('name') if isinstance(c,dict) else '' for c in calls] if isinstance(calls,list) else ['']
+    names=[]
+    for tool in getattr(message,'tool_calls',None) or []:
+        function=getattr(tool,'function',None)
+        names+=called(getattr(function,'name',None),getattr(function,'arguments',None))
+    return any(name not in {'pulse','tool_search','tool_describe'} for name in names)
+
+
+def interrupter_hidden():
+    """Hermes before 0.23 answers a message that interrupted a turn without ever showing it to the dispatch hook (#458). Later ones
+    show every messaging message; one they don't show was typed in an app, maybe after a Stop there."""
+    try: return importlib.util.find_spec('gateway.session_ingress') is None
+    except (ImportError,ValueError): return False
 
 
 def origin_records(history):
@@ -405,6 +434,8 @@ class Intake:
         self.agent_child_turns=vars(state).setdefault('agent_child_turns', {})  # The same delegate -> the root agent turn id.
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
+        self.owner_wrote={}  # chat → when the owner last sent something there that isn't a command
+        self.stopped_turns={}  # chat → the last wake turn there that ended as if the owner had stopped it
         self.owner_stops,self.new_stops={},{}  # chat → when Hermes last said that /stop, or /new, stopped a turn there
         self.new_sent={}  # chat → when its owner sent a /new that Hermes hasn't carried out yet, and the conversation it was in
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
@@ -730,6 +761,23 @@ class Intake:
         s.cas_wake(w.id,'failed',expected_version=w.version,status='active',status_reason='')
         e.terminal_one_shot(s.get_wake(w.id))
 
+    def _stopped_by_message(self,key):
+        """Hermes before 0.23 never shows the message that interrupted a turn to the dispatch hook: the turn that answers it is the first sign (#458)."""
+        e,s=self.engine,self.engine.store
+        wake_id,dedupe=self.stopped_turns.pop(key,('',''))
+        o=s.get_occurrence(wake_id,dedupe) if wake_id else None
+        if o is None or o.error!='owner_interrupted' or o.ended_at is None or e.clock.now()-o.ended_at>NEW_STOP_S: return
+        if max(self.owner_stops.get(key,0),self.new_stops.get(key,0),self.new_sent.get(key,(0,))[0])>=(o.started_at or 0): return
+        with s.atomic():
+            w=s.get_wake(wake_id)
+            if e._silent_promise(w,o): return  # that one is named already
+            ended=w.status=='failed' and w.status_reason=='interrupted:owner_interrupted'
+            if not ended and w.status!='active': return
+            s.connection.execute("UPDATE occurrences SET error='owner_message' WHERE wake_id=? AND dedupe_key=?",(wake_id,dedupe))
+            if ended: s.cas_wake(w.id,'failed',expected_version=w.version,status='active',status_reason='')
+            e.terminal_one_shot(s.get_wake(w.id))
+            e.name_cut_by_message(s.get_wake(w.id),s.get_occurrence(wake_id,dedupe))
+
     def _session_switch(self,w,session_id):
         """A known non-lineage switch has the same ownership boundary as /new."""
         e,s=self.engine,self.engine.store
@@ -788,6 +836,12 @@ class Intake:
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
         if key: self.inbounds.add(key); self.inbound_ids[key]=mid
+        command=text.lstrip()  # as Hermes reads it
+        if key and not re.match(r'/[\w-]+(@\S+)?(\s|$)',command):  # "/etc/hosts ok?" is no command
+            self.owner_wrote[key]=self.engine.clock.now()
+        elif key and (STOP_COMMAND.match(command) or NEW_COMMAND.match(command)):
+            self.owner_wrote.pop(key,None)
+            if STOP_COMMAND.match(command): self.owner_stops[key]=self.engine.clock.now()
         if key and NEW_COMMAND.match(text):
             try: sid=gateway.session_store.peek_session_id(key)
             except Exception: sid=None
@@ -860,9 +914,10 @@ class Intake:
         if identity is None: return None
         key=identity.session_key
         before=s.get_session(key)  # as it was before this turn's own message counts
-        owner_seen=key in self.inbounds or self.owner_turns.get(session_id)==turn_id
+        dispatched=key in self.inbounds
+        owner_seen=dispatched or self.owner_turns.get(session_id)==turn_id
         self.inbounds.discard(key)
-        said=self.inbound_ids.pop(key,None)
+        said=dispatched_id=self.inbound_ids.pop(key,None)
         self.anchors[session_id]=(turn_id,OriginState.anchor(conversation_history))
         for stamp in (f'pending_human:key:{identity.session_key}',
                       f'pending_human:{identity.platform}:{identity.chat_id}'):
@@ -945,6 +1000,9 @@ class Intake:
         if previous and turn_id and previous.turn_id and previous.turn_id!=turn_id:
             # Apply the new owner row before terminal cleanup of a prior flight.
             self.on_session_end(session_id=session_id,turn_id=previous.turn_id,failed=True)
+        # A command sent during the turn was dispatched too, so its id must be this message's.
+        shown=message_seen or dispatched and (not mid or dispatched_id is None or str(dispatched_id)==str(mid))
+        if owner_seen and not (shown or parsed or agent_turn) and key in self.stopped_turns and interrupter_hidden(): self._stopped_by_message(key)
         with s.thread_lock:
             self.bindings[session_id]=key
             self.turns[session_id]=turn_id
@@ -1450,7 +1508,10 @@ class Intake:
                                       counts['cost_microusd'], counts['unpriced_calls'])
             return None
         o=s.get_occurrence(f.wake_id,f.dedupe_key)
-        if o and o.attempt==f.attempt: s.set_meta('provider_error:'+o.id,'')
+        if o and o.attempt==f.attempt:
+            s.set_meta('provider_error:'+o.id,'')
+            if (o.state=='started' and ran_tools(kwargs.get('assistant_message'),kwargs.get('assistant_tool_call_count'))
+                    and not s.get_meta('worked:'+o.id)): s.set_meta('worked:'+o.id,'1')
         with s.atomic():
             o=s.get_occurrence(f.wake_id,f.dedupe_key)
             if o and o.state=='started':
@@ -1556,6 +1617,10 @@ class Intake:
                 # A stopping gateway ends its turns itself, before the next process could find them cut off (#408).
                 if not s.backend and interrupted and 'gateway_shutdown' in reason: cause='restart'
                 if reason=='new_command': cause='session_reset'
+                # A voice note or photo interrupts the turn under the same reason as /stop (#458). Only /stop is a wish for silence.
+                if owner_interrupt and self.owner_stops.get(key,0)<(o.started_at or 0):
+                    if self.owner_wrote.get(key,0)>(o.claimed_at or o.started_at or 0): cause='owner_message'
+                    elif not s.backend: self.stopped_turns[key]=(o.wake_id,o.dedupe_key)  # the answer to a message may still follow
                 if s.backend and interrupted:
                     if reason in {'interrupted_by_system(turn_liveness_watchdog)',
                                   'interrupted_during_api_call(turn_liveness_watchdog)'}: cause='watchdog'

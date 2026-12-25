@@ -6,10 +6,11 @@ all value and pause decisions here use structured occurrence fields.
 from dataclasses import replace
 import logging
 from .model import NEW_GATE_WORK, RECURRING_KINDS, PROBE_KINDS
-from .policy import cap_counts, is_keep_warm
+from .policy import cap_counts, is_keep_warm, only_owner_ends
 from .schedule import local_day, next_cron, next_cron_after, next_every, parse_duration
 
 VALUABLE = {'progress','done','needs_attention'}
+NAG_S = 4*3600  # an owner's reminder that comes more often is a nag: settled six times in a row, it pauses and the owner is asked
 
 
 def value(engine,o):
@@ -23,6 +24,14 @@ def value(engine,o):
     if engine.store.get_meta('engaged:'+o.id):
         return int(o.delivered)
     return int(o.delivered and o.outcome in VALUABLE)
+
+
+def settled_this_time(w,o):
+    """The owner's reminder (medicine up to six times a day, say) was already settled this time. That is no idling, however often (#457)."""
+    if o.outcome!='done' or not only_owner_ends(w): return False
+    try: due=float(o.dedupe_key[2:]) if o.dedupe_key.startswith('t:') else o.created_at
+    except ValueError: due=o.created_at
+    return max(w.base_interval_s or 0,(w.next_due_at or 0)-(due or 0) if w.kind=='cron' else 0)>=NAG_S
 
 
 def pause(engine,wake,rule):
@@ -79,7 +88,7 @@ def owner_answer(engine,wake,answer):
         if w.kind in RECURRING_KINDS:
             updates['eff_interval_s']=interval
             updates['next_due_at']=(next_cron(w.trigger_json['cron'],now=engine.clock.now(),timezone=p.resolved_timezone(),minimum_interval_s=interval)
-                if w.kind=='cron' else next_every(engine.clock.now(),interval,anchor=w.trigger_json.get('at') if w.kind=='every' else None,timezone=p.resolved_timezone(),**engine.timing(w)))
+                if w.kind=='cron' else next_every(engine.clock.now(),interval,anchor=w.trigger_json.get('at') if w.kind=='every' else None,timezone=p.resolved_timezone(),since=w.next_due_at,**engine.timing(w)))
         if answer=='slow' and w.kind in PROBE_KINDS:
             interval=max(p.probe_floor_seconds,parse_duration(w.trigger_json.get('check_every',p.probe_floor_seconds)))
             interval=max(interval,min(interval*2,p.noop_max_backoff_hours*3600,w.pacing_max_s or float('inf')))
@@ -98,6 +107,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
     w=s.get_wake(wake.id)
     if w.status!='active': return
     k=max(0,w.noop_streak-(p.noop_slowdown_after-1))
+    if fire is not None and fire.outcome=='done' and only_owner_ends(w): k=0  # it may pause, with a card, but never skips a time silently
     updates={}
     if w.kind in RECURRING_KINDS:
         floor=max(p.interval_floor(w),w.pacing_min_s or 0)
@@ -118,14 +128,14 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
         from .cache import interval
         eff=interval(w,eff,ttl,floor)
         updates['eff_interval_s']=eff
+        try:
+            scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
+        except ValueError:
+            scheduled=None
         if w.kind=='cron':
             expr=w.trigger_json['cron']
             now=engine.clock.now()
             tz=p.resolved_timezone()
-            try:
-                scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
-            except ValueError:
-                scheduled=None
             anchor=fire
             if scheduled is not None:
                 # While this turn ran, the poller may have queued a newer tick of this wake and set next_due from it.
@@ -162,7 +172,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
                         s.connection.execute("UPDATE occurrences SET error='governor' WHERE wake_id=? AND dedupe_key=? AND state='skipped'",(w.id,key))
                         added+=1
                     due=next_cron(w.trigger_json['cron'],now=due,timezone=p.resolved_timezone(),minimum_interval_s=w.base_interval_s or 0)
-            # A re-apply (an owner engaging, an ignored delivery settling) recomputes the backoff: governor skips of future
+            # A re-apply (an owner engaging) recomputes the backoff: governor skips of future
             # cron times it no longer makes are removed, or the first of them would swallow the time it now fires at (#161).
             now=engine.clock.now()
             stale=[o.dedupe_key for o in s.list_occurrences(w.id,state='skipped')
@@ -174,14 +184,28 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
             if not_after is not None and not kept: due=min(due,not_after)
             updates['next_due_at']=due
         else:
-            updates['next_due_at']=next_every(engine.clock.now(),eff,
-                anchor=w.trigger_json.get('at') if w.kind=='every' else None,
-                timezone=p.resolved_timezone(),jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),**engine.timing(w))
+            now,at=engine.clock.now(),w.trigger_json.get('at') if w.kind=='every' else None
+            days=bool(at) and eff%86400==0
+            plan=lambda now,since:next_every(now,eff,anchor=at,timezone=p.resolved_timezone(),
+                jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),since=since,**engine.timing(w))
+            if days and eff==w.eff_interval_s and (w.next_due_at or 0)>now:
+                due=w.next_due_at  # on the wake's schedule already, also a new one given while this turn ran or waited
+            else:
+                # Another interval (a next check, a backoff) counts from the day this turn was due, or was run by hand.
+                due=plan(now,scheduled if scheduled is not None else None if fire is not None else w.next_due_at)
+                if days and fire is not None and scheduled is None and local_day(due,p.resolved_timezone())==local_day(now,p.resolved_timezone()):
+                    due=plan(due,due)
+            updates['next_due_at']=due
             if not_after is not None: updates['next_due_at']=min(updates['next_due_at'],not_after)
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
         w=s.get_wake(w.id)
-    rule=pause_rule(engine,w,ignore_idle=fire is not None and new_gate_work(s,fire))
+    check(engine,w,ignore_idle=fire is not None and new_gate_work(s,fire))
+
+
+def check(engine,w,*,ignore_idle=False):
+    """Pause a wake whose record breaks a rule. Its next time stays as it is."""
+    rule=pause_rule(engine,w,ignore_idle=ignore_idle)
     if rule: pause(engine,w,rule)
 
 
@@ -198,7 +222,7 @@ def pause_rule(engine,w,*,ignore_idle=False):
     idle_rules=not ignore_idle and not w.trigger_json.get('own_time')
     since=float(s.get_meta('ratio_since:'+w.id) or '-inf')
     history=[o for o in s.list_occurrences(w.id) if o.state=='done' and o.ended_at is not None and o.ended_at>since
-             and not new_gate_work(s,o)][-20:] if idle_rules else []
+             and not new_gate_work(s,o) and not (settled_this_time(w,o) and not value(engine,o))][-20:] if idle_rules else []
     return ('noop' if idle_rules and w.noop_streak>=p.noop_pause_after else
             'ignored' if w.ignored_streak>=p.ignored_pause_after else
             'error' if w.error_streak>=p.error_pause_after else
@@ -222,9 +246,11 @@ def finish(engine,wake,occurrence,*,owner_replied=False):
             return
         useful=value(engine,occurrence)
         rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change'
+        # "Every 30 minutes until I've called": once that is settled, more silent turns are idling, and the owner is asked.
+        if only_owner_ends(w) and occurrence.outcome=='done' and not occurrence.delivered: useful=0
         # Wake totals and ledger message slots count attempts, even if the gateway later refuses delivery.
         s.cas_wake(w.id,w.status,expected_version=w.version,
-            noop_streak=0 if useful else w.noop_streak if new_gate_work(s,occurrence) else w.noop_streak+int(not rest),
+            noop_streak=0 if useful or settled_this_time(w,occurrence) else w.noop_streak if new_gate_work(s,occurrence) else w.noop_streak+int(not rest),
             error_streak=0,delivered=w.delivered+int(occurrence.delivered),
             **{k:getattr(w,k)+v for k,v in engine.usage_counts(occurrence).items()})
         engine.ledger(w,noops=1-useful,valuable=useful,delivered=int(occurrence.delivered),
@@ -249,7 +275,7 @@ def finish(engine,wake,occurrence,*,owner_replied=False):
         history=[o for o in s.list_occurrences(w.id) if o.state=='done']
         babysit_done=w.babysit and (occurrence.notify or
             len(history)>=3 and all(o.outcome=='no_change' for o in history[-3:]))
-        if babysit_done or w.kind=='at' or occurrence.outcome=='done':
+        if babysit_done or w.kind=='at' or occurrence.outcome=='done' and not only_owner_ends(w):
             w=s.get_wake(w.id)
             if w.status in {'active','paused'}: s.cas_wake(w.id,w.status,status='done',status_reason='completed')
         if w.trigger_json.get('own_time'):
@@ -340,7 +366,8 @@ def settle_ignored(engine):
             w=s.get_wake(o.wake_id)
             s.cas_wake(w.id,w.status,expected_version=w.version,ignored_streak=w.ignored_streak+1)
             engine.ledger(w,ignored=1)
-            engine.evaluate(s.get_wake(w.id),lambda:apply(engine,s.get_wake(w.id)))
+            # No reply says nothing about when to come next: planning again from now, hours later, moved the next time (#444).
+            engine.evaluate(s.get_wake(w.id),lambda:check(engine,s.get_wake(w.id)))
 
 
 def hint(engine,wake):
@@ -356,4 +383,4 @@ def hint(engine,wake):
     if wake.role:
         return (f'This role keeps finding nothing: {pace}, lower its budget, arm a separate watcher for what it waits on, '
                 'or end it with outcome=done.')
-    return f'Consider a file|process|url|command watcher via pulse update, {pace + ", " if pace else ""}or cancel.'
+    return f'Consider a file|process|url|command watcher via pulse update, {pace + ", " if pace else ""}or {"tell the owner how to stop it" if only_owner_ends(wake) else "cancel"}.'
