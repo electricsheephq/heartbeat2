@@ -21,7 +21,7 @@ def stays_unanswered(w):
 
 
 def value(engine,o):
-    if o.delivered and stays_unanswered(engine.store.get_wake(o.wake_id)): return 1  # it did its job by being said
+    if o.delivered and (w:=engine.store.get_wake(o.wake_id)) and stays_unanswered(w): return 1  # it did its job by being said
     # Ignored deliveries retain their existing ratio/engagement semantics.
     if engine.store.get_meta('ignored:'+o.id):
         return 0

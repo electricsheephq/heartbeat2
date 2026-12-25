@@ -630,11 +630,14 @@ class Tool:
                     else:
                         candidate = replace(w,status='paused' if action=='pause' else 'cancelled',
                                             status_reason='agent_timed' if pause_seconds is not None else 'agent')
+                    if action == 'update' and governor.stays_unanswered(w) and candidate.agent_edited: candidate = replace(candidate,ignored_streak=0)
                     updates = {k:v for k,v in asdict(candidate).items() if k not in {'id','session_key','created_at','updated_at','version'} and v != getattr(w,k)}
                     if (updates or gate_changed) and not e.store.cas_wake(w.id,w.status,expected_version=w.version,**updates):
                         return {'error':'concurrent_change'}
                     if action == 'update' and becomes_endless:  # reconcile() must not take this end for one an older version gave
                         e.store.set_meta('end_kept:'+w.id,'' if candidate.expires_at is None else '1')
+                    if governor.stays_unanswered(w) and candidate.agent_edited:  # its unanswered messages were the owner's reminder's, not the agent's
+                        e.store.set_meta('keeps_on:'+w.id,''); governor.begin_again(e,w)
                     if gate_changed:
                         e.store.set_meta('gate_handed:'+w.id,'')
                         e.store.set_meta('gate_check:'+w.id,'')

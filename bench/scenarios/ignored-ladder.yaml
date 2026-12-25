@@ -8,7 +8,11 @@ settings:
   engagement_window_hours: 1
 arms:
 - ref: ignored
-  command: add every 2h Check for news
+  args:
+    note: Check for news
+    trigger:
+      kind: every
+      every: 2h
 timeline:
 - t: 33000
   event: human

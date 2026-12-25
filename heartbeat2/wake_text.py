@@ -259,8 +259,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         lines.append('This reminder has run for a while and has no end. If you notify, end with one short line asking whether they still want this reminder. '
                      f'No answer means it goes on. Only if they clearly say no, in a later message: pulse(action="cancel", id="{wake.id}").')
     elif keeps_on:
-        lines.append('The last times, this reminder got no reply. That is fine: it goes on. If you notify, add half a sentence that you keep reminding them until they say stop. '
-                     f'Only if they clearly say so, in a later message: pulse(action="cancel", id="{wake.id}").')
+        lines.append('This reminder got no reply the last times. That is fine: it goes on, and you need not mention it. If you notify, name the reminder and add half a sentence that you keep reminding them until they say stop. '
+                     f'Only if they clearly say so, in a later message: pulse(action="cancel", id="{wake.id}"); ask if it could mean another one.')
     elif offers_stop_hint(wake, session, stop_hint=stop_hint, stop_hint_shown=stop_hint_shown,
                         stop_hint_chat_shown=stop_hint_chat_shown, message_held=message_held):
         lines.append('If you notify, end with one line saying they can say "stop checking in" or use /pulse off.')

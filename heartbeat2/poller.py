@@ -2100,7 +2100,8 @@ class Poller:
         from .wake_text import offers_stop_hint
         offered=not is_keep_warm(w) and offers_stop_hint(w,session,stop_hint=self.policy.stop_hint,
             stop_hint_shown=shown=='1',stop_hint_chat_shown=chat_shown=='1',message_held=message_held)
-        if w.ignored_streak<self.policy.ignored_pause_after and s.get_meta('keeps_on:'+w.id): s.set_meta('keeps_on:'+w.id,'')  # they replied since
+        said=s.get_meta('keeps_on:'+w.id) or ''
+        if said and not said.endswith('+') and w.ignored_streak<self.policy.ignored_pause_after: s.set_meta('keeps_on:'+w.id,said+'+')  # they replied since
         line='still_wanted' if self.asks_still_wanted(w,message_held) else 'keeps_on' if self.says_it_keeps_on(w,message_held) else ''
         if line:
             s.set_meta(STILL_ASKED_PREFIX+o.id,line)
@@ -2277,9 +2278,12 @@ class Poller:
                 and self.clock.now()-float(self.store.get_meta('still_wanted:'+w.id) or w.created_at)>=max(STILL_WANTED_S,2*(w.eff_interval_s or 0)))
 
     def says_it_keeps_on(self,w,message_held=''):
-        """The owner's reminder got no reply several times in a row. The next one says, once, that it goes on until they say stop (#427)."""
-        return (governor.stays_unanswered(w) and not message_held and w.ignored_streak>=self.policy.ignored_pause_after
-                and not self.store.get_meta('keeps_on:'+w.id))
+        """The owner's reminder got no reply several times in a row. The next one says, once, that it goes on until they say stop (#427).
+        It says so again only when they have replied since, and at most every 30 days."""
+        said=self.store.get_meta('keeps_on:'+w.id) or ''
+        return (governor.stays_unanswered(w) and w.expires_at is None and w.max_fires is None and not message_held
+                and w.ignored_streak>=self.policy.ignored_pause_after
+                and (not said or said.endswith('+') and self.clock.now()-float(said[:-1])>=STILL_WANTED_S))
 
     def terminal_one_shot(self,w):
         if not one_shot(w) or w.status!='active' or w.next_due_at is not None: return

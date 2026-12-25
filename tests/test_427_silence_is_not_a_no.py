@@ -9,7 +9,7 @@ from test_408_later import close, respond
 from test_engine import KEY, admit, arm, engine, session, start  # noqa: F401
 from test_v0113 import owner_turn
 
-GOES_ON = 'you keep reminding them until they say stop'
+GOES_ON = 'add half a sentence that you keep reminding them until they say stop'
 
 
 def say(e, w, reply=False, **answer):
@@ -33,8 +33,25 @@ def test_forty_days_without_a_reply(engine, answer):
 
 def test_after_a_reply_it_counts_again(engine):
     w, _ = add(engine)
-    said = [say(engine, w, reply=n == 6) for n in range(1, 13)]
-    assert [n for n, x in enumerate(said, 1) if x] == [4, 10]
+    said = [say(engine, w, reply=n % 6 == 0) for n in range(1, 41)]
+    asked = [n for n, x in enumerate(said, 1) if x]
+    assert asked[0] == 4 and len(asked) == 2 and asked[1] - 4 >= 30  # a new silence, but not in every one
+
+
+@pytest.mark.parametrize('end', [dict(expires_at=10**10), dict(max_fires=9)])
+def test_one_with_an_end_does_not_promise_to_go_on(engine, end):
+    w, _ = add(engine); engine.store.cas_wake(w.id, 'active', **end)
+    assert not any(say(engine, w) for _ in range(6))
+
+
+@pytest.mark.parametrize('asked', [True, False])
+def test_a_new_text_after_a_long_silence_does_not_stop_it(engine, asked):
+    w, _ = add(engine)
+    for _ in range(15): say(engine, w)
+    owner_turn(engine)
+    assert engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'Take two tablets.', 'owner_asked': asked}, session_id='sid').get('ok')
+    session(engine, busy_since=None, busy_epoch=None)
+    for _ in range(2): say(engine, w); assert engine.store.get_wake(w.id).status == 'active'
 
 
 def test_the_setting_says_after_how_many(engine):
@@ -91,6 +108,18 @@ def test_only_a_message_that_went_out_counts_as_useful(engine):
 def say_nothing(e, w):
     e.clock.advance(max(1, e.store.get_wake(w.id).next_due_at - e.clock.now() + 1)); e.tick(); start(e)
     respond(e, outcome='no_change', notify=False, summary=''); close(e); session(e, busy_since=None, busy_epoch=None)
+
+
+def test_errors_still_pause_it(engine):
+    w, _ = add(engine)
+    assert governor.pause_rule(engine, replace(w, error_streak=engine.policy.error_pause_after)) == 'error'
+
+
+def test_the_line_says_when_to_stop_and_names_the_reminder(engine):
+    w, _ = add(engine)
+    for _ in range(4): say(engine, w)
+    text = engine.ctx.calls[-1][0]
+    assert f'pulse(action="cancel", id="{w.id}")' in text and 'Only if they clearly say so, in a later message' in text and 'name the reminder' in text
 
 
 def test_after_a_silence_still_pauses(engine):

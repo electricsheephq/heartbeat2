@@ -72,6 +72,16 @@ def test_a_daily_reminder_goes_on_however_often_the_owner_says_so(e, added, go_o
         ignored(e, w); go_on(e, w); assert runs(e, w) and runs(e, w)
 
 
+@pytest.mark.parametrize('go_on', [lambda e, w: pulse(e, 'resume ' + w.id),
+                                   lambda e, w: by_agent(e, w, owner_asked=True)], ids=['resume', 'asked in chat'])
+def test_a_wake_that_can_pause_goes_on_however_often_the_owner_says_so(e, added, go_on):
+    e.policy = replace(e.policy, max_lifetime_days=90)
+    w = arm(e, 'every', next_due_at=e.clock.now() + 86400, base_interval_s=86400, eff_interval_s=86400, expires_at=e.clock.now() + 90 * 86400)
+    for _ in range(6):  # 18 runs without a reply: the rule about useful runs must not take over
+        for _ in range(3): assert e.store.get_wake(w.id).status == 'active' and runs(e, w)
+        assert e.store.get_wake(w.id).status_reason == 'governor:ignored'; go_on(e, w)
+
+
 @pytest.mark.parametrize('go_on', ['keep', 'resume', 'slow'])
 def test_older_messages_do_not_pause_it_again(e, added, go_on):
     """Several messages lie in the reply window when it pauses. The owner's word answers those too."""
