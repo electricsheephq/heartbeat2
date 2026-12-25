@@ -3,8 +3,10 @@ from dataclasses import replace
 
 import pytest
 
+from heartbeat2 import governor
+from heartbeat2.schedule import next_cron
 from test_444_every_n_days import DAY, arm, go
-from test_engine import engine, start  # noqa: F401
+from test_engine import KEY, engine, start  # noqa: F401
 
 
 def owned(engine, creator='user', **changes):
@@ -56,9 +58,23 @@ def test_the_agents_own_daily_wake_keeps_its_days_with_the_answer_the_text_asks_
 @pytest.mark.parametrize('summary', ['', 'Already called.'])
 def test_a_nag_that_is_settled_asks_the_owner_instead_of_running_on(engine, summary):
     wake = owned(engine, base_interval_s=1800, eff_interval_s=1800, trigger_json={'every': '30m'})
-    runs = 0
-    while engine.store.get_wake(wake.id).status == 'active': run(engine, wake, summary=summary); runs += 1; assert runs < 10
+    runs, times = 0, []
+    while engine.store.get_wake(wake.id).status == 'active': times.append(run(engine, wake, summary=summary)[0]); runs += 1; assert runs < 10
+    assert all(b - a < 1900 for a, b in zip(times, times[1:]))  # no gap grows before that: nobody was told
     assert runs == 6 and engine.store.get_wake(wake.id).status_reason == 'governor:noop' and engine.store.get_meta('card:' + wake.id)
+
+
+@pytest.mark.parametrize('hours, kind, trigger', [(12, 'every', {'every': '12h'}), (4, 'every', {'every': '4h'}), (12, 'cron', {'cron': '0 8,20 * * *'}),
+    (6, 'cron', {'cron': '0 0,6,12,18 * * *'})])
+@pytest.mark.parametrize('summary', ['', 'Already taken.'])
+def test_a_reminder_several_times_a_day_misses_none_after_done(engine, hours, kind, trigger, summary):
+    every = hours * 3600 if kind == 'every' else None
+    wake = owned(engine, kind=kind, trigger_json=trigger, base_interval_s=every, eff_interval_s=every)
+    if kind == 'cron': assert engine.store.cas_wake(wake.id, 'active', next_due_at=next_cron(trigger['cron'], now=engine.clock.now(), timezone='UTC'))
+    for _ in range(14):
+        due, _, _ = run(engine, wake, summary=summary)
+        after = engine.store.get_wake(wake.id)
+        assert after.status == 'active' and due + hours * 3600 - 60 <= after.next_due_at <= due + hours * 3600 + 60
 
 
 def test_a_nag_that_told_the_owner_something_is_not_idle(engine):
@@ -92,6 +108,22 @@ def test_it_says_that_it_comes_again_only_when_it_does(engine, case):
     if case == 'stopped meanwhile': assert engine.store.cas_wake(wake.id, 'active', status='cancelled', status_reason='command')
     told = engine.tool.handle({'action': 'respond', 'outcome': 'done', 'notify': False, 'summary': 'x', **({'next_check': '2d'} if case == 'next check' else {})}, session_id='sid')
     assert ('stays' in told) == (case == 'next check')
+
+
+def test_days_it_spoke_and_the_owner_answered_count_for_it(engine):
+    # "Tell me if it rains": dry days have nothing to say, rainy ones a message that the owner answers.
+    wake = owned(engine)
+    for day in range(40):
+        rain = day % 2
+        run(engine, wake, outcome='done' if rain else 'no_change', notify=bool(rain), summary='Rain today.' if rain else '')
+        if rain: engine.intake.human(KEY, 'telegram')
+    assert engine.store.get_wake(wake.id).status == 'active'
+
+
+@pytest.mark.parametrize('creator', ['user', 'agent'])
+def test_the_hint_to_cancel_goes_only_to_whom_may(engine, creator):
+    wake = replace(owned(engine, creator), noop_streak=engine.policy.suggest_gate_after)
+    assert ('cancel' in governor.hint(engine, wake)) == (creator == 'agent')
 
 
 def test_a_spent_number_of_times_still_ends_it(engine):

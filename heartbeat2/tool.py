@@ -1094,7 +1094,7 @@ class Tool:
                             'Respond again with '+('next_check to put it off, or ' if e.put_offs_left(w) else '')+'notify=true to say it now.')
         elif (outcome=='done' and only_owner_ends(w) and w.status=='active' and w.next_due_at is not None
                 and (w.max_fires is None or w.fires<w.max_fires) and (w.expires_at is None or w.next_due_at<w.expires_at)):
-            result['stays']=("Done for this time. It is the owner's repeating reminder, so it comes again by itself. "
+            result['stays']=("Done for this time. It is the owner's repeating reminder, so this doesn't end it. "
                              f'Only the owner ends it: with /pulse stop {w.id}, or by asking you in a message of their own.')
         if (is_promise(w) and args['notify'] and o.held_reason.startswith('message_held:')
                 and (outcome=='no_change' or not summary.strip())):
