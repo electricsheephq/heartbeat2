@@ -83,6 +83,28 @@ def test_the_agents_own_next_check_stands_when_nobody_replies(engine):
     assert engine.store.get_wake(wake.id).ignored_streak == 1 and engine.store.get_wake(wake.id).next_due_at == due
 
 
+@pytest.mark.parametrize('before, after', [('active', 'governor:ignored'), ('paused', 'command')])
+def test_too_many_without_a_reply_still_pause_it(engine, before, after):
+    wake = arm(engine)
+    engine.policy = replace(engine.policy, ignored_pause_after=1)
+    due = go(engine, wake.next_due_at)
+    engine.tick(); start(engine); finish(engine)
+    wake = engine.store.get_wake(wake.id)
+    if before == 'paused': assert engine.store.cas_wake(wake.id, 'active', status='paused', status_reason='command')
+    engine.clock.advance(7 * 3600); engine.tick()
+    wake = engine.store.get_wake(wake.id)
+    assert (wake.status, wake.status_reason, wake.ignored_streak, wake.next_due_at) == ('paused', after, 1, due + 2 * DAY)
+
+
+def test_a_new_schedule_starts_from_today(engine):
+    wake = arm(engine, '7d')
+    due = go(engine, wake.next_due_at)
+    engine.tick(); start(engine); finish(engine)
+    go(engine, due + 2 * DAY - 3600)
+    new = engine.tool.prepare(engine.store.get_wake(wake.id), {'trigger': {'kind': 'every', 'every': '7d', 'at': '21:05'}}).wake
+    assert new.next_due_at == due + 2 * DAY
+
+
 @pytest.mark.parametrize('late_h, days', [(7, 2), (51, 4)])  # past midnight, and past the next time as well
 def test_a_late_turn_does_not_move_its_days(engine, late_h, days):
     wake = arm(engine)
