@@ -173,13 +173,14 @@ def cap_counts(store, session_key, exclude_id=None, *, for_owner=False) -> tuple
     return store.active_wake_counts(session_key, exclude_id, for_owner=for_owner)
 
 
-def nearly_full(store, policy, session_key):
-    """How full this chat, or else the profile, is from nine tenths of its limit of open wakes on; '' before (#469)."""
-    here, everywhere = cap_counts(store, session_key)
-    for used, limit, where, setting in ((here, policy.max_active, 'This chat', 'max_active'),
-                                        (everywhere, policy.max_active_profile, 'This profile', 'max_active_profile')):
+def nearly_full(store, policy, session_key, *, for_owner=False):
+    """How full this chat, or else the profile, is from nine tenths of its limit of open wakes on; '' before (#469).
+    Counted as the refusal counts it."""
+    here, everywhere = cap_counts(store, session_key, for_owner=for_owner)
+    for used, limit, where, setting in ((here, policy.max_active, 'This chat has', 'max_active'),
+                                        (everywhere, policy.max_active_profile, 'The chats of this profile together have', 'max_active_profile')):
         if used * 10 >= limit * 9:
-            return f'{where} now has {used} of {limit} open wakes ({setting}); at {limit} new ones are refused, the owner\'s too.'
+            return f'{where} {used} of {limit} open wakes now ({setting}); at {limit} new ones are refused.'
     return ''
 
 

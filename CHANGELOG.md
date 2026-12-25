@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- **You hear before a chat is full.** A chat holds up to 50 open wakes (`max_active`), and after that every new reminder is refused, yours too. From nine tenths on (45 of 50), setting one now also says how many places are taken, to you after `/pulse add` and to the agent when it sets one, so it can combine or cancel some of its own. The same goes for the limit of the whole profile. The limits stay as they are. (#469)
+- **You hear before a chat is full.** A chat holds up to 50 open wakes (`max_active`), and after that every new reminder is refused, yours too. From nine tenths on (45 of 50), setting one now also says how many places are taken, to you after `/pulse add` and to the agent when it sets one, so it can combine or cancel some of its own. What you set or asked for it is told to leave alone. The same goes for the limit of the whole profile. The limits stay as they are. (#469)
 - **The agent's own one-time wake is postponed by a limit, not dropped.** A follow-up the agent promised by itself used to end as failed, and nobody was told, when a limit held it. Now:
   - While you haven't answered its last messages, or at the daily message limit, it does its work silently, and you hear the result after your next message.
   - At the daily turn or spend limit it waits for the next day. In a chat asleep after `sleep_after_days` it waits for your next message.

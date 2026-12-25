@@ -394,9 +394,9 @@ def _add(engine, session, text, *, role=False):
         _activation(engine,session,wake)
         result = engine.tool.prepare(wake, {'trigger':trigger})
         created = engine.store.create_wake(result.wake)
-    full = nearly_full(engine.store,engine.policy,session.session_key)
+    full = nearly_full(engine.store,engine.policy,session.session_key,for_owner=True)
     return (_item(engine, created)+_clamps(result.clamped)+'\n'+engine.tool.cache_result(created)+'\n'+engine.tool.receipt(created,session)
-            +(f'\n{full} /pulse list shows them; you can raise the limit in the settings.' if full else ''))
+            +(f'\n{full} /pulse list shows the ones in this chat; you can raise the limit in the settings.' if full else ''))
 
 
 def _clamps(clamped):

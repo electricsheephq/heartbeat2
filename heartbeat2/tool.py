@@ -446,9 +446,9 @@ class Tool:
                         e.store.set_meta(child_key,str(children+1))
                     item = {'ok':True,'armed':w.status=='active','wake':asdict(w),'clamped':result.clamped,'cache':self.cache_result(w),'receipt':self.receipt(w,s)}
                     if 'handoff_to' in args: item['handoff_to'] = args['handoff_to']
-                    if full := nearly_full(e.store,e.policy,s.session_key):
-                        item['nearly_full'] = (full+' Put related follow-ups into one wake and cancel what is no longer needed. If it stays this full, '
-                                               'tell the owner: only they can raise the limit, in the settings.')
+                    if full := nearly_full(e.store,e.policy,s.session_key,for_owner=requested):
+                        item['nearly_full'] = (full+' Put related follow-ups of your own into one wake and cancel those you no longer need. '
+                                               'Leave everything the owner set or asked for. Only the owner can raise the limit, in the settings.')
                     if args.get('owner_asked') is True and not requested:
                         item['owner_asked_ignored'] = 'wake_turn' if created_in == 'wake_turn' else 'not_owner_turn' if not evidence else 'not_one_shot_or_watcher'
                     return item
