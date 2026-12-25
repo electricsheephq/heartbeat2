@@ -542,8 +542,7 @@ class Tool:
                         base = (replace(w,owner_requested=True) if action == 'update' and w.creator == 'agent'
                                 and not w.trigger_json.get('builtin') and w.parent_wake_id is None
                                 and args.get('owner_asked') is True and evidence and new_kind == 'at' else w)
-                        becomes_endless = (action == 'update' and not runs_until_stopped(w) and runs_until_stopped(replace(w,kind=new_kind))
-                                           and (w.creator == 'user' or asked))
+                        becomes_endless = action == 'update' and not runs_until_stopped(w) and runs_until_stopped(replace(w,kind=new_kind))
                         if becomes_endless:
                             # Only the owner's word makes another reminder of theirs one without an end (#452); else its end stays.
                             base = replace(base,expires_at=None if asked else w.expires_at or e.clock.now()+e.policy.max_lifetime_days*86400)
@@ -839,8 +838,6 @@ class Tool:
         if len(text)>240 and w.status=='proposed' and watcher and len(parts[0])<200:
             # Keep the whole approval line and as much of the filters as fits, rather than cutting at the last sentence.
             text=(parts[0]+' '+parts[1])[:239]+'…'
-        if len(text)>240 and (lasts:='Runs until you stop it.') in parts:  # the owner is to hear this one, so it isn't what gets cut
-            text=' '.join([parts[0],lasts,*(x for x in parts[1:] if x!=lasts)])
         if len(text)>240:
             text=text[:239]
             boundary=text.rfind('. ')

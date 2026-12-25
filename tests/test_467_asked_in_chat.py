@@ -131,7 +131,7 @@ def test_a_one_time_reminder_they_asked_for_can_become_a_daily_one(engine):
     assert asked_in_chat(got) and got.expires_at is None and UNTIL in out['receipt'] and engine.store.get_meta('asked_by:' + w.id)
     w, _ = ask(engine, trigger={'kind': 'at', 'at': 'in 2h'})
     got, _ = change(engine, w, trigger=DAILY)
-    assert not got.owner_requested and got.expires_at is not None
+    assert not got.owner_requested and got.expires_at == w.expires_at
 
 
 @pytest.mark.parametrize('days', [5, 20])
@@ -164,6 +164,17 @@ def test_a_long_receipt_keeps_that_line(engine):
     engine.policy = replace(engine.policy, quiet_hours='22:00-08:00', wake_spacing_minutes=30, timezone='America/Argentina/Buenos_Aires')
     w, out = ask(engine, trigger={'kind': 'cron', 'cron': '0 23 * * *'})
     assert UNTIL in out['receipt'], out['receipt']
+
+
+def test_at_a_limit_and_in_quiet_hours_it_goes_like_one_set_with_pulse_add(engine):
+    w, _ = ask(engine); own, _ = ask(engine, asked=False)
+    assert not policy.holds_messages(w) and policy.holds_messages(own)
+    for x in (w, own): governor.limit_skipped(engine, x, 'daily_message_cap')
+    assert "the owner's reminder" in governor.limit_notice(engine, w) and not governor.limit_notice(engine, own)
+
+
+def test_roles_and_babysitting_never_count(engine):
+    w, _ = ask(engine); assert asked_in_chat(w) and not asked_in_chat(replace(w, babysit=True)) and not asked_in_chat(replace(w, role=True))
 
 
 def test_its_costs_stay_the_agents(engine):

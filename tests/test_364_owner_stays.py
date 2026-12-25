@@ -61,11 +61,11 @@ def test_only_a_changed_time_or_text_keeps_it(engine, added, edit):
 
 
 @pytest.mark.parametrize('edit', [{**LATER, 'note': 'Buy the pills.'}, {'note': 'Buy the pills.'}])
-def test_a_new_text_they_asked_for_keeps_it(engine, added, edit):  # (#467)
-    for asked in (True, False):
-        w = added(); owner_turn(engine)
-        call(engine, {'action': 'update', 'id': w.id, 'owner_asked': asked, **edit})
-        got = engine.store.get_wake(w.id); assert got.note == 'Buy the pills.' and got.agent_edited is not asked
+@pytest.mark.parametrize('asked', [True, False])
+def test_a_new_text_they_asked_for_keeps_it(engine, added, edit, asked):  # (#467)
+    w = added(); owner_turn(engine)
+    call(engine, {'action': 'update', 'id': w.id, 'owner_asked': asked, **edit})
+    got = engine.store.get_wake(w.id); assert got.note == 'Buy the pills.' and bool(got.agent_edited) is not asked
 
 
 def test_a_claim_outside_the_owners_turn_keeps_nothing(engine, added):
