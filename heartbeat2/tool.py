@@ -8,7 +8,7 @@ import logging
 import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
-from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, asked_in_chat, only_owner_ends, runs_until_stopped, goes_first, nearly_full
+from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, asked_in_chat, only_owner_ends, runs_until_stopped, goes_first, nearly_full, one_shot
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone, names_a_clock_time
 from . import governor, serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
@@ -75,6 +75,7 @@ SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 ORPHAN_RESUME_REASONS = frozenset({'session_switched', 'session_reset'})
 ORPHAN_RESUME_DAYS = 7
 ORPHAN_LATE_LIMIT_S = 24 * 3600
+SESSION_OFF = 'HeartBeat is off in this chat, so nothing was set or changed. Only the owner can turn it on again: tell them to send /pulse on, then ask again.'
 NOT_IN_FLIGHT = {'error':'not_in_flight','detail':'respond is only for answering a wake turn; in an ordinary conversation, just reply to the owner (use create/update/cancel to manage wakes).'}
 
 
@@ -82,6 +83,15 @@ def owner_joined(w, flight, session_id):
     """The owner's message reached the turn of a one-time reminder of theirs: "tomorrow at 2" there is as much their word as in a turn of
     theirs (#480). A reaction, a command or a message that still waits is not."""
     return flight is not None and flight.owner_replied and flight.session_id == session_id and flight.wake_id == w.id and owner_class(w)
+
+
+def off_loses(engine, key):
+    """What turning this chat off costs (#485): a one-time wake that is due while it is off is cancelled and doesn't come later; the others skip."""
+    now, once = engine.clock.now(), [w for w in engine.store.list_wakes(key, status='active') if one_shot(w) and not w.trigger_json.get('builtin')]
+    if not once: return ''
+    waiting = sum(w.next_due_at is not None and w.next_due_at <= now or bool(engine.store.list_occurrences(w.id, state='pending')) for w in once)
+    return (f"{len(once)} one-time {'item is' if len(once) == 1 else 'items are'} set here; one that comes due while it is off is lost"
+            + (f", and {waiting} waiting now {'is' if waiting == 1 else 'are'} lost at once" if waiting else '') + '. ')
 
 
 def current_session_key():
@@ -388,7 +398,11 @@ class Tool:
                     e.store.cas_session(s.session_key, {'enabled':s.enabled}, enabled=False)
                     for span in e.store.span_list(s.session_key, open_only=True):
                         e.store.span_close(span, 'session_off')
-                    return {'ok':True,'enabled':False}
+                    where = 'in this chat only' if s.chat_type in {'', 'dm', None} else "in this conversation only (in a group, other people's own reminders can still come)"
+                    return {'ok':True,'enabled':False,'receipt':f'HeartBeat is off {where}: no reminder, watcher or role runs here. '
+                            + (off_loses(e,s.session_key) or 'A one-time reminder that comes due meanwhile is lost. ')
+                            + 'Repeating ones stay set, skip the times in between and go on once it is on again. '
+                            'You cannot turn it on: that takes /pulse on, typed in this chat. Tell them this.'}
                 if action == 'create':
                     if e.store.backend and not e.eligible():
                         return {'error':'non_gateway', 'detail':APP_BACKEND_REFUSAL}
@@ -396,7 +410,7 @@ class Tool:
                         error = self.handoff_target(args['handoff_to'], s.session_key, active_only=not role_source)
                         if error: return error
                     if not s.enabled:
-                        return {'error':'session_off'}
+                        return {'error':'session_off','detail':SESSION_OFF}
                     if retained:
                         occurrence=e.store.get_occurrence(retained.wake_id,retained.dedupe_key)
                         if occurrence and occurrence.error=='grant_revoked':
@@ -519,7 +533,7 @@ class Tool:
                     gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
-                            return {'error':'session_off'}
+                            return {'error':'session_off','detail':SESSION_OFF}
                         if e.store.backend and not e.eligible():
                             return {'error':'non_gateway', 'detail':APP_BACKEND_REFUSAL}
                         if not e.deliverable(s.platform):
