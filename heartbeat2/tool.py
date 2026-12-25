@@ -75,7 +75,16 @@ SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 ORPHAN_RESUME_REASONS = frozenset({'session_switched', 'session_reset'})
 ORPHAN_RESUME_DAYS = 7
 ORPHAN_LATE_LIMIT_S = 24 * 3600
+SESSION_OFF = 'HeartBeat is off in this chat, so nothing was set or changed. Only the owner can turn it on again: tell them to send /pulse on, then ask again.'
 NOT_IN_FLIGHT = {'error':'not_in_flight','detail':'respond is only for answering a wake turn; in an ordinary conversation, just reply to the owner (use create/update/cancel to manage wakes).'}
+
+
+def off_loses(store, key):
+    """What turning this chat off costs: a one-time reminder due while it is off is cancelled and doesn't come later (#485)."""
+    n = sum(w.kind == 'at' for w in store.list_wakes(key, status='active'))
+    if not n: return ''
+    return ('1 one-time reminder is set here; if it comes due while it is off, it is lost. ' if n == 1
+            else f'{n} one-time reminders are set here; any that comes due while it is off is lost. ')
 
 
 def current_session_key():
@@ -382,7 +391,9 @@ class Tool:
                     e.store.cas_session(s.session_key, {'enabled':s.enabled}, enabled=False)
                     for span in e.store.span_list(s.session_key, open_only=True):
                         e.store.span_close(span, 'session_off')
-                    return {'ok':True,'enabled':False}
+                    return {'ok':True,'enabled':False,'receipt':'HeartBeat is off in this chat only: no reminder, watcher or role runs here. '
+                            + (off_loses(e.store,s.session_key) or 'A one-time reminder that comes due meanwhile is lost. ')
+                            + 'Only the owner can turn it on again, with /pulse on. Tell them this.'}
                 if action == 'create':
                     if e.store.backend and not e.eligible():
                         return {'error':'non_gateway', 'detail':APP_BACKEND_REFUSAL}
@@ -390,7 +401,7 @@ class Tool:
                         error = self.handoff_target(args['handoff_to'], s.session_key, active_only=not role_source)
                         if error: return error
                     if not s.enabled:
-                        return {'error':'session_off'}
+                        return {'error':'session_off','detail':SESSION_OFF}
                     if retained:
                         occurrence=e.store.get_occurrence(retained.wake_id,retained.dedupe_key)
                         if occurrence and occurrence.error=='grant_revoked':
@@ -509,7 +520,7 @@ class Tool:
                     gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
                         if not s.enabled:
-                            return {'error':'session_off'}
+                            return {'error':'session_off','detail':SESSION_OFF}
                         if e.store.backend and not e.eligible():
                             return {'error':'non_gateway', 'detail':APP_BACKEND_REFUSAL}
                         if not e.deliverable(s.platform):
