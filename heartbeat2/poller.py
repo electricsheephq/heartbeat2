@@ -1537,14 +1537,15 @@ class Poller:
             if session.last_human_at is None or not session.episode_id: return
             wid=wake_id(key)
             w=s.get_wake(wid)
-            if session.platform in LOCAL_SURFACES and (w is None or w.status not in OWN_TIME_SCHEDULE_STATUSES):
+            if w is not None and w.session_key!=key: w=None  # It stayed with the chat this one was folded into (#429).
+            if w is None or session.platform in LOCAL_SURFACES and w.status not in OWN_TIME_SCHEDULE_STATUSES:
                 # A folded chat can already have a live schedule under its younger wake ID.
                 schedules=[item for item in s.list_wakes(session.session_key)
                            if item.trigger_json.get('own_time') and item.status_reason!='folded_own_time']
                 fallback=w if w is not None and w.status_reason!='folded_own_time' else next(iter(schedules),None)
                 w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
             if w is None:
-                while s.get_wake(wid) is not None: wid+='_'  # Its old wake stayed with the chat it was folded into (#429).
+                while s.get_wake(wid) is not None: wid+='_'
                 s.create_wake(Wake(session.session_key,note,'self',id=wid,
                     platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
                     armed_session_id=session.current_session_id,creator='user',title='Own time',reason='Own time.',
@@ -1566,10 +1567,10 @@ class Poller:
                 # The normal own-time rearm would otherwise hide the old wake ending from spans().
                 self.close_wake_span(w.id, 'wake_inactive')
         # A live schedule with today's note and rhythm needs nothing.
-        settled={w.id for w in s.list_wakes(own_time=True) if w.status in OWN_TIME_SCHEDULE_STATUSES and w.note==note
+        settled={w.session_key for w in s.list_wakes(own_time=True) if w.status in OWN_TIME_SCHEDULE_STATUSES and w.note==note
                  and w.trigger_json.get('hours')==hours and w.trigger_json.get('floor',floor)==floor}
         for chat in chats:
-            if chat.last_human_at is None or not chat.episode_id or wake_id(chat.session_key) in settled: continue
+            if chat.last_human_at is None or not chat.episode_id or chat.session_key in settled: continue
             self.step(lambda: arrange(chat.session_key))
 
     def close_wake_span(self, wake_id, reason):
