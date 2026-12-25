@@ -61,13 +61,14 @@ def test_a_repeating_reminder_is_named_and_keeps_its_next_time(engine, worked):
     assert owner(engine).count(w.id) == 1 and w.id not in owner(engine)
 
 
-@pytest.mark.parametrize('order', ['message, stop, end', 'message, end, stop', 'stop, end', 'end', 'earlier message, end', 'message, new, end', "a bot's message, end"])
+@pytest.mark.parametrize('order', ['message, stop, end', 'message, stop button, end', 'message, stop sent, end', 'message, end, stop', 'stop, end', 'end', 'earlier message, end', 'message, new, end', "a bot's message, end"])
 def test_a_turn_the_owner_really_stopped_stays_silent(engine, order):
     if order.startswith('earlier'): admit(engine, mid='early', text='hello')
     w = running(engine, worked=True)
     for step in order.split(', '):
         if step == 'message': admit(engine, mid='voice', text='')
-        if step == 'stop': admit(engine, mid='s', text='/stop'); stop(engine)
+        if step in {'stop', 'stop sent'}: admit(engine, mid='s', text='/stop')  # Hermes can report the stop after the turn's end
+        if step in {'stop', 'stop button'}: stop(engine)
         if step == 'new': admit(engine, mid='n', text='/new')
         if step == "a bot's message":
             from types import SimpleNamespace as N
@@ -76,6 +77,13 @@ def test_a_turn_the_owner_really_stopped_stays_silent(engine, order):
     if order != 'message, end, stop':  # Stop sent after the turn was interrupted stops the next one.
         assert got(engine, w)[1] in {'interrupted:owner_interrupted', 'interrupted:interrupted'}
         if 'new' not in order: assert 'cut off' not in owner(engine)
+
+
+def test_a_repeating_one_that_already_gave_its_answer_is_not_named(engine):
+    w = running(engine, worked=True, kind='every', trigger_json={'every': '1d'}, base_interval_s=86400, eff_interval_s=86400)
+    engine.tool.handle({'action': 'respond', 'outcome': 'progress', 'notify': False, 'summary': 'Checked it.'}, session_id='sid')
+    admit(engine, mid='voice', text=''); end(engine)
+    assert w.id not in owner(engine) and got(engine, w)[0] == 'active'
 
 
 def test_one_that_already_gave_its_answer_is_not_repeated(engine):

@@ -1561,7 +1561,7 @@ class Intake:
                 if not s.backend and interrupted and 'gateway_shutdown' in reason: cause='restart'
                 if reason=='new_command': cause='session_reset'
                 # A voice note or photo interrupts the turn under the same reason as /stop (#458). Only /stop is a wish for silence.
-                if owner_interrupt and not s.backend and self.owner_wrote.get(key,0)>(o.started_at or 0)>self.owner_stops.get(key,0):
+                if owner_interrupt and self.owner_wrote.get(key,0)>(o.started_at or 0)>self.owner_stops.get(key,0):
                     cause='owner_message'
                 if s.backend and interrupted:
                     if reason in {'interrupted_by_system(turn_liveness_watchdog)',
