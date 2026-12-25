@@ -1,7 +1,8 @@
 """Weeks of an owner's repeating reminders at random: each comes once at every time it was set for, until the owner stops it.
 
 The times are worked out here from the words the owner used; the engine is never asked. HB2_DAYS_SEEDS=1000-2000 runs more of them.
-The owner also runs one by hand, or gives it another time; after a few silent runs in a row a daily one still comes every day."""
+The owner also runs one by hand, or gives it another time; after a few silent runs in a row a daily one still comes every day.
+The daily limit of messages is out of the way here: it holds reminders back, and the owner is told."""
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -46,7 +47,7 @@ class World:
         if self.engine:  # The next process: it knows nothing of the turns the last one ran.
             self.engine.close(); self.store.close(); clear_gateway_turn_registry(); vars(sys).pop('_heartbeat2_process_nonce', None)
         self.store = Store(self.home / 'plugin-data/heartbeat2/pulse.db', self.clock)
-        self.engine = Poller(self.ctx, self.store, Policy.from_settings(dict(quiet_hours=self.quiet, timezone=self.zone), clock=self.clock), self.clock,
+        self.engine = Poller(self.ctx, self.store, Policy.from_settings(dict(quiet_hours=self.quiet, timezone=self.zone, max_messages_per_day=40), clock=self.clock), self.clock,
                              session_key_fn=lambda: KEY, paused=lambda: False, jitter=lambda: 0, compression_tip=lambda sid: sid)
 
     def owner(self, do=lambda: None):
@@ -109,7 +110,9 @@ class World:
             for h in sorted((hour + k) % 24 for k in range(0, 24, step)):
                 at = datetime(day.year, day.month, day.day, h, minute, tzinfo=self.tz) + timedelta(days=n)
                 if at.timestamp() > since and (form != 'weekdays' or at.weekday() < 5): out.append(at.timestamp())
-        begin = [f'{datetime.fromtimestamp(t, self.tz):%a %d %b %H:%M}' for t in out[:8]].index(said)
+        # The confirmation may be up to an hour off on the night the clocks change (#495).
+        said = datetime.strptime(f'{said} {day.year}', '%a %d %b %H:%M %Y').replace(tzinfo=self.tz).timestamp()
+        begin = min(range(8), key=lambda n: abs(out[n] - said)); assert abs(out[begin] - said) <= 3600
         return out[begin::{'2d': 2, '7d': 7}.get(form, 1)]
 
     def answer(self):
@@ -158,9 +161,11 @@ class World:
                 if c < self.end - LATE_S and not any(t <= c < t + LATE_S for t in due + hand):
                     self.faults.append((c, f'{wid} ({form} at {clock}) came at {datetime.fromtimestamp(c, self.tz):%a %d %b %H:%M %Z}, for no time it was set for'))
         self.engine.close(); self.store.close()
-        # Every few hours is counted in hours that pass, so on the day the clocks change its times move by up to one hour.
+        # Every few hours is counted in hours that pass, so on the day the clocks change its times move by up to one hour. A time in the hour
+        # that is skipped or comes twice moves or doubles for every form (#495).
         hourly = {line.split()[5] for _, line in self.log if re.search(r' (set|now) w_\w+ (8h|12h) ', line)}
-        return [(t, text) for t, text in self.faults if not (text.split()[0] in hourly and (self.changes(t) or 'came 0 times' in text and self.slowed(text.split()[0], t)))]
+        return [(t, text) for t, text in self.faults if not (self.changes(t) and (text.split()[0] in hourly or datetime.fromtimestamp(t, self.tz).hour < 4)
+                or text.split()[0] in hourly and 'came 0 times' in text and self.slowed(text.split()[0], t))]
 
     def slowed(self, wid, t):
         """Three runs in a row without a result: one that comes several times a day then comes less often, until a run has something to say."""
