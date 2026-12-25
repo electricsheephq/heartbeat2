@@ -78,6 +78,19 @@ def owner_replied(wake):
     return {'ignored_streak':0} if wake.status=='paused' and wake.status_reason=='governor:ignored' else {}
 
 
+def first_cron(engine,wake,minimum):
+    """The next cron time from now on. The minimum gap of the owner's reminder holds between two of its own times, as in `time_due`: setting,
+    resuming or running it shortly before one never drops that one (#481). The agent's own wakes keep the gap from now."""
+    now,expr,tz=engine.clock.now(),wake.trigger_json['cron'],engine.policy.resolved_timezone()
+    if not only_owner_ends(wake) or not minimum: return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum or 0)
+    last=None
+    for o in engine.store.list_occurrences(wake.id):
+        if o.state=='skipped' or not o.dedupe_key.startswith('t:'): continue
+        try: last=max(last or 0,float(o.dedupe_key[2:]))
+        except ValueError: last=now  # an unknown time counts as just now
+    return next_cron(expr,now=now if last is None else max(now,last+minimum-.000001),timezone=tz)
+
+
 def begin_again(engine,wake):
     """The same word answers its earlier messages: none counts as ignored later, nor against its share of useful runs."""
     s=engine.store
@@ -148,7 +161,7 @@ def owner_answer(engine,wake,answer):
             updates['base_interval_s']=max(w.base_interval_s or p.interval_floor(w),interval)
         if w.kind in RECURRING_KINDS:
             updates['eff_interval_s']=interval
-            updates['next_due_at']=(next_cron(w.trigger_json['cron'],now=engine.clock.now(),timezone=p.resolved_timezone(),minimum_interval_s=interval)
+            updates['next_due_at']=(first_cron(engine,w,interval)
                 if w.kind=='cron' else next_every(engine.clock.now(),interval,anchor=w.trigger_json.get('at') if w.kind=='every' else None,timezone=p.resolved_timezone(),since=w.next_due_at,**engine.timing(w)))
         if answer=='slow' and w.kind in PROBE_KINDS:
             interval=max(p.probe_floor_seconds,parse_duration(w.trigger_json.get('check_every',p.probe_floor_seconds)))
@@ -211,7 +224,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
 
             def next_due(minimum):
                 if scheduled is None:
-                    return next_cron(expr,now=now,timezone=tz,minimum_interval_s=minimum)
+                    return first_cron(engine,w,minimum)
                 # The poller took up this tick at created_at; time_due measured from the same moment, so a turn that
                 # started late (chat spacing, a busy chat, a hold) doesn't push the next tick back.
                 picked_up=anchor.created_at or scheduled

@@ -1409,6 +1409,8 @@ class Poller:
                     # Pending rows absorb the tick unless all are unheld manual runs that spent an ack attempt.
                     if all(o.dedupe_key.startswith(RUN_KEY_PREFIX) and o.attempt>=1 and o.held_since is None
                            and int(s.get_meta('accepted:'+o.id) or 0)>=1 for o in pending_rows):
+                        # Left out ahead of time after silent runs, then promised again by resume, keep or another schedule (#497).
+                        s.connection.execute("DELETE FROM occurrences WHERE wake_id=? AND dedupe_key=? AND state='skipped' AND error='governor'",(w.id,due.dedupe_key))
                         if s.add_occurrence(w.id,due.dedupe_key,state=due.state):
                             for o in pending_rows:
                                 s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',
