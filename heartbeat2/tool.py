@@ -561,7 +561,8 @@ class Tool:
                             return {'error':'too_old','detail':f'This reminder is older than {e.policy.max_lifetime_days:g} days, so it can\'t become a '
                                     f'watcher or a one-time wake. Create a new one, then cancel {w.id}.'}
                         runs = (args.get('until') or {}).get('max_fires')
-                        if action == 'update' and type(runs) is int and 0 < runs <= w.fires:
+                        if (action == 'update' and runs_until_stopped(w) and new_kind in RECURRING_KINDS
+                                and type(runs) is int and runs != w.max_fires and 0 < runs <= w.fires):
                             return {'error':'already_run','detail':f'max_fires counts every run since it was set, and {w.id} has run {w.fires} times. '
                                     f'For {runs} more, set max_fires to {w.fires+runs}.'}
                         late_due = self.orphan_due(w) if orphan else None

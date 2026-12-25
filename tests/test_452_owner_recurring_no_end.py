@@ -162,6 +162,20 @@ def test_three_more_times_is_counted_from_now(engine):
     assert engine.store.get_wake(w.id).status != 'active' and engine.store.get_wake(w.id).fires == 8
 
 
+@pytest.mark.parametrize('kind, limit', [('at', 1), ('every', 3)])
+def test_the_agents_own_count_is_not_questioned(engine, kind, limit):
+    session(engine, busy_since=None, busy_epoch=None); owner_turn(engine)
+    w = arm(engine, creator='agent', kind=kind, max_fires=limit, next_due_at=engine.clock.now() + 3600)
+    engine.store.cas_wake(w.id, 'active', fires=limit)
+    out = engine.tool.handle({'action': 'update', 'id': w.id, 'note': 'New note', 'until': {'max_fires': limit}}, session_id='sid')
+    assert out.get('ok') and engine.store.get_wake(w.id).note == 'New note', out
+
+
+def test_the_owners_unchanged_count_is_not_questioned(engine):
+    w, _ = add(engine); owner_turn(engine); engine.store.cas_wake(w.id, 'active', fires=3, max_fires=3)
+    assert engine.tool.handle({'action': 'update', 'id': w.id, 'title': 'Tablet', 'until': {'max_fires': 3}}, session_id='sid').get('ok')
+
+
 def test_an_end_set_in_chat_ends_it_on_that_day(engine):
     w, _ = add(engine); owner_turn(engine)
     assert engine.tool.handle({'action': 'update', 'id': w.id, 'until': {'expires': 'in 5d'}, 'owner_asked': True}, session_id='sid').get('ok')
