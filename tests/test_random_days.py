@@ -111,8 +111,9 @@ class World:
                 at = datetime(day.year, day.month, day.day, h, minute, tzinfo=self.tz) + timedelta(days=n)
                 if at.timestamp() > since and (form != 'weekdays' or at.weekday() < 5): out.append(at.timestamp())
         # The confirmation may be up to an hour off on the night the clocks change (#495).
-        said = datetime.strptime(f'{said} {day.year}', '%a %d %b %H:%M %Y').replace(tzinfo=self.tz).timestamp()
-        begin = min(range(8), key=lambda n: abs(out[n] - said)); assert abs(out[begin] - said) <= 3600
+        # It names a time in the hour that comes twice only once: either may be meant.
+        said = datetime.strptime(f'{said} {day.year}', '%a %d %b %H:%M %Y').replace(tzinfo=self.tz); said = [said.replace(fold=n).timestamp() for n in (0, 1)]
+        off = lambda n: min(abs(out[n] - x) for x in said); begin = min(range(8), key=off); assert off(begin) <= 3600
         return out[begin::{'2d': 2, '7d': 7}.get(form, 1)]
 
     def answer(self):
