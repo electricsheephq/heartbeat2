@@ -693,6 +693,9 @@ class Tool:
                     item={'ok':True,'armed':w.status=='active','wake':asdict(w),'clamped':clamps,'cache':self.cache_result(w)}
                     if 'handoff_to' in args: item['handoff_to'] = args['handoff_to']
                     if action in {'update','resume'}: item['receipt']=self.receipt(w,s)
+                    if action == 'update' and asked and w.creator == 'agent' and w.kind in {'every','cron'} and not w.owner_requested and not w.role:
+                        item.update(owner_asked_ignored='set_by_you', detail='It stays a wake of your own, with its end. If the owner wants it to '
+                                    f'last until they stop it, create it anew with owner_asked=true and cancel {w.id}.')
                     if pause_until is not None and (notice := pause_skip_notice(e, w, pause_start, pause_until)):
                         item['skips'], item['receipt'] = notice
                     results.append(item)

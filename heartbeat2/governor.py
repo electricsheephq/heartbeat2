@@ -86,7 +86,8 @@ def begin_again(engine,wake):
         if o.delivered and not s.get_meta('ignored:'+o.id): s.set_meta('engaged:'+o.id,'1')
 
 
-LIMIT_SETTINGS={'daily_message_cap':('max_messages_per_day','messages'),'daily_model_cap':('max_model_wakes_per_day','turns')}
+LIMIT_SETTINGS={'daily_message_cap':('max_messages_per_day','messages'),'daily_model_cap':('max_model_wakes_per_day','turns'),
+                'daily_cost_cap':('daily_cost_limit_usd','dollars for turns the agent started')}
 
 
 def reminder_name(wake):

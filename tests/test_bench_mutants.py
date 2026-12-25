@@ -18,7 +18,7 @@ FLOCK=('heartbeat2/poller.py','            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOC
 MUTANTS={
     'governor_pause_off':[('heartbeat2/governor.py','    if rule: pause(engine,w,rule)','    if False: pause(engine,w,rule)')],
     'caps_off':[('heartbeat2/poller.py',"        if cap and not is_keep_warm(w) and not (cap=='daily_message_cap' and message_held) and not (owner_class(w) and one_shot(w)):",'        if False:')],
-    'mute_class_regress':[('heartbeat2/policy.py','unanswered_count >= self.max_unanswered and not owner_class(wake)', 'unanswered_count >= self.max_unanswered and not is_owner(wake)')],
+    'mute_class_regress':[('heartbeat2/policy.py','unanswered_count >= self.max_unanswered and not goes_first(wake)', 'unanswered_count >= self.max_unanswered and not (is_owner(wake) or agreed_watcher(wake))')],
     'dm_only_off':[('heartbeat2/policy.py','        if dm_only_refuses(store, self, session or Session(session_key, platform, chat_type)):','        if False:')],
     'replay_slots':[('heartbeat2/poller.py',"                    if s.get_meta('restart_due:'+w.id):\n",
                      "                    if w.kind in RECURRING_KINDS and due.state=='pending':\n"

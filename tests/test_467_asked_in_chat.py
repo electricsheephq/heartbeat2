@@ -104,7 +104,7 @@ def test_the_agent_cannot_end_it_from_its_wake(engine):
                          ids=['text', 'time', 'end'])
 def test_what_the_owner_asks_to_change_leaves_it_theirs(engine, args):
     w, _ = ask(engine); got, out = change(engine, w, owner_asked=True, **args)
-    assert out.get('ok') and policy.owner_recurring(got) and got.expires_at is None and governor.stays_unanswered(got)
+    assert out.get('ok') and policy.owner_recurring(got) and got.expires_at is None and governor.stays_unanswered(got) and 'owner_asked_ignored' not in out
 
 
 def test_what_the_agent_changes_by_itself_makes_it_the_agents_but_never_ends_it(engine):
@@ -121,8 +121,9 @@ def test_a_new_text_for_one_set_with_pulse_add(engine):
 
 def test_an_idea_of_its_own_is_not_made_the_owners_later(engine):
     w, _ = ask(engine, asked=False)
-    got, _ = change(engine, w, note='Every day, as you said.', owner_asked=True)
+    got, out = change(engine, w, note='Every day, as you said.', owner_asked=True)
     assert not got.owner_requested and got.expires_at is not None and not engine.store.get_meta('asked_by:' + w.id)
+    assert out['owner_asked_ignored'] == 'set_by_you' and f'cancel {w.id}' in out['detail']
 
 
 def test_a_one_time_reminder_they_asked_for_can_become_a_daily_one(engine):
@@ -171,6 +172,24 @@ def test_at_a_limit_and_in_quiet_hours_it_goes_like_one_set_with_pulse_add(engin
     assert not policy.holds_messages(w) and policy.holds_messages(own)
     for x in (w, own): governor.limit_skipped(engine, x, 'daily_message_cap')
     assert "the owner's reminder" in governor.limit_notice(engine, w) and not governor.limit_notice(engine, own)
+
+
+def test_a_run_the_spending_limit_skips_is_named(engine):
+    w, _ = ask(engine); engine.policy = replace(engine.policy, daily_cost_limit_usd=2.0)
+    engine.clock.advance(w.next_due_at - engine.clock.now() + 1)
+    engine.store.add_agent_spend(engine.store.get_wake(ask(engine, asked=False)[0].id), 'x', engine.policy.resolved_timezone(), 2_500_000, 0)
+    n = len(engine.ctx.calls); engine.tick(); assert len(engine.ctx.calls) == n
+    assert '2.0 dollars for turns the agent started (daily_cost_limit_usd) was used up' in governor.limit_notice(engine, w)
+
+
+def test_a_closed_app_window_and_a_lost_answer_treat_it_as_the_owners(engine):
+    from heartbeat2.notifier import _accepted_notice_eligible
+    w, _ = ask(engine); own, _ = ask(engine, asked=False)
+    assert _accepted_notice_eligible(w) and not _accepted_notice_eligible(own)
+    for x, says in ((w, True), (own, False)):
+        engine.store.set_meta('notice:' + KEY, ''); o = engine.store.add_occurrence(x.id, 't:1')
+        engine.name_unanswered(engine.store.get_wake(x.id), engine.store.list_occurrences(x.id)[-1])
+        assert ('the owner asked for' in engine.store.get_meta('notice:' + KEY)) is says
 
 
 def test_roles_and_babysitting_never_count(engine):

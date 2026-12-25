@@ -2523,12 +2523,12 @@ class Poller:
     def name_unanswered(self,w,o):
         """Leave the agent one notice about a turn that ended without `respond`; for a repeating wake, one until a run is answered.
 
-        A repeating wake is named whoever made it: the owner may have asked the agent for it, and that isn't stored. Not the
+        A repeating wake is named whoever made it: the owner may have asked for it without the agent saying so. Not the
         agent's own watchers and silence checks, roles and built-ins, nor where the wake or the chat was stopped meanwhile."""
         s,chat,mark=self.store,self.store.get_session(w.session_key),'unanswered:'+w.id
         if s.backend or chat is None or chat.platform not in MESSAGING_PLATFORMS or not chat.enabled or w.status!='active': return
         if w.role or w.trigger_json.get('builtin'): return
-        asked=lambda x:x is not None and (owner_class(x) or agreed_watcher(x))
+        asked=lambda x:x is not None and goes_first(x)
         if one_shot(w):
             if asked(w): return  # retry_unanswered brings it back, or has said so.
             what,again,once='one-time wake',' and will not run again',''

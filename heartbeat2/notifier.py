@@ -101,7 +101,7 @@ def notifier_for(engine):
 import json
 import uuid
 from datetime import datetime, timedelta
-from .policy import LOCAL_SURFACES, agreed_watcher, is_keep_warm, owner_class
+from .policy import LOCAL_SURFACES, goes_first, is_keep_warm
 from .schedule import local_day
 from .store import FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, hermes_call
 from .model import Wake
@@ -163,7 +163,7 @@ def held_wakes(engine, key, *, include_paused=False):
 
 
 def _accepted_notice_eligible(wake):
-    return owner_class(wake) or agreed_watcher(wake) or wake.urgent
+    return goes_first(wake) or wake.urgent
 
 
 def _backend_notice_deadlines(store, rows, data):

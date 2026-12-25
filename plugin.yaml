@@ -136,7 +136,7 @@ config_schema:
     default: 0
     min: 0
     label: "Daily priced-spend limit for the agent's own turns (USD)"
-    description: "0 = none. Checked before each of the agent's own turns: once today's priced spend on turns it started reaches this, they stop until tomorrow. It is not a hard ceiling on a turn already running. Your own reminders still fire. Unpriced routes are not counted; /pulse status shows how many calls were unpriced."
+    description: "0 = none. Checked before each of the agent's own turns: once today's priced spend on turns it started reaches this, they stop until tomorrow. It is not a hard ceiling on a turn already running. Your own reminders still fire; a recurring one you asked for in chat is skipped, and the agent tells you with your next message. Unpriced routes are not counted; /pulse status shows how many calls were unpriced."
   role_turns_per_day_default:
     type: int
     default: 6
