@@ -231,7 +231,7 @@ def test_a_reminder_whose_turn_ends_without_an_answer_comes_back_and_finally_say
         assert engine.store.get_wake(w.id).status == 'active'
         engine.tick(); assert len(engine.ctx.calls) == n + 1
         assert (f'ended without an answer ({n}×)' in engine.ctx.calls[-1][0]) == bool(n) and 'you put it off' not in engine.ctx.calls[-1][0]
-        start(engine)
+        start(engine); request(engine)
         assert close(engine, 'The tool is blocked, but: call the pharmacy.') == '[SILENT]'
         engine.clock.advance(601)
     assert engine.store.get_wake(w.id).status == 'done'
@@ -316,7 +316,7 @@ def test_a_put_off_that_would_come_back_after_the_wake_expires_is_refused(engine
 def test_put_offs_and_unanswered_turns_have_their_own_limits(engine):
     w = arm(engine, owner_requested=True)
     for _ in range(UNANSWERED_MAX):
-        engine.tick(); start(engine); close(engine); engine.clock.advance(601)
+        engine.tick(); start(engine); request(engine); close(engine); engine.clock.advance(601)
     engine.tick(); start(engine); assert 'later' in respond(engine, next_check='10m'); close(engine)
     assert engine.put_offs_left(engine.store.get_wake(w.id)) == LATER_MAX - 1
 
