@@ -79,7 +79,7 @@ def owner_answer(engine,wake,answer):
         if w.kind in RECURRING_KINDS:
             updates['eff_interval_s']=interval
             updates['next_due_at']=(next_cron(w.trigger_json['cron'],now=engine.clock.now(),timezone=p.resolved_timezone(),minimum_interval_s=interval)
-                if w.kind=='cron' else next_every(engine.clock.now(),interval,anchor=w.trigger_json.get('at') if w.kind=='every' else None,timezone=p.resolved_timezone(),**engine.timing(w)))
+                if w.kind=='cron' else next_every(engine.clock.now(),interval,anchor=w.trigger_json.get('at') if w.kind=='every' else None,timezone=p.resolved_timezone(),since=w.next_due_at,**engine.timing(w)))
         if answer=='slow' and w.kind in PROBE_KINDS:
             interval=max(p.probe_floor_seconds,parse_duration(w.trigger_json.get('check_every',p.probe_floor_seconds)))
             interval=max(interval,min(interval*2,p.noop_max_backoff_hours*3600,w.pacing_max_s or float('inf')))
@@ -118,14 +118,14 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
         from .cache import interval
         eff=interval(w,eff,ttl,floor)
         updates['eff_interval_s']=eff
+        try:
+            scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
+        except ValueError:
+            scheduled=None
         if w.kind=='cron':
             expr=w.trigger_json['cron']
             now=engine.clock.now()
             tz=p.resolved_timezone()
-            try:
-                scheduled=float(fire.dedupe_key[2:]) if fire is not None and fire.dedupe_key.startswith('t:') else None
-            except ValueError:
-                scheduled=None
             anchor=fire
             if scheduled is not None:
                 # While this turn ran, the poller may have queued a newer tick of this wake and set next_due from it.
@@ -176,13 +176,18 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
         else:
             updates['next_due_at']=next_every(engine.clock.now(),eff,
                 anchor=w.trigger_json.get('at') if w.kind=='every' else None,
-                timezone=p.resolved_timezone(),jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),**engine.timing(w))
+                timezone=p.resolved_timezone(),jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),
+                since=w.next_due_at if scheduled is None else scheduled,**engine.timing(w))
             if not_after is not None: updates['next_due_at']=min(updates['next_due_at'],not_after)
     if updates:
         s.cas_wake(w.id,w.status,expected_version=w.version,**updates)
         w=s.get_wake(w.id)
-    rule=pause_rule(engine,w,ignore_idle=fire is not None and new_gate_work(s,fire))
-    if rule: pause(engine,w,rule)
+    check(engine,w,ignore_idle=fire is not None and new_gate_work(s,fire))
+
+
+def check(engine,w,*,ignore_idle=False):
+    """Pause a wake whose record breaks a rule. Its next time stays as it is."""
+    if w.status=='active' and (rule:=pause_rule(engine,w,ignore_idle=ignore_idle)): pause(engine,w,rule)
 
 
 def new_gate_work(store,occurrence):
@@ -340,7 +345,8 @@ def settle_ignored(engine):
             w=s.get_wake(o.wake_id)
             s.cas_wake(w.id,w.status,expected_version=w.version,ignored_streak=w.ignored_streak+1)
             engine.ledger(w,ignored=1)
-            engine.evaluate(s.get_wake(w.id),lambda:apply(engine,s.get_wake(w.id)))
+            # No reply says nothing about when to come next: planning again from now, hours later, moved the next time (#444).
+            engine.evaluate(s.get_wake(w.id),lambda:check(engine,s.get_wake(w.id)))
 
 
 def hint(engine,wake):

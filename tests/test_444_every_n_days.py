@@ -20,6 +20,11 @@ def shown(stamp):
     return datetime.fromtimestamp(stamp, timezone.utc).strftime('%d %H:%M')
 
 
+def go(engine, stamp):
+    engine.clock.advance(stamp - engine.clock.now())
+    return stamp
+
+
 def arm(engine, every='2d', at='21:05', **trigger):
     engine.policy = replace(engine.policy, quiet_hours='', timezone='UTC', max_unanswered=99, wake_spacing_minutes=0,
                             ignored_pause_after=99, max_lifetime_days=60)
@@ -27,7 +32,9 @@ def arm(engine, every='2d', at='21:05', **trigger):
     admit(engine, mid='add', text='/pulse add')
     engine.intake.pre_llm_call(session_id='sid', turn_id='add', user_message='x', platform='telegram')
     trigger = trigger or {'kind': 'every', 'every': every, **({'at': at} if at else {})}
-    made = call(engine, {'action': 'create', 'note': 'Take the medicine.', 'trigger': trigger})
+    made = call(engine, {'action': 'create', 'note': 'Take the medicine.', 'trigger': trigger, 'until': {'expires': 'in 50d'}})
+    engine.intake.on_session_end(session_id='sid', turn_id='add', completed=True, failed=False, interrupted=False)
+    engine.tick()
     return engine.store.get_wake(made['wake']['id'])
 
 
@@ -68,7 +75,7 @@ def test_with_no_reply_a_weekly_cron_comes_once_a_week(engine):
 
 def test_the_agents_own_next_check_stands_when_nobody_replies(engine):
     wake = arm(engine, '2h', None)
-    engine.clock.value = wake.next_due_at
+    go(engine, wake.next_due_at)
     engine.tick(); start(engine); finish(engine, next_check='20h')
     due = engine.store.get_wake(wake.id).next_due_at
     assert due - engine.clock.now() >= 19 * 3600
@@ -80,7 +87,7 @@ def test_the_agents_own_next_check_stands_when_nobody_replies(engine):
 def test_a_late_turn_does_not_move_its_days(engine, late_h, days):
     wake = arm(engine)
     due = wake.next_due_at
-    engine.clock.value = due + late_h * 3600
+    go(engine, due + late_h * 3600)
     engine.tick(); start(engine)
     assert engine.store.get_wake(wake.id).next_due_at == due + days * DAY
     finish(engine)
@@ -90,14 +97,14 @@ def test_a_late_turn_does_not_move_its_days(engine, late_h, days):
 @pytest.mark.parametrize('answer, days', [({}, 2), ({'next_check': '3d'}, 3)])
 def test_a_turn_that_ends_after_midnight_does_not_bring_it_back_the_same_day(engine, answer, days):
     wake = arm(engine, at='23:55')
-    due = engine.clock.value = wake.next_due_at
+    due = go(engine, wake.next_due_at)
     engine.tick(); start(engine); engine.clock.advance(900); finish(engine, **answer)
     assert engine.store.get_wake(wake.id).next_due_at == due + days * DAY
 
 
 def test_an_owner_writing_the_next_day_does_not_bring_it_sooner(engine):
     wake = arm(engine)
-    due = engine.clock.value = wake.next_due_at
+    due = go(engine, wake.next_due_at)
     engine.tick(); start(engine); finish(engine)
     engine.clock.advance(5 * 3600)
     admit(engine, mid='r', text='done')
@@ -109,11 +116,11 @@ def test_an_owner_writing_the_next_day_does_not_bring_it_sooner(engine):
 @pytest.mark.parametrize('how', ['resume', 'keep'])
 def test_a_weekly_wake_keeps_its_weekday_after_a_pause(engine, how):
     wake = arm(engine, '7d')
-    due = engine.clock.value = wake.next_due_at
+    due = go(engine, wake.next_due_at)
     engine.tick(); start(engine); finish(engine)
     wake = engine.store.get_wake(wake.id)
     governor.pause(engine, wake, 'ignored')
-    engine.clock.value = due + 10 * DAY  # three days after the time the pause skipped
+    go(engine, due + 10 * DAY)  # three days after the time the pause skipped
     wake = engine.store.get_wake(wake.id)
     if how == 'keep':
         assert governor.owner_answer(engine, wake, 'keep') == {'ok': True}
