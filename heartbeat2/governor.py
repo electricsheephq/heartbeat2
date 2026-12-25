@@ -245,12 +245,12 @@ def finish(engine,wake,occurrence,*,owner_replied=False):
             engine.ledger(w,**counts)
             return
         useful=value(engine,occurrence)
-        rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change' or settled_this_time(w,occurrence)
+        rest=w.trigger_json.get('own_time') and occurrence.outcome=='no_change'
         # "Every 30 minutes until I've called": once that is settled, more silent turns are idling, and the owner is asked.
         if only_owner_ends(w) and occurrence.outcome=='done' and not occurrence.delivered: useful=0
         # Wake totals and ledger message slots count attempts, even if the gateway later refuses delivery.
         s.cas_wake(w.id,w.status,expected_version=w.version,
-            noop_streak=0 if useful else w.noop_streak if new_gate_work(s,occurrence) else w.noop_streak+int(not rest),
+            noop_streak=0 if useful or settled_this_time(w,occurrence) else w.noop_streak if new_gate_work(s,occurrence) else w.noop_streak+int(not rest),
             error_streak=0,delivered=w.delivered+int(occurrence.delivered),
             **{k:getattr(w,k)+v for k,v in engine.usage_counts(occurrence).items()})
         engine.ledger(w,noops=1-useful,valuable=useful,delivered=int(occurrence.delivered),
