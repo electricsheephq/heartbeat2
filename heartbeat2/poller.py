@@ -1852,13 +1852,14 @@ class Poller:
         if now-session.last_human_at>=after:
             s.add_occurrence(w.id,'s:'+session.episode_id)
 
-    def message_hold_reason(self,w,s):
-        """The agent's recurring work, watchers and own one-time wakes may continue while their messages are held."""
+    def message_hold_reason(self,w,s,o=None):
+        """The agent's recurring work, watchers and own one-time wakes may continue while their messages are held. `o` is the run it is
+        about: quiet hours don't hold what a reminder the owner asked for says at the time they named (#475)."""
         if s is None or not (holds_messages(w) or is_promise(w)):
             return ''
-        from .commands import quiet_until
+        from .commands import quiet_until, wake_quiet_until
         # Quiet hours hold a one-time wake itself (gate), not its message.
-        if holds_messages(w) and quiet_until(self,s.session_key,urgent=w.urgent) is not None:
+        if holds_messages(w) and (quiet_until(self,s.session_key,urgent=w.urgent) if o is None else wake_quiet_until(self,w,self.due_at(w,o))) is not None:
             return 'quiet_hours'
         if self.policy.unanswered_gate(w,s.unanswered_count):
             return 'unanswered'
@@ -1975,7 +1976,7 @@ class Poller:
         # gates still apply. Other wakes retain the existing hold/drop ordering.
         from .commands import wake_quiet_until
         quiet=wake_quiet_until(self,w,self.due_at(w,o))
-        message_held='' if quiet is not None and is_promise(w) else self.message_hold_reason(w,s)
+        message_held='' if quiet is not None and is_promise(w) else self.message_hold_reason(w,s,o)
         if quiet is not None and not message_held:
             return 'quiet_hours',w.kind not in RECURRING_KINDS,quiet if math.isfinite(quiet) else None
         mute=self.policy.unanswered_gate(w,s.unanswered_count)
@@ -2086,7 +2087,7 @@ class Poller:
         if cache_line is None:
             cache_line='' if s.connection.in_transaction else self.cache_line(w)
         held_by=o.error  # Claim clears the stored deferral; retain it for this prompt.
-        message_held=self.message_hold_reason(w,session)
+        message_held=self.message_hold_reason(w,session,o)
         if is_keep_warm(w):
             # A keep-warm ping never speaks, whatever holds apply.
             if not o.force_silent and not s.update_occurrence(w.id,o.dedupe_key,'pending',force_silent=True): return
