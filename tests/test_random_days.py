@@ -37,7 +37,7 @@ class World:
         self.clock = FakeClock(begin.timestamp()); self.end = self.clock.now() + r.randint(18, 45) * 86400
         self.quiet = r.choice(['22:00-08:00', '22:00-08:00', '', '23:30-06:15', '12:00-14:00'])
         self.replies = r.choice([0, .15, .6]); self.sid, self.n = 's0', 0
-        self.log, self.faults, self.turns, self.cut, self.silent = [], [], {}, {}, {}; self.due, self.form, self.hand, self.how = {}, {}, [], {}
+        self.log, self.faults, self.turns, self.cut, self.silent = [], [], {}, {}, {}; self.due, self.form, self.hand, self.how, self.paused = {}, {}, [], {}, []
         self.ctx = GatewayCtx(home); self.engine = None; self.boot()
         self.store.upsert_session(Session(KEY, 'telegram', 'dm', 'unit', self.sid, self.clock.now(), self.clock.now(), 'episode'))
 
@@ -60,7 +60,14 @@ class World:
         for wid, how in self.cut.items():
             if wid not in told: self.faults.append((self.clock.now(), f'{wid} was cut off ({how}) and the agent did not hear of it'))
         self.cut = {}
+        stopped, self.paused = self.paused, []
+        for wid in stopped:  # They heard of the pause and want it back.
+            if self.store.get_wake(wid).status == 'paused': self.resume(wid)
         return got
+
+    def resume(self, wid):
+        out = self.owner(lambda: self.engine.tool.handle({'action': 'resume', 'id': wid, 'owner_asked': True}, session_id=self.sid)); assert out.get('ok'), out
+        self.say('on again', wid, '|', str(out['receipt'])[:160]); self.silent[wid] = 0; self.set(wid, *self.form[wid], str(out['receipt']))
 
     def choose(self):
         r = self.r; clock = f'{r.randrange(24):02d}:{r.choice([0, 0, 0, 15, 30, 45]):02d}'; form = r.choice(['1d', '1d', '1d', '2d', '7d', '12h', '8h', 'weekdays', 'cron'])
@@ -77,8 +84,6 @@ class World:
         form, clock, trigger = self.choose()
         out = self.owner(lambda: self.engine.tool.handle({'action': 'update', 'id': wid, 'owner_asked': True, 'trigger': trigger}, session_id=self.sid))
         assert out.get('ok'), out
-        if out['receipt'].startswith('Paused'):  # After six runs in a row without a result; the owner is told, and here they want it on.
-            out = self.owner(lambda: self.engine.tool.handle({'action': 'resume', 'id': wid, 'owner_asked': True}, session_id=self.sid)); assert out.get('ok'), out
         self.say('now', wid, form, clock, '|', str(out.get('receipt'))[:160]); self.set(wid, form, clock, str(out.get('receipt')))
 
     def by_hand(self, wid):
@@ -137,6 +142,9 @@ class World:
         e.intake.transform_llm_output(response_text='Take it.', session_id=sid, turn_id=turn)
         e.intake.on_session_end(session_id=sid, turn_id=turn, completed=how != 'error', failed=how == 'error', interrupted=False)
         if how == 'nothing': self.cut.pop(wid, None)
+        if e.store.get_wake(wid).status == 'paused':  # Six runs in a row without a result: it stops, and the agent hears of it with their next message.
+            self.say('paused', wid); six = [x for _, x in self.how[wid] if x != 'error'][-6:]; assert len(six) == 6 and not {'told', 'done', 'stretch'} & {*six}, six
+            self.cut[wid] = 'paused'; self.paused.append(wid); self.due[wid] = [t for t in self.due[wid] if t <= self.clock.now()]
 
     def run(self):
         r = self.r
@@ -152,7 +160,7 @@ class World:
             elif r.random() < .004: self.say('restart'); self.boot(); self.engine.tick()
             elif r.random() < .008:
                 wid, now = r.choice(list(self.due)), self.clock.now()
-                if not any(-2 * 3600 < now - t < 2 * 3600 for t in [*self.due[wid], *(at for _, at in self.hand)]): r.choice([self.change, self.by_hand])(wid)
+                if wid not in self.paused and not any(-2 * 3600 < now - t < 2 * 3600 for t in [*self.due[wid], *(at for _, at in self.hand)]): r.choice([self.change, self.by_hand])(wid)
         self.owner()
         for wid, (form, clock) in self.form.items():
             came, w = self.turns[wid], self.store.get_wake(wid); due, hand = self.due[wid], [at for x, at in self.hand if x == wid]
