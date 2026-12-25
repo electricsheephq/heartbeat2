@@ -264,6 +264,7 @@ MERGE_SEPARATOR = '\n\n'  # agent/agent_runtime_helpers.py _merge_consecutive_us
 COMPACTION_MARKERS = ('--- END OF CONTEXT SUMMARY', '[STILL IN PROGRESS — this is the active request')
 STEER_COMMAND = re.compile(r'^/(steer|s)(@\S+)?(\s|$)',re.I)
 NEW_COMMAND = re.compile(r'^/(new|reset)(@\S+)?(\s|$)',re.I)
+STOP_COMMAND = re.compile(r'^/stop(@\S+)?(\s|$)',re.I)
 
 
 def origin_records(history):
@@ -405,6 +406,7 @@ class Intake:
         self.agent_child_turns=vars(state).setdefault('agent_child_turns', {})  # The same delegate -> the root agent turn id.
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
+        self.owner_wrote={}  # chat → when the owner last sent something there that isn't a command
         self.owner_stops,self.new_stops={},{}  # chat → when Hermes last said that /stop, or /new, stopped a turn there
         self.new_sent={}  # chat → when its owner sent a /new that Hermes hasn't carried out yet, and the conversation it was in
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
@@ -788,6 +790,8 @@ class Intake:
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
         if key: self.inbounds.add(key); self.inbound_ids[key]=mid
+        if key and not text.startswith('/'): self.owner_wrote[key]=self.engine.clock.now()
+        elif key and (STOP_COMMAND.match(text) or NEW_COMMAND.match(text)): self.owner_wrote.pop(key,None)
         if key and NEW_COMMAND.match(text):
             try: sid=gateway.session_store.peek_session_id(key)
             except Exception: sid=None
@@ -1556,6 +1560,9 @@ class Intake:
                 # A stopping gateway ends its turns itself, before the next process could find them cut off (#408).
                 if not s.backend and interrupted and 'gateway_shutdown' in reason: cause='restart'
                 if reason=='new_command': cause='session_reset'
+                # A voice note or photo interrupts the turn under the same reason as /stop (#458). Only /stop is a wish for silence.
+                if owner_interrupt and not s.backend and self.owner_wrote.get(key,0)>=(o.started_at or 0)>self.owner_stops.get(key,0):
+                    cause='owner_message'
                 if s.backend and interrupted:
                     if reason in {'interrupted_by_system(turn_liveness_watchdog)',
                                   'interrupted_during_api_call(turn_liveness_watchdog)'}: cause='watchdog'

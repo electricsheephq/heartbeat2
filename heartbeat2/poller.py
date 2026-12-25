@@ -43,7 +43,7 @@ LATER_MIN_S, LATER_MAX_S, LATER_MAX = 5*60, 24*3600, 6
 UNANSWERED_RETRY_S, UNANSWERED_MAX = 10*60, 3
 # So many turns that ended without an answer are named in full until the owner writes; the rest only by id.
 UNANSWERED_NAMED, UNANSWERED_MORE = 5, 'More wakes ended without an answer; check what they did, and tell the owner if it still matters: '
-CUT_OFF = {'restart': 'A restart', 'failed': 'An error', 'session_reset': 'A new conversation', 'session_switched': 'A new conversation'}  # a turn's end that nobody chose
+CUT_OFF = {'restart': 'A restart', 'failed': 'An error', 'session_reset': 'A new conversation', 'session_switched': 'A new conversation', 'owner_message': 'A message from the owner'}  # a turn's end that nobody chose
 LIVE_THREAD_COUNTS = 'wake_live_thread_counts'  # {local day: [live-thread wake turns, all wake turns]}
 GATE_ROLLBACK_SUMMARY = 'Work from a gate (its text is shown only by HeartBeat 0.6.5 or later).'
 IDLE_MARK_S = 60      # how often an app poller with nothing to do still writes a sign of life
@@ -2335,6 +2335,7 @@ class Poller:
                 s.cas_wake(w.id,w.status,expected_version=w.version,**{k:getattr(w,k)+v for k,v in counts.items()})
                 self.ledger(w,**counts)
                 self.terminal_one_shot(s.get_wake(w.id))
+                if cause=='owner_message' and o.outcome is None and not one_shot(w): self.name_unanswered(s.get_wake(w.id),o)
             if count_error or provider: governor.error(self,s.get_wake(w.id))
             self.end_max_fires(s.get_wake(w.id))
             health=json.loads(s.get_meta('provider_health') or '{}') if provider else {}
