@@ -407,6 +407,7 @@ class Intake:
         self.postcard_calls=vars(state).setdefault('postcard_calls', {})
         self.reply_ended=vars(state).setdefault('reply_ended', {})  # Chat -> its last delivered wake reply and when.
         self.owner_wrote={}  # chat → when the owner last sent something there that isn't a command
+        self.stopped_turns={}  # chat → the last wake turn there that ended as if the owner had stopped it
         self.owner_stops,self.new_stops={},{}  # chat → when Hermes last said that /stop, or /new, stopped a turn there
         self.new_sent={}  # chat → when its owner sent a /new that Hermes hasn't carried out yet, and the conversation it was in
         self.fallback_inbounds=vars(state).setdefault('fallback_inbounds', {})
@@ -732,6 +733,23 @@ class Intake:
         s.cas_wake(w.id,'failed',expected_version=w.version,status='active',status_reason='')
         e.terminal_one_shot(s.get_wake(w.id))
 
+    def _stopped_by_message(self,key):
+        """Hermes before 0.23 shows us the message that interrupted a turn only after the turn's end (#458)."""
+        e,s=self.engine,self.engine.store
+        wake_id,dedupe=self.stopped_turns.pop(key,('',''))
+        o=s.get_occurrence(wake_id,dedupe) if wake_id else None
+        if o is None or o.error!='owner_interrupted' or o.ended_at is None or e.clock.now()-o.ended_at>NEW_STOP_S: return
+        if self.owner_stops.get(key,0)>=(o.claimed_at or o.started_at or 0): return
+        with s.atomic():
+            w=s.get_wake(wake_id)
+            if e._silent_promise(w,o): return  # that one is named already
+            ended=w.status=='failed' and w.status_reason=='interrupted:owner_interrupted'
+            if not ended and w.status!='active': return
+            s.connection.execute("UPDATE occurrences SET error='owner_message' WHERE wake_id=? AND dedupe_key=?",(wake_id,dedupe))
+            if ended: s.cas_wake(w.id,'failed',expected_version=w.version,status='active',status_reason='')
+            e.terminal_one_shot(s.get_wake(w.id))
+            e.name_cut_by_message(s.get_wake(w.id),s.get_occurrence(wake_id,dedupe))
+
     def _session_switch(self,w,session_id):
         """A known non-lineage switch has the same ownership boundary as /new."""
         e,s=self.engine,self.engine.store
@@ -790,8 +808,13 @@ class Intake:
             self.fallback_inbounds[key] = owner
         # Only an admitted owner inbound vetoes crash-replay recognition.
         if key: self.inbounds.add(key); self.inbound_ids[key]=mid
-        if key and not text.startswith('/'): self.owner_wrote[key]=self.engine.clock.now()
-        elif key and (STOP_COMMAND.match(text) or NEW_COMMAND.match(text)): self.owner_wrote.pop(key,None)
+        command=text.lstrip()  # as Hermes reads it
+        if key and not command.startswith('/'):
+            self.owner_wrote[key]=self.engine.clock.now()
+            self._stopped_by_message(key)
+        elif key and (STOP_COMMAND.match(command) or NEW_COMMAND.match(command)):
+            self.owner_wrote.pop(key,None)
+            if STOP_COMMAND.match(command): self.owner_stops[key]=self.engine.clock.now()
         if key and NEW_COMMAND.match(text):
             try: sid=gateway.session_store.peek_session_id(key)
             except Exception: sid=None
@@ -1561,8 +1584,10 @@ class Intake:
                 if not s.backend and interrupted and 'gateway_shutdown' in reason: cause='restart'
                 if reason=='new_command': cause='session_reset'
                 # A voice note or photo interrupts the turn under the same reason as /stop (#458). Only /stop is a wish for silence.
-                if owner_interrupt and self.owner_wrote.get(key,0)>(o.started_at or 0)>self.owner_stops.get(key,0):
-                    cause='owner_message'
+                began=o.claimed_at or o.started_at or 0
+                if owner_interrupt and self.owner_stops.get(key,0)<began:
+                    if self.owner_wrote.get(key,0)>began: cause='owner_message'
+                    elif not s.backend: self.stopped_turns[key]=(o.wake_id,o.dedupe_key)  # the message may still be on its way here
                 if s.backend and interrupted:
                     if reason in {'interrupted_by_system(turn_liveness_watchdog)',
                                   'interrupted_during_api_call(turn_liveness_watchdog)'}: cause='watchdog'

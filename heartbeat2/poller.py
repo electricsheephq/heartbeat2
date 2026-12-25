@@ -2335,7 +2335,7 @@ class Poller:
                 s.cas_wake(w.id,w.status,expected_version=w.version,**{k:getattr(w,k)+v for k,v in counts.items()})
                 self.ledger(w,**counts)
                 self.terminal_one_shot(s.get_wake(w.id))
-                if cause=='owner_message' and o.outcome is None and not one_shot(w): self.name_unanswered(s.get_wake(w.id),o)
+                self.name_cut_by_message(s.get_wake(w.id),s.get_occurrence(o.wake_id,o.dedupe_key))
             if count_error or provider: governor.error(self,s.get_wake(w.id))
             self.end_max_fires(s.get_wake(w.id))
             health=json.loads(s.get_meta('provider_health') or '{}') if provider else {}
@@ -2472,6 +2472,10 @@ class Poller:
         self.notice(w.session_key,f'A one-time wake ({w.id}) ended without an answer and will not be tried again: '
                     f'"{escape_text(" ".join(w.note.split())[:120])}". Tell the owner if it still matters.')
         return False
+
+    def name_cut_by_message(self,w,o):
+        """A repeating wake keeps its next time; the agent hears that this one didn't reach the owner (#458)."""
+        if o.error=='owner_message' and (o.outcome is None or o.notify) and not one_shot(w): self.name_unanswered(w,o)
 
     def name_unanswered(self,w,o):
         """Leave the agent one notice about a turn that ended without `respond`; for a repeating wake, one until a run is answered.
