@@ -895,8 +895,8 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                         engine.store.span_close(span, 'session_off')
                 engine.signal()
                 from .tool import off_loses
-                lost = off_loses(engine.store,key) if action=='off' else ''
-                return f'HeartBeat 2.0 {action} for this chat.' + (f' {lost}/pulse on turns it on again.' if lost else '')
+                if action=='on': return 'HeartBeat 2.0 on for this chat.'
+                return f'HeartBeat 2.0 off for this chat. {off_loses(engine,key)}Repeating ones stay set and go on after /pulse on.'
             if action == 'quiet':
                 ends = {str(quiet_until(engine,key)),str(json.loads(engine.store.get_meta('quiet:'+key) or '{}').get('until'))}
                 if rest=='default':
