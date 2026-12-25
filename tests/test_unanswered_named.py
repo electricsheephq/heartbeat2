@@ -7,7 +7,7 @@ import pytest
 from conftest import clock, clear_gateway_turn_registry
 from heartbeat2 import commands, governor
 from heartbeat2.poller import Poller
-from heartbeat2.store import Store
+from heartbeat2.store import NOTICES_MAX, Store
 from test_commands import runtime  # noqa: F401 (fixture)
 from test_engine import engine, session, arm, start, fold, KEY
 
@@ -226,10 +226,11 @@ def test_a_full_list_of_notices_loses_no_other_one(engine):
 def test_the_first_combined_line_pushes_nothing_out_of_a_full_list(engine, before):
     e = engine; e.policy = replace(e.policy, max_model_wakes_per_day=100); w = make(e, 'every', id='w_owners'); unanswered(e, w); e.store.cas_wake(w.id, 'active', status='paused')
     for n in range(before - 1): unanswered(e, arm(e, id=f'w_{n:02}'))
-    others = [f'Other {n}.' for n in range(20 - len(json.loads(e.store.get_meta('notice:' + KEY))))]
+    others = [f'Other {n}.' for n in range(NOTICES_MAX - len(json.loads(e.store.get_meta('notice:' + KEY))))]
     for text in others: e.notice(KEY, text)
+    full = json.loads(e.store.get_meta('notice:' + KEY)); others = [n for n in full if 'without an answer' not in n]; assert len(full) == NOTICES_MAX
     unanswered(e, arm(e, id='w_new', next_due_at=e.clock.now() + 601)); waiting = json.loads(e.store.get_meta('notice:' + KEY)); out = told(e)
-    assert len(waiting) <= 20 and set(others) <= set(waiting) and all(out.count(i) == 1 for i in ['w_owners', 'w_new', *(f'w_{n:02}' for n in range(before - 1))])
+    assert len(waiting) <= NOTICES_MAX and set(others) <= set(waiting) and all(out.count(i) == 1 for i in ['w_owners', 'w_new', *(f'w_{n:02}' for n in range(before - 1))])
 
 
 # --- not named -------------------------------------------------------------------------------------------------------
