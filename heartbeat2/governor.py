@@ -162,7 +162,7 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
                         s.connection.execute("UPDATE occurrences SET error='governor' WHERE wake_id=? AND dedupe_key=? AND state='skipped'",(w.id,key))
                         added+=1
                     due=next_cron(w.trigger_json['cron'],now=due,timezone=p.resolved_timezone(),minimum_interval_s=w.base_interval_s or 0)
-            # A re-apply (an owner engaging, an ignored delivery settling) recomputes the backoff: governor skips of future
+            # A re-apply (an owner engaging) recomputes the backoff: governor skips of future
             # cron times it no longer makes are removed, or the first of them would swallow the time it now fires at (#161).
             now=engine.clock.now()
             stale=[o.dedupe_key for o in s.list_occurrences(w.id,state='skipped')
@@ -175,8 +175,8 @@ def apply(engine,wake,*,next_check=None,not_after=None,fire=None):
             updates['next_due_at']=due
         else:
             # The stored time is on the wake's schedule, also a new one given while this turn ran or waited. Only another
-            # interval (a next check, a backoff) counts from the time this turn was due.
-            since=scheduled if scheduled is not None and eff!=w.eff_interval_s else w.next_due_at
+            # interval (a next check, a backoff) counts from the time this turn was due, or from now after a run by hand.
+            since=w.next_due_at if fire is None or eff==w.eff_interval_s else scheduled
             updates['next_due_at']=next_every(engine.clock.now(),eff,
                 anchor=w.trigger_json.get('at') if w.kind=='every' else None,
                 timezone=p.resolved_timezone(),jitter_unit=0 if w.trigger_json.get('at') else engine.jitter(),
