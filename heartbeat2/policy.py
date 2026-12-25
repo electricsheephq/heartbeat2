@@ -536,7 +536,8 @@ class Policy:
         if wake.role and babysit:
             return Gate(False, 'role_not_babysit')
         if (wake.creator == "user" and not wake.role or asked_in_chat(wake)) and created_in != "human_turn":
-            return Gate(False, "owner_item")
+            return Gate(False, "owner_item", "This one is the owner's, so a wake's turn can't change it. If it is the one running now and they want it later, "
+                        "put it off with next_check where that is offered; otherwise change it in their next turn, or they do it with /pulse.")
         if action not in {"update", "resume", "pause", "cancel", "off"}:
             return Gate(False, "unknown_action")
         if action == "pause" and wake.status != "active":

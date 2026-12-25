@@ -78,6 +78,12 @@ ORPHAN_LATE_LIMIT_S = 24 * 3600
 NOT_IN_FLIGHT = {'error':'not_in_flight','detail':'respond is only for answering a wake turn; in an ordinary conversation, just reply to the owner (use create/update/cancel to manage wakes).'}
 
 
+def owner_joined(w, flight, session_id):
+    """The owner's message reached the turn of a one-time reminder of theirs: "tomorrow at 2" there is as much their word as in a turn of
+    theirs (#480). A reaction, a command or a message that still waits is not."""
+    return flight is not None and flight.owner_replied and flight.session_id == session_id and flight.wake_id == w.id and owner_class(w)
+
+
 def current_session_key():
     try:
         from tools.approval_context import get_current_session_key
@@ -505,7 +511,7 @@ class Tool:
                     clamps = {}
                     owner_lowered, changed = False, set()
                     # Asked for all of them, the owner keeps what was theirs; it doesn't make the agent's own wakes theirs too.
-                    asked = (args.get('owner_asked') is True and (evidence or action == 'update' and self.owner_joined(w,flight,s))
+                    asked = (args.get('owner_asked') is True and (evidence or action == 'update' and owner_joined(w,flight,session_id))
                              and (not bulk or w.owner_requested or is_owner(w)))
                     gate_changed = linking and not w.role and (previous or '') != args['handoff_to']
                     if action in {'resume','update'}:
@@ -688,8 +694,7 @@ class Tool:
                         e.log.info('heartbeat2 wake %s: %s in turn %s of chat %s, %s, the agent says the owner asked (%s)', w.id, action,
                                    e.intake.turns.get(session_id), hashlib.sha256(s.session_key.encode()).hexdigest()[:16],
                                    f'turn began with message {str(mid)[:80]!r}' if mid else 'turn began without a message id', ', '.join(sorted(updates)))
-                    lost = (action == 'update' and args.get('owner_asked') is True and not asked
-                            and owner_class(w) and not owner_class(updated))
+                    lost = action == 'update' and owner_class(w) and not owner_class(updated)
                     w=updated
                     if 'handoff_to' in args:
                         e.store.set_meta('handoff_to:'+w.id, args['handoff_to'])
@@ -698,9 +703,11 @@ class Tool:
                     if 'handoff_to' in args: item['handoff_to'] = args['handoff_to']
                     if action in {'update','resume'}: item['receipt']=self.receipt(w,s)
                     if lost:
-                        item.update(owner_asked_ignored='wake_turn' if created_in == 'wake_turn' else 'not_owner_turn',
-                                    detail="This turn doesn't show that the owner asked for this change, so the wake now counts as yours: it can be muted or skipped. "
-                                    'If they do want this time, set it again with owner_asked=true in their next turn.')
+                        claimed = args.get('owner_asked') is True
+                        if claimed: item['owner_asked_ignored'] = 'wake_turn' if created_in == 'wake_turn' else 'not_owner_turn'
+                        item['detail'] = (("This turn doesn't show that the owner asked for this change" if claimed else "You changed a reminder of the owner's without owner_asked=true")
+                                          + ', so the wake now counts as yours: it can be muted or skipped. If they do want this, set it again with owner_asked=true '
+                                          + ('now.' if evidence else 'in their next turn.'))
                     if action == 'update' and asked and w.creator == 'agent' and w.kind in {'every','cron'} and not w.owner_requested and not w.role:
                         item.update(owner_asked_ignored='set_by_you', detail='It stays a wake of your own, with its end. If the owner wants it to '
                                     f'last until they stop it, create it anew with owner_asked=true and cancel {w.id}.')
@@ -946,12 +953,6 @@ class Tool:
                 due+=.001
             result=replace(result,wake=replace(result.wake,next_due_at=due))
         return replace(result,wake=self.feasible(result.wake))
-
-    def owner_joined(self,w,flight,session):
-        """The owner wrote while the turn of a one-time reminder of theirs ran: "tomorrow at 2" there is as much their word as in a turn of theirs (#480)."""
-        if flight is None or flight.wake_id != w.id or not owner_class(w): return False
-        o = self.engine.store.get_occurrence(w.id,flight.dedupe_key)
-        return o is not None and o.started_at is not None and session.last_human_at is not None and session.last_human_at > o.started_at
 
     def prepare(self,w,args,*,reschedule=True,reparse_deadline=True):
         e=self.engine
