@@ -158,7 +158,7 @@ def fail_open(fn):
 # Settings that are not chat bounds stay out of the fingerprint; a setting added later counts only when set, so an upgrade
 # alone never reads as "limits changed".
 FINGERPRINT_EXCLUDED = frozenset({
-    'clock','profile_timezone','voice_bridge','notify_via','stop_hint','probe_command_env',
+    'clock','profile_timezone','followed_timezone','voice_bridge','notify_via','stop_hint','probe_command_env',
     'own_time_note','own_time_note_file','own_time_playbox',
     'own_time_span_minutes','own_time_span_turns','own_time_spans_per_day',
 })

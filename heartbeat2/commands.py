@@ -26,7 +26,7 @@ HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h 
         'role every 1d [at 09:00] <charter> | role self <charter> | budget <id> <n>/day | '
         'run <id> (queue now, usual checks) | test <id> (preview, nothing sent) | '
         'pause|resume|cancel <id|all> [for 3d] | resume orphaned | off|on | warm on|off (keep this chat\'s cache warm) | owntime on|off | span [end] | '
-        'quiet <22:00-07:30|off|default|for 3h> | ok|keep|slow|stop|watch <id>')
+        'quiet <22:00-07:30|off|default|for 3h> | timezone default | ok|keep|slow|stop|watch <id>')
 
 
 def messages_count(delivered, in_flight, cap):
@@ -684,6 +684,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
         if action in {'add','role'}: return _add(engine,session,rest,role=action=='role')
         if action == 'warm' and rest in {'','on','off'}: return _warm(engine,key,rest)
         if action == 'owntime' and rest in {'','on','off'}: return _owntime(engine,key,rest)
+        if action == 'timezone': return _timezone_default(runtime,session,rest)
         with engine.store.atomic():
             session=engine.store.get_session(key)
             if dm_only_refuses(engine.store, engine.policy, session): return _off_hint(session)
@@ -723,6 +724,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     quiet_label=(f'{window} ({source}), ' if window else 'off in settings, ')+state
                     if until is not None: quiet_label+=' (chat override)'
                 zone_name,zone_source=engine.policy.timezone_source()
+                if zone_source=='another plugin': zone_source='set by another plugin; /pulse timezone default takes it back'
                 used,profile_used=cap_counts(engine.store,key)
                 daily = engine.daily(key)
                 counts={}
@@ -1060,6 +1062,16 @@ def _owntime(engine, key, rest):
         label = own_time_label(engine, key)
     if rest: engine.signal()  # The next check re-arms this chat's own time after on.
     return 'Own time: ' + label
+
+
+def _timezone_default(runtime, session, rest):
+    """/pulse timezone default: take back the zone another plugin set (#443). It moves its wakes in steps, so never in a transaction."""
+    if rest != 'default': raise ValueError('timezone expects default')
+    if session.chat_type != 'dm' and session.platform not in LOCAL_SURFACES: raise ValueError('this changes every chat of the profile: send it in a one-to-one chat')
+    result = runtime.follow_timezone(None)
+    if not result['ok']: raise ValueError(result['error'])
+    if result['pinned']: return f'The `timezone` setting still pins {result["zone"]}. Clear it to follow Hermes.'
+    return f'Reminders follow {result["zone"]} again ({result["source"]}). Moved to their local time there: {result["moved"]}.'
 
 
 def _warm(engine, key, rest):
