@@ -40,6 +40,22 @@ def test_the_reply_says_when_quiet_hours_follow(e, runtime):  # noqa: F811
     assert commands.handle('quiet for 3h', runtime) == 'Quiet for this chat: for 3h, until 23:00.'
 
 
+def test_status_shows_the_hold_although_quiet_hours_are_off(e, runtime):  # noqa: F811
+    commands.handle('quiet off', runtime)
+    assert 'quiet: off for this chat (override)' in commands.handle('status', runtime)
+    commands.handle('quiet for 3h', runtime)
+    end = commands._time(e, e.clock.now() + 3 * 3600)
+    assert f'quiet: off for this chat (override), on until {end}' in commands.handle('status', runtime)
+    e.clock.advance(3 * 3600)
+    assert 'on until' not in commands.handle('status', runtime)
+
+
+def test_an_end_far_away_has_a_date(e, runtime):  # noqa: F811
+    commands.handle('quiet off', runtime)
+    end = commands._time(e, e.clock.now() + 10 * 86400)
+    assert commands.handle('quiet for 10d', runtime) == f'Quiet for this chat: for 10d, until {end}.'
+
+
 def test_joined_ranges_stay(e, runtime):  # noqa: F811
     e.store.set_meta('quiet:' + KEY, '{"range": "01:00-02:00", "ranges": ["09:00-10:00"]}')
     commands.handle('quiet for 3h', runtime)

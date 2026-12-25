@@ -762,7 +762,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 # The range and where it comes from are always shown, so the default is known before it first holds a wake (#173).
                 window,source,until=quiet_window(engine.store,engine.policy,key,engine.clock.now())
                 if source=='chat override':
-                    quiet_label=(window+' (chat override), '+state if window else 'off for this chat (override)')
+                    quiet_label=(window+' (chat override), '+state if window else 'off for this chat (override)'+(', '+state if until is not None else ''))
                 else:
                     quiet_label=(f'{window} ({source}), ' if window else 'off in settings, ')+state
                     if until is not None: quiet_label+=' (chat override)'
@@ -910,7 +910,8 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if rest.startswith('for '):
                     end = quiet_until(engine,key)
                     follow = f' Then your quiet hours follow, until {_time(engine,end,compact=True)}.' if override['until'] < end < override['until']+86400 else ''
-                    return f"Quiet for this chat: {rest}, until {_time(engine,override['until'],compact=True)}.{follow}"
+                    near = override['until'] < engine.clock.now()+6*86400  # A weekday alone names the day only this far ahead.
+                    return f"Quiet for this chat: {rest}, until {_time(engine,override['until'],compact=near)}.{follow}"
                 return f'Quiet for this chat: {rest}.'
             if action not in {'why','pause','resume','cancel','ok','keep','slow','stop','watch'}:
                 raise ValueError(HELP)
