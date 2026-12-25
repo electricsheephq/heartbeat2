@@ -137,6 +137,7 @@ class Poller:
         self._owner_reserve=None
         self._idle_mark=None  # When this poller last wrote a sign of life while idling: (monotonic, wall).
         self._backend_missing={}
+        self._faults={}  # by side feature, so each fault is logged once
         self._round_began=time.monotonic()
         self._next_delivery_check=float('-inf')
         self._delivery_cursor=0
@@ -693,6 +694,17 @@ class Poller:
             time.sleep(STEP_PAUSE_S)
             self._round_began=time.monotonic()
 
+    def aside(self,fn):
+        """Run a side feature. Its fault must not keep reminders from running: it is logged once and shown as the last error (#429)."""
+        fault=''
+        try: fn()
+        except sqlite3.OperationalError: raise  # A busy or full database concerns the whole tick.
+        except Exception as exc:
+            fault=type(exc).__name__
+            if self._faults.get(fn.__name__)!=fault: self.log.warning('heartbeat2 %s failed (%s)',fn.__name__,fault,exc_info=True)
+        self._faults[fn.__name__]=fault
+        return fault
+
     def step_wakes(self,wakes,fn):
         def fresh(listed):
             w=self.store.get_wake(listed.id)
@@ -780,19 +792,18 @@ class Poller:
             # Each step finds its work in the stored rows, so a crash between two leaves the rest to the next tick.
             self._round_began=time.monotonic()
             self.step_wakes(s.list_wakes(status='active',kinds={'at'},where='next_due_at IS NULL'),self.terminal_one_shot)
-            self.own_time()
-            self.spans()
-            with s.atomic():
-                self.intake.reap_postcards()
-                s.postcard_archive(now)
-            self.keep_warm()
+            def postcards():
+                with s.atomic():
+                    self.intake.reap_postcards()
+                    s.postcard_archive(now)
+            faults=[f for f in map(self.aside,(self.own_time,self.spans,postcards,self.keep_warm)) if f]
             self.times()
             self.silence()
             if now-float(s.get_meta('last_gc_at') or 0)>=3600:
                 with s.atomic():
                     s.gc(ledger_days=self.policy.ledger_days,timezone=self.policy.resolved_timezone())
                     s.span_gc(now)
-            if s.get_meta('last_error')!='': s.set_meta('last_error','')
+            if s.get_meta('last_error')!=(fault:=faults[0] if faults else ''): s.set_meta('last_error',fault)
             self._owner_reserve={}  # Every waiting promise asks: count once a tick for each chat.
             try: self.dispatch_pending()
             finally: self._owner_reserve=None
@@ -1581,13 +1592,15 @@ class Poller:
             if session.last_human_at is None or not session.episode_id: return
             wid=wake_id(key)
             w=s.get_wake(wid)
-            if session.platform in LOCAL_SURFACES and (w is None or w.status not in OWN_TIME_SCHEDULE_STATUSES):
+            if w is not None and w.session_key!=key: w=None  # It stayed with the chat this one was folded into (#429).
+            if w is None or session.platform in LOCAL_SURFACES and w.status not in OWN_TIME_SCHEDULE_STATUSES:
                 # A folded chat can already have a live schedule under its younger wake ID.
                 schedules=[item for item in s.list_wakes(session.session_key)
                            if item.trigger_json.get('own_time') and item.status_reason!='folded_own_time']
                 fallback=w if w is not None and w.status_reason!='folded_own_time' else next(iter(schedules),None)
                 w=next((item for item in schedules if item.status in OWN_TIME_SCHEDULE_STATUSES),fallback)
             if w is None:
+                while s.get_wake(wid) is not None: wid+='_'
                 s.create_wake(Wake(session.session_key,note,'self',id=wid,
                     platform=session.platform,chat_type=session.chat_type,chat_id=session.chat_id,thread_id=armed_thread(session),
                     armed_session_id=session.current_session_id,creator='user',title='Own time',reason='Own time.',
@@ -1609,10 +1622,10 @@ class Poller:
                 # The normal own-time rearm would otherwise hide the old wake ending from spans().
                 self.close_wake_span(w.id, 'wake_inactive')
         # A live schedule with today's note and rhythm needs nothing.
-        settled={w.id for w in s.list_wakes(own_time=True) if w.status in OWN_TIME_SCHEDULE_STATUSES and w.note==note
+        settled={w.session_key for w in s.list_wakes(own_time=True) if w.status in OWN_TIME_SCHEDULE_STATUSES and w.note==note
                  and w.trigger_json.get('hours')==hours and w.trigger_json.get('floor',floor)==floor}
         for chat in chats:
-            if chat.last_human_at is None or not chat.episode_id or wake_id(chat.session_key) in settled: continue
+            if chat.last_human_at is None or not chat.episode_id or chat.session_key in settled: continue
             self.step(lambda: arrange(chat.session_key))
 
     def close_wake_span(self, wake_id, reason):
