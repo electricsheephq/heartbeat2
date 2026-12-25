@@ -8,7 +8,7 @@ import logging
 import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
-from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, goes_first
+from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, only_owner_ends, goes_first
 from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
@@ -1092,6 +1092,10 @@ class Tool:
         elif w.kind=='at' and not e.moved(w,o) and 'next_check' not in args and not args['notify'] and args['outcome']!='done' and owner_class(w):
             result['ends']=('This ends the reminder: it does not come back and the owner has not been told. '
                             'Respond again with '+('next_check to put it off, or ' if e.put_offs_left(w) else '')+'notify=true to say it now.')
+        elif outcome=='done' and only_owner_ends(w) and w.next_due_at is not None and (w.max_fires is None or w.fires<w.max_fires):
+            comes=datetime.fromtimestamp(w.next_due_at,zone(e.policy.resolved_timezone()))
+            result['stays']=(f"Done for this time. It is the owner's repeating reminder, so it comes again {comes:%a %d %b %H:%M}. "
+                             f'Only the owner ends it: /pulse stop {w.id}.')
         if (is_promise(w) and args['notify'] and o.held_reason.startswith('message_held:')
                 and (outcome=='no_change' or not summary.strip())):
             result['held']=('Messages are held, and this answer keeps nothing for the owner. '

@@ -23,6 +23,11 @@ def is_owner(wake):
     return wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin') and not wake.agent_edited
 
 
+def only_owner_ends(wake):
+    """A repeating wake the owner set. The agent can't cancel it from its own turn, so `done` there means done for this time (#457)."""
+    return wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin') and wake.kind in RECURRING_KINDS
+
+
 def owner_requested(wake):
     return (bool(wake.owner_requested) and wake.creator == 'agent' and wake.kind == 'at'
             and wake.parent_wake_id is None and not wake.babysit and not wake.trigger_json.get('builtin'))
