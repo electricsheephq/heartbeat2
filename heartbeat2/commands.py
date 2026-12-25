@@ -892,7 +892,10 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     engine.store.connection.execute('DELETE FROM meta WHERE key=?',('quiet:'+key,))
                     override=None
                 elif rest.startswith('for '):
-                    override = {'until':engine.clock.now()+parse_duration(rest[4:])}
+                    # The chat's own range, or its "off", applies again when the time is over.
+                    kept = json.loads(engine.store.get_meta('quiet:'+key) or '{}')
+                    override = {**{k: kept[k] for k in ('range','ranges') if k in kept},
+                                'until':engine.clock.now()+parse_duration(rest[4:])}
                 elif rest == 'off': override = {'range':''}
                 else:
                     quiet_end(engine.clock.now(),rest,engine.policy.resolved_timezone())
@@ -904,6 +907,10 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                         engine.store.set_meta('not_before:'+occurrence.id,'')
                 engine.signal()
                 if rest=='default': return 'Quiet hours follow your settings again: '+(engine.policy.quiet_hours or 'none')
+                if rest.startswith('for '):
+                    end = quiet_until(engine,key)
+                    follow = f' Then your quiet hours follow, until {_time(engine,end,compact=True)}.' if override['until'] < end < override['until']+86400 else ''
+                    return f"Quiet for this chat: {rest}, until {_time(engine,override['until'],compact=True)}.{follow}"
                 return f'Quiet for this chat: {rest}.'
             if action not in {'why','pause','resume','cancel','ok','keep','slow','stop','watch'}:
                 raise ValueError(HELP)

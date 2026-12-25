@@ -102,9 +102,11 @@ def test_the_desk_shows_this_chats_quiet_override(runtime):
     assert 'quiet: off for this chat (override)' in _status(runtime)
     commands.handle('quiet 01:00-02:00', runtime)
     assert 'quiet hours 01:00-02:00 (chat override, UTC)' in _desk(e)
-    commands.handle('quiet for 3h', runtime)  # holds messages for 3h; the profile's range stays as it is
-    desk = _desk(e)
-    assert 'quiet hours 22:00-08:00 (default, UTC), quiet until 15:00 (chat override)' in desk  # the clock is 12:00
+    commands.handle('quiet for 3h', runtime)  # holds messages for 3h; this chat's own range stays as it is
+    assert 'quiet hours 01:00-02:00 (chat override, UTC), quiet until 15:00 (chat override)' in _desk(e)  # the clock is 12:00
+    commands.handle('quiet default', runtime)
+    commands.handle('quiet for 3h', runtime)
+    assert 'quiet hours 22:00-08:00 (default, UTC), quiet until 15:00 (chat override)' in _desk(e)
     e.clock.advance(9 * 3600)  # 21:00: a 3h hold runs into the profile's quiet hours and lasts until they end at 08:00
     commands.handle('quiet for 3h', runtime)
     assert 'quiet until Mon 08:00 (chat override)' in _desk(e)  # the next morning
