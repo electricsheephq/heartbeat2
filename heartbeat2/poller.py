@@ -325,7 +325,7 @@ class Poller:
                 elif o.state=='started':
                     # Kept when a hook in this process holds its flight; a plugin reload keeps the flight, because the
                     # gateway's per-turn state is process-scoped (serving.gateway_turn_state, #262).
-                    if not s.backend and self._own_gateway_claim(o) and self._holds_flight(o): continue
+                    if not s.backend and self._holds_flight(o): continue
                     self.interrupt(o,'restart')
             for session in s.list_sessions() if self.process_start else []:
                 if session.busy_since is None: continue
