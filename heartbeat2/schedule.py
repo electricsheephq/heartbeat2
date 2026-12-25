@@ -101,7 +101,10 @@ def _parse_at(value: str, *, now: float, timezone: str | tzinfo) -> float:
 
 
 def next_every(now: float, interval_s: float, *, jitter_unit: float = 0,
-               anchor: str | None = None, timezone: str | tzinfo = "UTC", cache_ttl=None, minimum_s=0) -> float:
+               anchor: str | None = None, timezone: str | tzinfo = "UTC", cache_ttl=None, minimum_s=0,
+               since: float | None = None) -> float:
+    """The next time after `now`. `since` is a time of the same schedule: `every 2d at 21:05` counts its days from there,
+    so a turn that comes or ends after midnight, a pause or an answer never moves it to another day (#444)."""
     interval_s = parse_duration(interval_s)
     if not math.isfinite(jitter_unit) or not -1 <= jitter_unit <= 1:
         raise ValueError("jitter_unit must be between -1 and 1")
@@ -116,6 +119,9 @@ def next_every(now: float, interval_s: float, *, jitter_unit: float = 0,
     local = datetime.fromtimestamp(now, tz)
     candidate = local.replace(hour=hour, minute=minute, second=0, microsecond=0,
                               tzinfo=None)
+    if since is not None and interval_s % 86400 == 0:
+        # The last of its days up to today.
+        candidate -= timedelta(days=(local.date() - datetime.fromtimestamp(since, tz).date()).days % (interval_s / 86400))
     stamp = _local_instant(candidate, tz)
     if stamp > now:
         return stamp
@@ -250,7 +256,7 @@ def time_due(wake: Wake, *, now: float, catch_up_s: float,
         next_due = next_cron_after(wake.trigger_json["cron"], scheduled=due, started=now, now=now,
                                    timezone=timezone, minimum_interval_s=wake.eff_interval_s)
     elif wake.kind == "every" and wake.trigger_json.get("at"):
-        next_due = next_every(now, wake.eff_interval_s, anchor=wake.trigger_json["at"], timezone=timezone)
+        next_due = next_every(now, wake.eff_interval_s, anchor=wake.trigger_json["at"], timezone=timezone, since=due)
     else:
         next_due = next_every(now, wake.eff_interval_s, jitter_unit=jitter_unit,
             cache_ttl=cache_ttl if agent_authored(wake) else None,minimum_s=minimum_s)
@@ -271,7 +277,7 @@ def skipped_fires(wake: Wake, start: float, until: float, *, timezone: str | tzi
             if wake.kind == "cron":
                 return next_cron(wake.trigger_json["cron"], now=now, timezone=timezone,
                                  minimum_interval_s=interval or 0)
-            return next_every(now, interval, anchor=anchor, timezone=timezone)
+            return next_every(now, interval, anchor=anchor, timezone=timezone, since=wake.next_due_at)
 
         if due <= start:
             # Like time_due, an overdue tick is coalesced and the next one is scheduled from now (here, the pause start);
