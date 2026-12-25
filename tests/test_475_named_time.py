@@ -63,6 +63,8 @@ def times(came):
     ('cron "0 7,15,23 * * *"', ['15:00', '23:00', '07:00'] * 3), ('every 8h at 07:00', ['15:00', '23:00', '07:00'] * 3),
     ('every 4h at 08:00', ['16:00', '20:00', '00:00', '08:00', '12:00'] * 3), ('every 1d at 09:00', ['09:00'] * 3),
     ('cron "0 */4 * * *"', ['16:00', '20:00', '00:00', '04:00', '08:00', '12:00'] * 3),
+    ('every 12h at 19:00', ['19:00', '07:00'] * 3), ('every 6h at 08:00', ['14:00', '20:00', '02:00', '08:00'] * 3), ('every 8h at 09:00', ['17:00', '01:00', '09:00'] * 3),
+    ('every 6h at 07:00', ['13:00', '19:00', '01:00', '07:00'] * 3),
 ])
 def test_it_comes_at_its_time_every_day(e, schedule, want):
     e.policy = replace(e.policy, max_messages_per_day=9); w, _ = add(e, schedule + ' Take the tablet')
@@ -128,6 +130,7 @@ def test_a_clock_change_loses_none(e, day, schedule):
 def test_the_confirmation_says_so(e):
     assert '07:00 is in your quiet hours; it comes anyway.' in add(e, 'every 1d at 07:00 Take the tablet')[1]
     assert '23:00 is in your quiet hours; it comes anyway.' in add(e, 'cron "0 7,15,23 * * *" Take the tablet')[1]
+    assert '07:00 is in your quiet hours; it comes anyway.' in add(e, 'every 12h at 19:00 Take the tablet')[1]
     reply = add(e, 'every 1d at 09:00 Take the tablet')[1]; assert 'quiet hours' not in reply.lower()
     for text in ('07:00', '22:30'):
         assert 'skip its ticks' not in add(e, f'every 1d at {text} Take the tablet')[1]

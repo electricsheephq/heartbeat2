@@ -82,7 +82,8 @@ def named_times(engine, w, due):
         own, after = local_neighbours(w, due, tz) is None, lambda t: next_cron(trigger['cron'], now=t, timezone=tz)
     else:
         after = lambda t: next_every(t, w.base_interval_s, anchor=trigger['at'], timezone=tz, since=due)
-        own = bool(w.kind == 'every' and trigger.get('at') and w.base_interval_s) and after(due - 1) == due
+        # Before today's HH:MM the scheduler only looks ahead to it, so 07:00 of `every 12h at 19:00` shows from the time before it.
+        own = bool(w.kind == 'every' and trigger.get('at') and w.base_interval_s) and due in (after(due - 1), after(due - w.base_interval_s))
     times = [due] if own else []
     while own and len(times) < 7: times.append(after(times[-1]))  # Four hours apart, a day has six times at most.
     return times
