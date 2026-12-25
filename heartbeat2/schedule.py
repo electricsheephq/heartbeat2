@@ -80,13 +80,9 @@ def parse_at(value: str, *, now: float, timezone: str | tzinfo) -> float:
         raise ValueError(f"invalid time '{str(value)[:60]}': use HH:MM, tomorrow HH:MM, in 10m, or an ISO date-time") from None
 
 
-def previous_clock(at: float, text: str, timezone: str | tzinfo) -> float:
-    """The last time the clock showed this HH:MM, at `at` or before."""
-    tz = zone(timezone)
-    hour, minute = _hm(text.zfill(5))
-    date = datetime.fromtimestamp(at, tz).date()
-    named = _local_instant(datetime(date.year, date.month, date.day, hour, minute), tz)
-    return named if named <= at else _local_instant(datetime(date.year, date.month, date.day, hour, minute) - timedelta(days=1), tz)
+def names_a_clock_time(value: str) -> bool:
+    """Whether this `at` is a time on the clock ("23:00", an ISO date-time), not a span ("in 26 hours") or a bare date."""
+    return re.fullmatch(r"(?:(?:today|tomorrow)\s+|\d{4}-?\d\d-?\d\d[T ])?\d{1,2}:?\d\d(?::?00(?:\.0+)?)?\s*(?:Z|[+-]\d\d(?::?\d\d)?)?", value.strip(), re.I) is not None
 
 
 def _parse_at(value: str, *, now: float, timezone: str | tzinfo) -> float:

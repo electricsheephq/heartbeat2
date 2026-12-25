@@ -1,7 +1,9 @@
 """A one-time reminder the owner asked for at a clock time they named comes at that time, also in quiet hours (#487). Quiet hours here: 22:00-08:00 UTC."""
+from dataclasses import replace
+
 import pytest
 
-from heartbeat2.schedule import previous_clock
+from heartbeat2.schedule import names_a_clock_time
 from test_475_named_time import add, at, e, pulse  # noqa: F401
 from test_418_quiet_asked import runs
 from test_408_later import respond, close
@@ -65,7 +67,7 @@ def test_a_put_off_in_the_same_night_comes_and_one_into_the_next_waits(e):
 
 def test_one_the_agent_moves_by_itself_is_no_longer_named_by_the_owner(e):
     w, _ = ask(e, '2026-10-15T15:00'); e.store.connection.execute('UPDATE wakes SET owner_requested=0 WHERE id=?', (w.id,))
-    e.store.cas_wake(w.id, 'active', next_due_at=at('15T06:00'), trigger_json={'kind': 'at', 'at': '2026-10-15T06:00'})
+    e.store.cas_wake(w.id, 'active', next_due_at=at('15T06:00'), trigger_json={'kind': 'at', 'at': '2026-10-15T06:00', 'named_at': at('15T06:00')})
     assert not runs(e, w, '15T06:00')
 
 
@@ -95,6 +97,36 @@ def test_the_settings_quiet_hours_name_them_too(e):
     assert pulse(e, 'quiet default') == 'Quiet hours follow your settings again: 22:00-08:00. Still coming then: "Leave for the airport" (Thu 15 Oct 06:00).'
 
 
-def test_the_last_time_the_clock_showed_it():
-    assert previous_clock(at('15T06:00'), '6:00', 'UTC') == at('15T06:00')
-    assert previous_clock(at('15T05:59'), '06:00', 'UTC') == at('14T06:00')
+@pytest.mark.parametrize('text, named', [('23:00', True), ('today 6:00', True), ('Tomorrow 06:00', True), ('2026-10-15T06:00', True), ('2026-10-15 06:00:00', True),
+    ('2026-10-15T06:00Z', True), ('2026-10-15T06:00:00+07:00', True), ('20261015T0600', True), (' 06:00 ', True), ('in 26h', False), ('+90m', False),
+    ('2026-10-15', False), ('2026-10-15T06:00:20', False), ('in 1:30', False)])
+def test_what_names_a_clock_time(text, named):
+    assert names_a_clock_time(text) is named
+
+
+@pytest.mark.parametrize('when', ['23:00', '2026-10-14T23:00'])
+@pytest.mark.parametrize('how', ['put off', 'paused'])
+def test_a_day_later_it_is_no_longer_the_named_time(e, when, how):
+    w, _ = ask(e, when)
+    if how == 'paused': pulse(e, f'pause {w.id} for 35h'); assert not runs(e, w, '15T23:05')
+    else:
+        assert runs(e, w, '14T23:00'); start(e); respond(e, outcome='progress', notify=False, summary='Later.', next_check='24h'); close(e)
+        assert not runs(e, w, '15T23:10')
+    assert runs(e, w, '16T08:00')
+
+
+def test_a_new_home_time_zone_keeps_the_moment(e):
+    w, _ = ask(e, '2026-10-15T06:00'); e.policy = replace(e.policy, timezone='America/New_York')  # 02:00 there
+    assert runs(e, w, '15T06:00')
+
+
+def test_one_named_just_before_quiet_hours_is_not_lost_to_them(e):
+    w, _ = ask(e, '2026-10-14T21:55'); assert runs(e, w, '14T22:03')
+
+
+def test_a_moved_one_and_one_read_back_from_the_list(e):
+    w, _ = ask(e, '2026-10-15T15:00'); owner_turn(e, 'move')
+    out = e.tool.handle({'action': 'update', 'id': w.id, 'owner_asked': True, 'trigger': {**e.store.get_wake(w.id).trigger_json, 'at': 'tomorrow 06:00'}}, session_id='sid'); finish(e)
+    assert '06:00 is in your quiet hours; it comes anyway.' in out['receipt'], out
+    owner_turn(e, 'span'); e.tool.handle({'action': 'update', 'id': w.id, 'owner_asked': True, 'trigger': {'kind': 'at', 'at': 'in 18h'}}, session_id='sid'); finish(e)
+    assert 'named_at' not in e.store.get_wake(w.id).trigger_json and not runs(e, w, '15T06:01')

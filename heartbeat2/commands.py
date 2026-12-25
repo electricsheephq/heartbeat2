@@ -13,7 +13,7 @@ from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, 
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
 from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, only_owner_ends, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
-from .schedule import parse_at, parse_duration, previous_clock, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
+from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
@@ -74,18 +74,6 @@ def asked_in_quiet_hours(engine, w, due, now):
     return asked is not None and asked == hours_end(due) == hours_end(now)
 
 
-def named_once(engine, w, due):
-    """The clock time the owner named for a one-time reminder ("Thursday at 6"), at or before `due`; None for "in 26 hours" or a bare date."""
-    text = str(w.trigger_json.get('at') or '').strip()
-    if w.kind != 'at' or not owner_class(w) or w.trigger_json.get('builtin') or not re.search(r'\d:\d\d', text): return None
-    tz = engine.policy.resolved_timezone()
-    clock = re.fullmatch(r'(?:(?:today|tomorrow)\s+)?(\d{1,2}:\d{2})', text, re.I)
-    if clock is None:
-        named = parse_at(text, now=due, timezone=tz)
-        return named if named <= due and named % 60 == 0 else None
-    return previous_clock(due, clock[1], tz)  # "tomorrow" counts from the day it was said, so look back from the due time
-
-
 def named_times(engine, w, due):
     """The times the owner named for a repeating wake, seven from `due` on. Empty when `due` isn't one of them: it has no time of
     day ("every 1d" wanders through the day), the agent put it off, or it was queued by hand."""
@@ -106,9 +94,10 @@ def at_named_time(engine, w, due, now):
     would never come otherwise (#475). One that comes more often than every four hours still pauses at night, and
     any that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
     if w.kind == 'at':
-        # "Thursday at 6": they knew it was in the night. A second try or a put-off in the same quiet hours comes too (#487).
-        named, hours_end = named_once(engine, w, due), lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
-        return named is not None and now - due <= NAMED_LATE_S and hours_end(named) is not None and hours_end(named) == hours_end(due) == hours_end(now)
+        # "Thursday at 6": they knew it was in the night. A second try or a put-off comes too, in the same quiet hours (#487).
+        named, hours_end = w.trigger_json.get('named_at'), lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
+        if named is None or not owner_class(w) or now - due > NAMED_LATE_S: return False
+        return due == named or hours_end(named) is not None and hours_end(named) == hours_end(due)
     if w.kind not in RECURRING_KINDS or not is_owner(w) or now - due > NAMED_LATE_S: return False
     if not named_times(engine, w, due): return False
     if w.kind == 'every': return w.base_interval_s >= governor.NAG_S

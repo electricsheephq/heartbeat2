@@ -9,7 +9,7 @@ import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
 from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, asked_in_chat, only_owner_ends, runs_until_stopped, goes_first
-from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
+from .schedule import PAUSE_SKIP_CAP, names_a_clock_time, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
 from . import governor, serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
 
@@ -951,6 +951,7 @@ class Tool:
                 raise ValueError('budget.turns_per_day must be an integer')
             updates['budget_turns_per_day'] = budget['turns_per_day']
         trigger=dict(args.get('trigger',w.trigger_json))
+        if 'trigger' in args: trigger.pop('named_at',None)  # Set below; the agent may send back what it read.
         if 'trigger' in args and 'event' in trigger:
             raise ValueError('trigger.event is not supported; choose the event with trigger.kind (for example kanban_completed)')
         if 'trigger' in args and set(trigger) - set(PARAMETERS['properties']['trigger']['properties']):
@@ -1063,6 +1064,8 @@ class Tool:
             if kind=='at':
                 if 'at' not in trigger: raise ValueError('at requires a time, for example {"kind": "at", "at": "in 20m"}')
                 due=parse_at(trigger['at'],now=now,timezone=tz)
+                w=replace(w,trigger_json={k:v for k,v in w.trigger_json.items() if k!='named_at'}
+                          | ({'named_at':due} if names_a_clock_time(trigger['at']) else {}))  # Quiet hours don't hold the owner's own then (#487).
             elif kind in {'every','self'}:
                 due=next_every(now,w.eff_interval_s,anchor=trigger.get('at') if kind=='every' else None,timezone=tz,
                                since=None if 'trigger' in args or w.status=='proposed' else w.next_due_at,**e.timing(w))
