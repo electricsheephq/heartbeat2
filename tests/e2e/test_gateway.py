@@ -229,6 +229,24 @@ def test_owner_photo_during_wake(make_rig):
                if isinstance(m.get("content"), list) for part in m["content"]), "model never saw image"
 
 
+def test_owner_photo_interrupts_a_reminder_that_then_comes_again(make_rig):
+    """With Hermes' default `busy_input_mode: interrupt` a photo or a voice note stops the running turn, under the same
+    reason as /stop (#458). The reminder had said nothing yet, so it comes back ten minutes later."""
+    rig = make_rig(busy="interrupt")
+    rig.director.busy = "interrupt"
+    rig.busy_action(photo=True)
+    wid = rig.arm()
+    row = rig.settled(wid, ("done", "interrupted"))
+    wake = next(w for w in rig.rows("wakes") if w["id"] == wid)
+    if row["state"] == "done":  # This Hermes let the turn finish first: then the reminder must have been said.
+        assert row["delivered"] == 1, row
+        return
+    row = rig.occurrence(wid)  # Hermes before 0.23 shows HeartBeat the photo only after the turn's end.
+    assert row["error"] == "owner_message", (row, wake)
+    assert wake["status"] == "active" and wake["error_streak"] == 0, wake
+    assert 0 < wake["next_due_at"] - time.time() <= 601, wake
+
+
 def test_midturn_compaction_carrier(make_rig):
     from tests.fakes.fake_llm_provider import Text, ToolCall
 

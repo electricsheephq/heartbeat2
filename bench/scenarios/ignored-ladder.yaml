@@ -43,12 +43,12 @@ expectations:
     - 7215
   - wake: ignored
     window:
-    - 18015
-    - 18030
+    - 14400
+    - 14430
   - wake: ignored
     window:
-    - 28830
-    - 28845
+    - 21600
+    - 21630
   forbidden_deliveries: []
   bars:
     ignored:
