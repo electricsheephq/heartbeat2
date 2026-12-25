@@ -2558,12 +2558,13 @@ class Poller:
               f'check what is already done, and tell the owner if it still matters.{once}')
         waiting=[n for n in json.loads(s.get_meta('notice:'+w.session_key) or '[]') if n!=text]+[text]
         named={n:n.partition('(')[2].partition(')')[0] for n in waiting if 'ended without an answer: "' in n}
-        if len(named)>UNANSWERED_NAMED:
+        while len(named)>UNANSWERED_NAMED or len(waiting)>20 and named:
             # Many of them must not push other notices out. One of them keeps only its id: rather not what the owner asked for,
             # rather a wake that is named more than once, and the newest of those.
             out=min(reversed(named),key=lambda n:(asked(s.get_wake(named[n])),list(named.values()).count(named[n])<2))
             more=next((n for n in waiting if n.startswith(UNANSWERED_MORE)),UNANSWERED_MORE)
             ids=[i for i in more[len(UNANSWERED_MORE):].split(', ') if i not in {'',named[out]}]+[named[out]]
+            named.pop(out)
             waiting=[n for n in waiting if n not in {out,more}]+[UNANSWERED_MORE+', '.join(sorted(ids,key=lambda i:asked(s.get_wake(i)))[-20:])]
         s.set_meta('notice:'+w.session_key,json.dumps(waiting[-30:]))
 

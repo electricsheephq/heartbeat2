@@ -254,7 +254,8 @@ def kill_matcher(recorded):
 def alive(pid):
     try: os.kill(pid, 0)
     except ProcessLookupError: return False
-    return True
+    # One that has ended but that nobody has collected yet is still listed, as Z.
+    return not subprocess.run(['ps', '-o', 'stat=', '-p', str(pid)], capture_output=True, text=True).stdout.strip().startswith('Z')
 
 
 @pytest.mark.parametrize('kind', ['file', 'url'])
