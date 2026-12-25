@@ -1,0 +1,37 @@
+name: Repeating days
+on:
+  push:
+    branches: [run/repeating-days]
+permissions:
+  contents: read
+jobs:
+  play:
+    name: Worlds (${{ matrix.shard }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: pip install pytest pyyaml croniter psutil
+      - name: Play 400 worlds, four at a time
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          pids=()
+          for i in 0 1 2 3; do
+            from=$((10000 + SHARD * 400 + i * 100))
+            HB2_DAYS_SEEDS=$from-$((from + 100)) python -m pytest -q -p no:cacheprovider --basetemp="$RUNNER_TEMP/t$i" tests/test_random_days.py > "part$i.txt" 2>&1 &
+            pids+=($!)
+          done
+          failed=0
+          for p in "${pids[@]}"; do wait "$p" || failed=1; done
+          for i in 0 1 2 3; do head -c 20000 "part$i.txt"; tail -3 "part$i.txt"; done
+          exit $failed
