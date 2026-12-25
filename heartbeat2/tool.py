@@ -601,7 +601,8 @@ class Tool:
                                 and all(getattr(candidate,k) == getattr(w,k) for k in ('title','reason','urgent')))
                             # The owner asked for a new time, and only for that: their /pulse add reminder stays theirs (#364).
                             # An end or a new text they asked for doesn't take it from them either (#452, #467).
-                            own = {*timing,'note'} | ({'expires_at','max_fires'} if runs_until_stopped(w) else set())
+                            own = ({*timing,'note'} | ({'expires_at','max_fires'} if runs_until_stopped(w) else set())
+                                   | ({'urgent'} if asked_in_chat(w) else set()))  # agents try it against quiet hours
                             moved_for_owner = (asked and not w.role
                                 and w.kind in TIME_KINDS and candidate.kind in TIME_KINDS and (w.kind == 'at') == (candidate.kind == 'at')
                                 and (candidate.kind != 'self' or w.kind == 'self')

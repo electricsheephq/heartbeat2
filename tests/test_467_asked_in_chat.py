@@ -100,8 +100,8 @@ def test_the_agent_cannot_end_it_from_its_wake(engine):
         assert engine.tool.handle({**action, 'id': w.id}, session_id='sid')['error'] == 'owner_item'
 
 
-@pytest.mark.parametrize('args', [dict(note='Two tablets.'), dict(trigger={'kind': 'every', 'every': '2d'}), dict(until={'max_fires': 9})],
-                         ids=['text', 'time', 'end'])
+@pytest.mark.parametrize('args', [dict(note='Two tablets.'), dict(trigger={'kind': 'every', 'every': '2d'}), dict(until={'max_fires': 9}), dict(urgent=True)],
+                         ids=['text', 'time', 'end', 'urgent'])
 def test_what_the_owner_asks_to_change_leaves_it_theirs(engine, args):
     w, _ = ask(engine); got, out = change(engine, w, owner_asked=True, **args)
     assert out.get('ok') and policy.owner_recurring(got) and got.expires_at is None and governor.stays_unanswered(got) and 'owner_asked_ignored' not in out
@@ -176,6 +176,18 @@ def test_in_quiet_hours_its_message_waits_and_is_not_lost(engine):
     engine.clock.advance(3600 + 60); admit(engine, mid='m9', text='morning')
     told = engine.intake.pre_llm_call(session_id='sid', turn_id='t9', user_message='morning', platform='telegram')
     assert 'Time for the tablet.' in str(told)
+
+
+def test_an_hourly_one_does_not_pause_itself_at_night(engine):
+    engine.policy = replace(engine.policy, quiet_hours='22:00-08:00', timezone='UTC')
+    w, _ = ask(engine, trigger={'kind': 'every', 'every': '1h'}); runs = 0
+    for _ in range(30):
+        engine.clock.advance(max(1, engine.store.get_wake(w.id).next_due_at - engine.clock.now() + 1)); n = len(engine.ctx.calls); engine.tick()
+        if len(engine.ctx.calls) == n: continue
+        start(engine); respond(engine, outcome='done', notify=True, summary='Stretch.'); close(engine); runs += 1
+        session(engine, busy_since=None, busy_epoch=None)
+    done = [o for o in engine.store.list_occurrences(w.id) if o.state == 'done']
+    assert engine.store.get_wake(w.id).status == 'active' and runs > 20 and sum(not o.delivered for o in done) > 6
 
 
 def test_a_run_the_daily_turns_leave_out_is_named(engine):
