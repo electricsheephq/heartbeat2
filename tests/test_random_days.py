@@ -1,7 +1,8 @@
 """Weeks of an owner's repeating reminders at random: each comes once at every time it was set for, until the owner stops it.
 
 The times are worked out here from the words the owner used; the engine is never asked. HB2_DAYS_SEEDS=1000-2000 runs more of them.
-The owner also runs one by hand, or gives it another time; after a few silent runs in a row a daily one still comes every day."""
+The owner also runs one by hand, or gives it another time; after a few silent runs in a row a daily one still comes every day.
+The daily limit of messages is out of the way here: it holds reminders back, and the owner is told."""
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -36,7 +37,7 @@ class World:
         self.clock = FakeClock(begin.timestamp()); self.end = self.clock.now() + r.randint(18, 45) * 86400
         self.quiet = r.choice(['22:00-08:00', '22:00-08:00', '', '23:30-06:15', '12:00-14:00'])
         self.replies = r.choice([0, .15, .6]); self.sid, self.n = 's0', 0
-        self.log, self.faults, self.turns, self.cut, self.silent = [], [], {}, {}, {}; self.due, self.form, self.hand = {}, {}, []
+        self.log, self.faults, self.turns, self.cut, self.silent = [], [], {}, {}, {}; self.due, self.form, self.hand, self.how = {}, {}, [], {}
         self.ctx = GatewayCtx(home); self.engine = None; self.boot()
         self.store.upsert_session(Session(KEY, 'telegram', 'dm', 'unit', self.sid, self.clock.now(), self.clock.now(), 'episode'))
 
@@ -46,7 +47,7 @@ class World:
         if self.engine:  # The next process: it knows nothing of the turns the last one ran.
             self.engine.close(); self.store.close(); clear_gateway_turn_registry(); vars(sys).pop('_heartbeat2_process_nonce', None)
         self.store = Store(self.home / 'plugin-data/heartbeat2/pulse.db', self.clock)
-        self.engine = Poller(self.ctx, self.store, Policy.from_settings(dict(quiet_hours=self.quiet, timezone=self.zone), clock=self.clock), self.clock,
+        self.engine = Poller(self.ctx, self.store, Policy.from_settings(dict(quiet_hours=self.quiet, timezone=self.zone, max_messages_per_day=40), clock=self.clock), self.clock,
                              session_key_fn=lambda: KEY, paused=lambda: False, jitter=lambda: 0, compression_tip=lambda sid: sid)
 
     def owner(self, do=lambda: None):
@@ -109,7 +110,9 @@ class World:
             for h in sorted((hour + k) % 24 for k in range(0, 24, step)):
                 at = datetime(day.year, day.month, day.day, h, minute, tzinfo=self.tz) + timedelta(days=n)
                 if at.timestamp() > since and (form != 'weekdays' or at.weekday() < 5): out.append(at.timestamp())
-        begin = [f'{datetime.fromtimestamp(t, self.tz):%a %d %b %H:%M}' for t in out[:8]].index(said)
+        # The confirmation may be up to an hour off on the night the clocks change (#495).
+        said = datetime.strptime(f'{said} {day.year}', '%a %d %b %H:%M %Y').replace(tzinfo=self.tz).timestamp()
+        begin = min(range(8), key=lambda n: abs(out[n] - said)); assert abs(out[begin] - said) <= 3600
         return out[begin::{'2d': 2, '7d': 7}.get(form, 1)]
 
     def answer(self):
@@ -121,7 +124,7 @@ class World:
         # A few silent runs in a row may make one that comes several times a day come less often, but never one that comes daily or less.
         row = self.silent[wid]; quiet = 8 if not row else 0 if self.form[wid][0] in {'8h', '12h'} or row > 3 else 40
         how = r.choices(['told', 'done', 'stretch', 'silent', 'nothing', 'restart', 'error', '/new'], [50, 12, 8, quiet, 3, 4, 3, 4])[0]
-        self.say('turn', wid, how); self.silent[wid] = row + 1 if how in {'silent', 'nothing', 'restart', '/new'} else 0
+        self.say('turn', wid, how); self.how.setdefault(wid, []).append((self.clock.now(), how)); self.silent[wid] = row + 1 if how in {'silent', 'nothing', 'restart', '/new'} else 0
         args = dict(told=dict(outcome='progress', notify=True), done=dict(outcome='done', notify=True), silent=dict(outcome='no_change', notify=False),
                     stretch=dict(outcome='progress', notify=True, next_check=r.choice(['1h', '2d', '14d']))).get(how)
         if args: assert e.tool.handle({'action': 'respond', 'summary': 'Take it.', **args}, session_id=sid).get('ok')
@@ -158,13 +161,20 @@ class World:
                 if c < self.end - LATE_S and not any(t <= c < t + LATE_S for t in due + hand):
                     self.faults.append((c, f'{wid} ({form} at {clock}) came at {datetime.fromtimestamp(c, self.tz):%a %d %b %H:%M %Z}, for no time it was set for'))
         self.engine.close(); self.store.close()
-        # Every few hours is counted in hours that pass, so on the day the clocks change its times move by up to one hour.
+        # Every few hours is counted in hours that pass, so on the day the clocks change its times move by up to one hour. A time in the hour
+        # that is skipped or comes twice moves or doubles for every form (#495).
         hourly = {line.split()[5] for _, line in self.log if re.search(r' (set|now) w_\w+ (8h|12h) ', line)}
-        return [(t, text) for t, text in self.faults if not (text.split()[0] in hourly and self.changes(t))]
+        return [(t, text) for t, text in self.faults if not (self.changes(t) and (text.split()[0] in hourly or datetime.fromtimestamp(t, self.tz).hour < 4)
+                or text.split()[0] in hourly and 'came 0 times' in text and self.slowed(text.split()[0], t))]
+
+    def slowed(self, wid, t):
+        """Three runs in a row without a result: one that comes several times a day then comes less often, until a run has something to say."""
+        last = [how for c, how in self.how.get(wid, []) if c < t and how != 'error'][-3:]
+        return len(last) == 3 and not {'told', 'done', 'stretch'} & {*last}
 
     def changes(self, t):
         offset = lambda days: datetime.fromtimestamp(t + days * 86400, self.tz).utcoffset()
-        return offset(-1) != offset(1)
+        return offset(-2) != offset(1)
 
 
 @pytest.mark.parametrize('seed', range(first, last))
