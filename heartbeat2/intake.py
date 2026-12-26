@@ -1199,9 +1199,9 @@ class Intake:
             # While HeartBeat may not speak into this chat (off, estop, no injection consent, dm_only, not a gateway chat),
             # held results stay pending: the owner's limits cover them too.
             can_speak=e.session_can_receive(owner_session)
-            reports,shown=held_report_lines(s,key) if can_speak else ([],[])
+            reports,shown=held_report_lines(s,key,engine=e) if can_speak else ([],[])
             if reports:
-                lines.append("HeartBeat 2.0: while the owner's limits held your messages, your wake turns finished these and wanted to tell the owner. In this reply, tell them what still matters, briefly:")
+                lines.append("HeartBeat 2.0: while the owner's limits held your messages, your wake turns finished these and wanted to tell the owner. In this reply, tell them what still matters, briefly. Each line says when it was for; a reminder from then may be out of date, so name that time:")
                 lines+=reports
                 # Bound to this turn and process: a recovery turn after a crash never saw the list, so it can't acknowledge it.
                 s.set_meta('owner_report:'+session_id,json.dumps({'turn':turn_id,'epoch':e.epoch,'items':shown}))
