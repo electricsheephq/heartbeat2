@@ -558,7 +558,7 @@ def night(engine, hour=21, minute=0):
 
 def test_timed_quiet_chains_default_for_feasibility_and_receipt(engine, command):
     now = night(engine)
-    assert command('quiet for 3h') == 'Quiet for this chat: for 3h.'
+    assert command('quiet for 3h').startswith('Quiet for this chat: for 3h, until ')
     result = create(engine, {'kind':'at','at':'in 150m'}, until={'expires':'in 4h'})
     assert result.get('error') == 'invalid_request', result
     assert not engine.store.list_wakes(KEY)
