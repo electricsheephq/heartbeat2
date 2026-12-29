@@ -6,29 +6,11 @@ from types import SimpleNamespace as NS
 
 import pytest
 
+from hermes_rows import hermes_rows
 from test_real_loader import _load_hermes
 
 TITLE = 'Synthetic bridge canary title'
 STOP = 'Synthetic bridge canary keep'
-
-
-class _SidecarRecorder:
-    """Observes Hermes's own api_content backfill for the turn's user row.
-
-    Newer Hermes keeps that setter off the plugin-facing SessionDB, so it is
-    forwarded only where the pin still offers it there.
-    """
-
-    def __init__(self, db):
-        self._db, self.stamps = db, []
-        self.forwards = callable(getattr(db, 'set_message_api_content', None))
-
-    def __getattr__(self, name):
-        return getattr(self._db, name)
-
-    def set_message_api_content(self, session_id, row_id, content, api_content):
-        self.stamps.append((row_id, content, api_content))
-        return self._db.set_message_api_content(session_id, row_id, content, api_content) if self.forwards else True
 
 
 def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, monkeypatch, clock):
@@ -57,7 +39,6 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
     from gateway.session_context import clear_session_vars, set_session_vars
     from heartbeat2 import registration
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from hermes_state import SessionDB
     from tools.approval_context import reset_current_session_key, set_current_session_key
     from tools.registry import registry
 
@@ -119,10 +100,9 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
         asyncio.run(command_checks())
         key, sid = runner._session_key_for_source(source('61', 107)), 'bridge-fixture'
         assert engine.store.get_meta('private_chat:' + key) == '1'
-        db = SessionDB(db_path=home/'state.db')
-        db.create_session(sid, 'telegram')
-        recorder = _SidecarRecorder(db)
-        agent = NS(session_id=sid, model='fixture-model', platform='telegram', _session_db=recorder)
+        db = hermes_rows(home)
+        db.create(sid, 'telegram')
+        agent = NS(session_id=sid, model='fixture-model', platform='telegram', **db.agent_fields())
         bound = set_session_vars(platform='telegram', chat_id='61', chat_type='dm', session_key=key, session_id=sid)
         session_token = set_current_session_key(key)
         try:
@@ -147,7 +127,7 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
                            if multimodal else wake_text)
                 # Hermes may already have saved the user row before running
                 # the hook. Exercise the real DB-backfill path for both shapes.
-                rowid = db.append_message(sid, 'user', _durable_content(content))
+                rowid = db.append(sid, 'user', _durable_content(content))
                 row = {'role': 'user', 'content': content, '_row_id': rowid,
                        'display_kind': 'internal_notification'}
                 injected = _collect_pre_llm_call_context(
@@ -163,21 +143,20 @@ def test_private_dm_and_span_bridge_persist_only_in_string_sidecar(tmp_path, mon
                 else:
                     _stamp_api_content_sidecar(agent, [row], 0, '', injected, preflight_compressed=False)
                     assert TITLE in injected and STOP in injected
-                saved = db.get_messages(sid)[-1]
-                stamps = [stamp for stamp in recorder.stamps if stamp[0] == rowid]
+                saved = db.last(sid)
+                stamps = [stamp for stamp in db.stamps if stamp[0] == rowid]
                 for canary in (TITLE, STOP):
-                    assert canary not in saved['content']
+                    assert canary not in saved.content
                     assert canary not in json.dumps(row['content'])
                     if not multimodal:
                         # Hermes's own sidecar write: the durable copy stays clean, the API copy carries it.
                         (_, durable, api_copy), = stamps
                         assert canary not in json.dumps(durable) and canary in api_copy
                         assert canary in row['api_content']
-                        if recorder.forwards:
-                            assert canary in saved['api_content']
+                        assert canary in saved.api_content
                 if multimodal:
                     assert not stamps and 'api_content' not in row
-                    assert not saved.get('api_content')
+                    assert not saved.api_content
                 verdict = json.loads(registry.dispatch('pulse', {'action': 'respond', 'outcome': 'no_change',
                                                                   'notify': False}, session_id=sid))
                 assert verdict['ok']
@@ -227,7 +206,6 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
     from gateway.session_context import clear_session_vars, set_session_vars
     from heartbeat2 import registration
     from hermes_constants import reset_hermes_home_override, set_hermes_home_override
-    from hermes_state import SessionDB
     from tools.approval_context import reset_current_session_key, set_current_session_key
 
     token = set_hermes_home_override(home)
@@ -251,10 +229,9 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
         engine.paused = lambda: False
         engine.compression_tip = lambda sid: sid
         source = SessionSource(Platform.TELEGRAM, '61', chat_type='dm', user_id='61', message_id='201')
-        db = SessionDB(db_path=home / 'state.db')
-        db.create_session(sid, 'telegram')
-        recorder = _SidecarRecorder(db)
-        agent = NS(session_id=sid, model='fixture-model', platform='telegram', _session_db=recorder)
+        db = hermes_rows(home)
+        db.create(sid, 'telegram')
+        agent = NS(session_id=sid, model='fixture-model', platform='telegram', **db.agent_fields())
         bound = set_session_vars(platform='telegram', chat_id='61', chat_type='dm', session_key=key, session_id=sid)
         session_token = set_current_session_key(key)
         try:
@@ -267,7 +244,7 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
             # The fixture replaces the background loop with explicit ticks.
             monkeypatch.setattr(engine, 'needs_restart', engine._needs_restart)
             durable_content = _durable_content(content)
-            rowid = db.append_message(sid, 'user', durable_content)
+            rowid = db.append(sid, 'user', durable_content)
             row = {'role': 'user', 'content': content, '_row_id': rowid}
             injected = _collect_pre_llm_call_context(
                 agent, effective_task_id='fixture', turn_id='owner', original_user_message=text,
@@ -279,19 +256,19 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
                 assert hook_context_limit() == 10_000
             if case == 'list':
                 _append_multimodal_context(agent, row, '', injected, preflight_compressed=False)
-                saved = db.get_messages(sid)[-1]
-                assert saved['content'] == durable_content
+                saved = db.last(sid)
+                assert saved.content == durable_content
                 assert row['content'] == content and len(row['content']) == 2
                 assert card not in (json.dumps(row['content']) + injected)
-                assert not recorder.stamps and 'api_content' not in row and not saved.get('api_content')
+                assert not db.stamps and 'api_content' not in row and not saved.api_content
                 assert not s.postcard_batch(sid)
                 assert s.connection.execute('SELECT state,reserved_by FROM postcards').fetchone()[:] == ('tucked', None)
                 return
 
             _stamp_api_content_sidecar(agent, [row], 0, '', injected, preflight_compressed=False)
-            saved = db.get_messages(sid)[-1]
-            assert saved['content'] == row['content'] == text
-            (_, durable, api_copy), = [stamp for stamp in recorder.stamps if stamp[0] == rowid]
+            saved = db.last(sid)
+            assert saved.content == row['content'] == text
+            (_, durable, api_copy), = [stamp for stamp in db.stamps if stamp[0] == rowid]
             assert durable == text and api_copy == row['api_content']
             delivered = 2 if case == 'spill-limit' else 1
             if case == 'spill-limit':
@@ -301,8 +278,7 @@ def test_postcard_is_model_only_through_real_hermes(tmp_path, monkeypatch, clock
                 assert texts[2] not in api_copy
             assert s.postcard_batch(sid)['ids'] == ids[:delivered]
             assert all(body in api_copy for body in texts[:delivered])
-            if recorder.forwards:
-                assert saved['api_content'] == api_copy
+            assert saved.api_content == api_copy
             manager.invoke_hook('pre_api_request', session_id=sid, turn_id='owner', platform='telegram')
             manager.invoke_hook('on_session_end', session_id=sid, turn_id='owner', completed=True)
             states = [row[0] for row in s.connection.execute('SELECT state FROM postcards ORDER BY rowid')]
