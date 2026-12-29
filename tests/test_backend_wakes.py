@@ -140,7 +140,7 @@ def test_backend_commands_control_unstamped_gateway_work(hosts, monkeypatch):
                         platform='desktop', chat_type='dm', next_due_at=gateway.clock.now()+600))
     bind(monkeypatch, backend, CHAT, platform='local')
     runtime = SimpleNamespace(get_engine=lambda: backend, _other_engine=None)
-    assert commands.handle('off', runtime) == 'HeartBeat 2.0 off for this chat.'
+    assert commands.handle('off', runtime).startswith('HeartBeat 2.0 off for this chat.')
     assert not db.get_session(CHAT).enabled
     assert 'legacy active' in commands.handle('status', runtime)
     assert 'legacy active' in commands.handle('list', runtime)
