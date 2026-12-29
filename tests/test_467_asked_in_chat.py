@@ -1,5 +1,6 @@
 """A recurring reminder the owner asked for in chat lasts like one set with /pulse add (#467)."""
 from dataclasses import replace
+from datetime import datetime, timezone
 
 import pytest
 
@@ -168,12 +169,14 @@ def test_a_long_receipt_keeps_that_line(engine):
 
 
 def test_in_quiet_hours_its_message_waits_and_is_not_lost(engine):
+    """One that comes every two hours: at a time of day named for once a day it would come (#475)."""
     engine.policy = replace(engine.policy, quiet_hours='22:00-08:00', timezone='UTC')
-    w, out = ask(engine, trigger={'kind': 'cron', 'cron': '0 7 * * *'}); assert 'Quiet hours hold its messages until' in out['receipt']
+    engine.clock.wall = datetime(2025, 10, 12, 23, tzinfo=timezone.utc).timestamp()
+    w, out = ask(engine, trigger={'kind': 'cron', 'cron': '0 */2 * * *'}); assert 'Quiet hours hold its messages until' in out['receipt']
     engine.clock.advance(w.next_due_at - engine.clock.now() + 1); engine.tick(); start(engine)
     respond(engine, outcome='progress', notify=True, summary='Time for the tablet.'); close(engine)
-    o, = engine.store.list_occurrences(w.id); assert o.state == 'done' and not o.delivered
-    engine.clock.advance(3600 + 60); admit(engine, mid='m9', text='morning')
+    o, = [o for o in engine.store.list_occurrences(w.id) if o.state == 'done']; assert not o.delivered
+    engine.clock.advance(9 * 3600); admit(engine, mid='m9', text='morning')
     told = engine.intake.pre_llm_call(session_id='sid', turn_id='t9', user_message='morning', platform='telegram')
     assert 'Time for the tablet.' in str(told)
 

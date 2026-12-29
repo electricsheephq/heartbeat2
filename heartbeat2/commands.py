@@ -12,7 +12,7 @@ from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
+from .policy import owner_recurring, BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
 from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
@@ -89,10 +89,10 @@ def named_times(engine, w, due):
 
 
 def at_named_time(engine, w, due, now):
-    """Whether this is a repeating reminder of the owner's that comes now, at a time they named: quiet hours don't hold it, or it
+    """Whether this is a repeating reminder the owner set or asked for that comes now, at a time they named: quiet hours don't hold it, or it
     would never come (#475). One that comes more often than every four hours still pauses at night, and
     one that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
-    if w.kind not in RECURRING_KINDS or not is_owner(w) or now - due > NAMED_LATE_S: return False
+    if w.kind not in RECURRING_KINDS or not (is_owner(w) or owner_recurring(w)) or now - due > NAMED_LATE_S: return False
     if not named_times(engine, w, due): return False
     if w.kind == 'every': return w.base_interval_s >= governor.NAG_S
     # A cron's gaps, counted on a clock that is never changed: an hour that repeats or is missing once a year doesn't count.
@@ -521,7 +521,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                 # The stored time is either a failed delivery's retry or an earlier hold's end (for example quiet hours).
                 until=float(engine.store.get_meta('not_before:'+o.id) or 0) or None
                 retry=o.error=='inject_failed' or int(engine.store.get_meta('inject_failures:'+o.id) or 0)>0
-            message_held=engine.message_hold_reason(w,session)
+            message_held=engine.message_hold_reason(w,session,o)
             text=engine.render_occurrence(w,replace(o,force_silent=bool(message_held)),session,
                                          held_by=reason if reason and defer and not off else (o.error if waiting else ''),
                                          message_held=message_held,cache_line=wake_cache,held_reports='')
