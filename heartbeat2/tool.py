@@ -49,7 +49,8 @@ RESPOND_ONLY_HINTS = {'scratch': 'to change standing instructions, update note',
                       'outcome': 'to end a wake, cancel it',
                       'notify': 'outside a wake turn, tell the owner in your reply',
                       'summary': 'outside a wake turn, tell the owner in your reply'}
-DESCRIPTION = ('Your own time in this chat. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
+DESCRIPTION = ('Reminders and follow-ups in this chat, once or repeating ("remind me at 7", "every morning at 7", "every Friday at 5", "tell me when it is done"), and your own time here. '
+               'They come back into this conversation with its context; a repeating one the owner asks for runs until they stop it. Use create to arm a wake/watcher (note and trigger.kind required), or a role '
                '(role=true on every/cron/self) for a standing responsibility you own: no expiry, a turns-per-day budget, a desk view; list to inspect; desk to read your desk now (your roles, what is due, held messages, turns, messages and cost left today); '
                'update to change instructions or trigger; pause to suspend (pause_for: "12h" resumes it on its own); resume to restart a paused wake, or a running wake a session switch or /new orphaned while this conversation stayed live (id=orphaned for all; the owner resumes the rest); '
                'cancel to end it; off to stop checks for this chat. A JSON command or supported event watcher can set handoff_to '
