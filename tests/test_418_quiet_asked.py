@@ -24,9 +24,9 @@ def e(engine):
 
 
 def ask(e, asked, due, **args):
-    """The owner asks for it in chat; the agent arms it in that turn."""
+    """The owner asks for it in chat, as "in 40 minutes" (a clock time they name comes at night anyway, #487); the agent arms it in that turn."""
     e.clock.wall = at(asked); owner_turn(e, 'ask' + asked)
-    w, result = create(e, trigger={'kind': 'at', 'at': f'2026-10-{due}:00+00:00'}, **args); finish(e)
+    w, result = create(e, trigger={'kind': 'at', 'at': f'in {round((at(due) - at(asked)) / 60)}m'}, **args); finish(e)
     return w, result['receipt']
 
 
