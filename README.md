@@ -204,6 +204,7 @@ pulse tool results name the ignored setting.
 | `/pulse` | Status: scheduler, consent, local time, quiet hours, today's counts, next due |
 | `/pulse add in 2h check the deploy` | A one-off wake |
 | `/pulse add every 1d at 09:00 plan my day` | A recurring wake at a fixed time |
+| `/pulse add every Monday at 18:00 put the bins out` | On a weekday. Also `every second Friday`, `every Mon, Wed and Fri` and `every weekday` (Monday to Friday) |
 | `/pulse add when silent 24h ask how the trip went` | Once per silence of that length |
 | `/pulse role self <charter>` · `/pulse role every 1d at 09:00 <charter>` | Hand the agent a role: a standing responsibility with a notebook and a daily turn budget. `self` lets the agent pace it. |
 | `/pulse desk` | The agent's desk: each role's rhythm, last result and next turn; today's messages, turns and cost against your limits; and why messages are held, if they are. Finished roles stay on it until you've written in the chat (for up to 24 hours), and it counts results held for you. |
