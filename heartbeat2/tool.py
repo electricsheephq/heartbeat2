@@ -9,7 +9,7 @@ import re
 
 from .model import Wake, Session, TIME_KINDS, RECURRING_KINDS, PROBE_KINDS, EVENT_KINDS, FINISHED_WAKE_STATUSES
 from .policy import BACKEND_SCHEDULE_ONLY, LOCAL_SURFACES, platform_refusal, session_platform, owner_class, is_owner, holds_messages, cap_counts, is_keep_warm, is_promise, agreed_watcher, asked_in_chat, only_owner_ends, runs_until_stopped, goes_first
-from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, next_cron, skipped_fires, zone
+from .schedule import PAUSE_SKIP_CAP, parse_at, parse_duration, next_every, skipped_fires, zone
 from . import governor, serving
 from .grants import armed_thread, dm_only_refuses, event_route_refuses, observed_thread, TELEGRAM_GROUP_TYPES, TOOL_HINT
 
@@ -1070,7 +1070,7 @@ class Tool:
                 due=next_every(now,w.eff_interval_s,anchor=trigger.get('at') if kind=='every' else None,timezone=tz,
                                since=None if 'trigger' in args or w.status=='proposed' else w.next_due_at,**e.timing(w))
             elif kind=='cron':
-                due=next_cron(trigger['cron'],now=now,timezone=tz,minimum_interval_s=w.eff_interval_s or 0)
+                due=governor.first_cron(e,w,w.eff_interval_s)
             elif kind in PROBE_KINDS: due=now
             else: due=None
             w=replace(w,next_due_at=due)
