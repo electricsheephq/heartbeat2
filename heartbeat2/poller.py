@@ -25,7 +25,7 @@ from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
 from .policy import LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, owner_class, agreed_watcher, goes_first, is_watcher, one_shot, owner_recurring, holds_messages, is_keep_warm, is_direct_chat, is_promise, runs_until_stopped, sleeps, only_owner_ends
 from .schedule import time_due, local_day, local_neighbours, parse_duration, next_cron, next_every, zone
-from .store import (BACKEND_REINJECT_PREFIX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
+from .store import (BACKEND_REINJECT_PREFIX, NOTICES_MAX, FAILURE_NOTICE_PREFIX, FIRST_ACCEPTED_PREFIX, HEADS_UP_PREFIX, LONG_WAIT_PREFIX, STILL_ASKED_PREFIX,
                     OWNER_HOLDS_PREFIX, OWN_TIME_SCHEDULE_STATUSES, PROMPT_DIGEST_PREFIX, prompt_digest, SPAN_IN_FLIGHT, hermes_call, is_held_report)
 from . import delivery, fallback, governor, serving, tui_probe
 from .own_time_file import NOTE_FILE_STATUS, is_config_refusal, note_file_digest, read_note_file
@@ -536,7 +536,7 @@ class Poller:
     def notice(self,key,text):
         name='notice:'+key
         current=json.loads(self.store.get_meta(name) or '[]')
-        if text not in current: self.store.set_meta(name,json.dumps((current+[text])[-30:]))
+        if text not in current: self.store.set_meta(name,json.dumps((current+[text])[-NOTICES_MAX:]))
 
     def notice_first(self,most,alike,key,text,more):
         """The first of these by name, and one line with the count of the rest: the list of notices is short, and others need it too."""
@@ -2558,14 +2558,15 @@ class Poller:
               f'check what is already done, and tell the owner if it still matters.{once}')
         waiting=[n for n in json.loads(s.get_meta('notice:'+w.session_key) or '[]') if n!=text]+[text]
         named={n:n.partition('(')[2].partition(')')[0] for n in waiting if 'ended without an answer: "' in n}
-        if len(named)>UNANSWERED_NAMED:
+        while len(named)>UNANSWERED_NAMED or len(waiting)>NOTICES_MAX and named:
             # Many of them must not push other notices out. One of them keeps only its id: rather not what the owner asked for,
             # rather a wake that is named more than once, and the newest of those.
             out=min(reversed(named),key=lambda n:(asked(s.get_wake(named[n])),list(named.values()).count(named[n])<2))
             more=next((n for n in waiting if n.startswith(UNANSWERED_MORE)),UNANSWERED_MORE)
             ids=[i for i in more[len(UNANSWERED_MORE):].split(', ') if i not in {'',named[out]}]+[named[out]]
+            named.pop(out)
             waiting=[n for n in waiting if n not in {out,more}]+[UNANSWERED_MORE+', '.join(sorted(ids,key=lambda i:asked(s.get_wake(i)))[-20:])]
-        s.set_meta('notice:'+w.session_key,json.dumps(waiting[-30:]))
+        s.set_meta('notice:'+w.session_key,json.dumps(waiting[-NOTICES_MAX:]))
 
     def end_max_fires(self,w):
         """Retire a spent cap once the last running turn has settled. A one-time wake ends by itself, so a cap says nothing more."""

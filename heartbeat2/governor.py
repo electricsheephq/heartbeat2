@@ -333,9 +333,9 @@ def finish(engine,wake,occurrence,*,owner_replied=False):
             if back is not None:
                 s.cas_wake(w.id,w.status,expected_version=w.version,next_due_at=back)
                 return
-        if occurrence.outcome!='unreported':
+        if occurrence.outcome!='unreported' or owner_replied:
             if s.get_meta('unanswered:'+w.id): s.set_meta('unanswered:'+w.id,'')  # An answered run ends the streak.
-        elif not occurrence.delivered and not owner_replied: engine.name_unanswered(w,occurrence)
+        elif not occurrence.delivered: engine.name_unanswered(w,occurrence)
         if engine.end_max_fires(w): return
         apply(engine,w,next_check=occurrence.next_check_s,fire=occurrence)
         history=[o for o in s.list_occurrences(w.id) if o.state=='done']
