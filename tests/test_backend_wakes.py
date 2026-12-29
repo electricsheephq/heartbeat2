@@ -1984,8 +1984,9 @@ def gateway_trace(package, home, clock, monkeypatch):
             assert db.get_meta('outages') == outages
             delayed, = [text for text, key in ctx.calls if key == 'delayed']
             assert '(held by a pause)' in delayed
-            assert 'This reminder was due ' not in delayed
-            return trace, delayed
+            # A pause is no outage. Since #488 a held reminder names its due time; the rest is as it was.
+            assert 'say it is late' not in delayed and 'say that it is late' not in delayed
+            return trace, re.sub(r"\nThis reminder was due [^\n]*name the time it was for[^\n]*", '', delayed)
         finally:
             engine.close()
 
@@ -2032,6 +2033,8 @@ def test_gateway_matches_v0434(tmp_path, clock, monkeypatch):
     for (status, calls, notices, tables), (old_status, old_calls, old_notices, old_tables) in zip(current, previous, strict=True):
         # New since #457: what done means for a repeating wake.
         calls = [(call[0].replace(', say nothing. Settled only for this time, and wanted again next time: outcome="progress", notify=false and a one-line summary. Settled for good: outcome="done", notify=false, which ends every later time too.', ', end it silently: outcome="done", notify=false.'), *call[1:]) for call in calls]
+        # New since #488: a held reminder names its due time.
+        calls = [(re.sub(r"\nThis reminder was due [^\n]*name the time it was for[^\n]*", '', call[0]), *call[1:]) for call in calls]
         assert (status, calls, notices) == (old_status, old_calls, old_notices)
         for table, rows in tables.items():
             # Gateway epochs are pid-qualified since #262; the nonce is the same fixture value.
