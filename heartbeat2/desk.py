@@ -170,7 +170,9 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
                     f' your wake turns wanted to send (newest: {title})')
     held = ('quiet hours' if quiet_until(view,key) is not None else
             "the owner hasn't replied yet" if session.unanswered_count >= policy.max_unanswered else
-            "today's message limit" if counts['delivered'] - own >= policy.max_messages_per_day else '')
+            "today's message limit" if counts['delivered'] - own >= policy.max_messages_per_day else
+            "today's last messages are kept for the owner's repeating reminders" if hasattr(engine_or_store,'owner_need')
+            and (need := engine_or_store.owner_need(session)[2]) and counts['delivered'] - own + need >= policy.max_messages_per_day else '')
     if held and held == "the owner hasn't replied yet" and any(agreed_watcher(w) for w in store.list_wakes(key, status='active')):
         held += ' (watchers the owner asked for still send their alerts)'
     if held == 'quiet hours' and any(still_arrives(view, w, now) for w in other):

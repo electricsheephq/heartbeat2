@@ -81,8 +81,8 @@ def test_a_follow_up_has_a_share_of_its_own(full):
     assert [t for t, i, _ in day(e, '15T13:00') if i == w.id]
 
 
-def test_a_reminder_that_mostly_says_nothing_keeps_no_messages(full):
-    e = full; w = ask(e, '0 8-21 * * *'); day(e, '15T12:30', mute=w.id); assert e.owner_need(e.store.get_session(KEY))[2] == 0 and e.owner_need(e.store.get_session(KEY))[0] >= 9
+def test_a_reminder_that_mostly_says_nothing_keeps_one_message(full):
+    e = full; w = ask(e, '0 8-21 * * *'); day(e, '15T12:30', mute=w.id); assert e.owner_need(e.store.get_session(KEY))[2] == 1 and e.owner_need(e.store.get_session(KEY))[0] >= 9
     owner_turn(e); own = [create(e, kind='at', trigger={'kind': 'at', 'at': f'in {60 * n + 45}m'}, requested=False)[0].id for n in range(5)]; finish(e)
     got = {i: sent for _, i, sent in day(e, '15T18:59', mute=w.id) if i in own}; assert len(got) == 5 and all(got.values())
 
@@ -97,3 +97,22 @@ def test_what_can_no_longer_come_is_not_counted(full):
 def test_a_silence_wake_of_the_agent_waits_instead_of_falling_away(full):
     e = full; ask(e, '0 18-23 * * *'); s = e.store.get_session(KEY); w = [create(e, kind='owner_silent', trigger={'kind': 'owner_silent', 'after': '1h'}, requested=False)[0] for _ in [owner_turn(e)]][0]; finish(e)
     pulse(e, 'role every 1h at 00:05 Talk'); day(e, '15T06:00'); assert not [o for o in e.store.list_occurrences(w.id) if o.state == 'skipped']
+
+
+def test_and_it_goes_on_when_the_agent_has_a_lot_to_say(full):
+    """At the message limit such a check wouldn't run at all, and what it looks for would go unnoticed."""
+    e = full; w = ask(e, '0 9-21 * * *'); owner_turn(e)
+    for n in range(8): create(e, kind='at', trigger={'kind': 'at', 'at': f'in {60 * n + 750}m'}, requested=False)
+    finish(e); got = day(e, '15T23:00', mute=w.id); assert sum(i == w.id for _, i, _ in got) == 13 and sum(sent for *_, sent in got) <= 6
+
+
+def test_with_low_limits_one_of_two_still_comes(full):
+    e = full; limits(e, max_model_wakes_per_day=5, max_messages_per_day=2); a, b = ask(e, '0 12 * * *'), ask(e, '0 18 * * *'); pulse(e, 'role every 3h at 00:10 Talk'); own_work(e, 'promises')
+    got = day(e, '15T23:59'); assert [i for _, i, sent in got if sent and i in {a.id, b.id}] and len(got) <= 5 and sum(sent for *_, sent in got) <= 2
+
+
+def test_it_says_why(full):
+    e = full; ask(e); own_work(e, 'roles'); day(e, '15T17:59'); s = e.store.get_session(KEY)
+    from heartbeat2.desk import render_desk
+    desk = render_desk(e, s, clock=e.clock, timezone='UTC', policy=e.policy); assert "last messages are kept for the owner's repeating reminders" in desk
+    left = [o for o in e.store.list_occurrences(state='skipped') if o.error == 'kept_for_reminders']; assert left and "kept for your repeating reminders" in pulse(e, f'why {left[0].wake_id}')

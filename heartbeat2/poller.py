@@ -59,7 +59,7 @@ ACK_QUEUED_MAX_S = 3600  # other turns in the chat can stretch that wait to this
 KEEP_WARM_NOTICE_AFTER = 7200  # keep-warm unable to ping this long is worth one line to the owner (#234)
 BACKEND_RESEND_MIN_AGE_S = 30
 BACKEND_RESEND_SAMPLE_GAP_S = 5  # One default Runtime tick, measured on the monotonic clock.
-FINAL_SKIP_REASONS = frozenset({'unanswered','asleep','daily_model_cap','daily_cost_cap','daily_message_cap','dm_only','destination_changed',
+FINAL_SKIP_REASONS = frozenset({'unanswered','asleep','kept_for_reminders','daily_model_cap','daily_cost_cap','daily_message_cap','dm_only','destination_changed',
     'non_gateway','session_off','source_disabled','cancel_on_reply','expired','max_fires','nothing_to_report'})
 # Every claim records its poller's epoch; an epoch outside this set was minted
 # by another (for a startup replay: the crashed) process.
@@ -1852,14 +1852,14 @@ class Poller:
                 n+=wake_quiet_until(self,w,at,now=at) is None  # Quiet hours skip that time.
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
             turns+=n
-            if n and self.usually_speaks(w): messages+=n
+            messages+=n if self.usually_speaks(w) else min(n,1)  # At the message limit it wouldn't even run.
         counted[key]=turns,turns+had,messages,messages+said
         return counted[key]
 
     def kept_for_owner(self,w,s,totals,*,messages=False,silent=False):
         """Whether the turns, or the messages, that are left today are kept for the owner's recurring reminders in this chat. All of the
-        agent's own work leaves them what they can still need. If they need more than three quarters of the day's, its follow-ups still
-        have a quarter, and so has all of it together, unless a follow-up can't speak. The limit itself stays as it is."""
+        agent's own work leaves them what they can still need. If they need more than three quarters of the day's, it still has a
+        quarter, and its follow-ups have one of the turns for themselves, unless they can't speak. The limit itself stays as it is."""
         if goes_first(w) or is_keep_warm(w): return False
         cap,used=(self.policy.max_messages_per_day,totals['delivered']) if messages else (self.policy.max_model_wakes_per_day,totals['model_turns'])
         need,whole=self.owner_need(s)[2:] if messages else self.owner_need(s)[:2]
@@ -1868,7 +1868,7 @@ class Poller:
             from .desk import agreed_reports
             if agreed_reports(self.store,s.session_key): return False
         quarter=max(1,cap//4)
-        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w))[messages]>=quarter
+        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w) and not messages)[messages]>=quarter
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
@@ -1962,7 +1962,7 @@ class Poller:
         no_turn=silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2) or self.kept_for_owner(w,s,totals,silent=silent)
         if no_turn or not message_held and self.kept_for_owner(w,s,totals,messages=True):  # A report-back or check-in speaks, or it doesn't run.
             if is_watcher(w) or is_promise(w) or w.kind=='owner_silent' or w.trigger_json.get('report_back'): return 'held_daily_cap',True,None
-            return 'daily_model_cap' if no_turn else 'daily_message_cap',False,None
+            return 'kept_for_reminders',False,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
         if now<float(self.store.get_meta('not_before:'+o.id) or 0):
