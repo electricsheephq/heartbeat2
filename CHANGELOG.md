@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-31
+
+**Your reminders stay yours.** One you set or ask for runs until you stop it, comes at the times it was set for, survives `/new`, and if one can't come, you are told.
+
+**What you may notice after the update:** repeating reminders come more often than before where they used to be skipped, some of them at night, and each message counts toward the 6 a day (`max_messages_per_day`). `/pulse list` shows what you have. One that went without a reply under an older version may sit on another day than you set (`every 2d`, `every 7d`): check it in the list. No new Hermes hook and no change to the database, so if you are on 0.7.1, automatic updates bring this version.
 
 - **A recurring reminder you set runs until you stop it.** One set with `/pulse add every ...` used to end after 14 days (`max_lifetime_days`), and nobody was told. Now it has no end date, and the confirmation says "Runs until you stop it." Every 30 days the reminder itself ends with one line asking whether you still want it. No answer means it goes on; a clear no ends it. An end you choose still counts, and asking your agent for one no longer makes the reminder count as the agent's. An end further away than 14 days that you chose under an older version was cut to 14 days there and is gone now, so set it again. The agent's own recurring wakes, watchers and one-time reminders keep their limits. **If you go back to an older version:** it gives such a reminder a 14-day limit again, counted from the day you set it, so one older than that ends without a word. (#452)
 - **No reply is not a no.** A recurring reminder you set with `/pulse add` used to pause after three messages without a reply, or later because too few of its messages counted as useful. Now it goes on. After three without a reply, the next one adds that it keeps reminding you until you say stop, at most once in 30 days. Still in force: the daily and spending limits, the pause after errors, after six runs in a row in which there was nothing to do, and after six in a row that were already settled for a reminder that comes more often than every four hours. The agent's own wakes pause as before. A reminder the agent changed by itself counts as the agent's: after two messages without a reply, the next ones are held until you write. (#427)
@@ -45,7 +49,7 @@
   - If you write just as a report-back turn starts, you can hear a held result twice.
   - Many of the agent's one-time wakes that can speak can still delay a reminder of yours, or an alert you asked for. If your recurring reminders alone need more than three quarters of the day's turns, they can lose up to a quarter to those wakes.
   - The limits listed for 0.7.1 and 0.7.0 still apply, except the one about `/new` (#417).
-- Going back to 0.7.1 drops the agent's waiting one-time wakes on its first tick, as before, and loses the result of a silent turn that had answered but not ended.
+- Going back to 0.7.1 needs no database step, but the old rules apply again from its first tick: repeating reminders at a time in quiet hours are skipped, `done` can end a repeating reminder, no reply can pause one, and reminders without an end get one (see the entries above). It also drops the agent's waiting one-time wakes, as before, and loses the result of a silent turn that had answered but not ended.
 
 ## 0.7.1 — 2026-12-26
 
