@@ -23,14 +23,14 @@ def own_work(e, kind):
         finish(e)
 
 
-def day(e, until, notify=True):
-    """Every turn answers with a message; returns (when, wake id, whether it was sent)."""
+def day(e, until, mute=''):
+    """Every turn answers with a message, but not those of `mute`; returns (when, wake id, whether it was sent)."""
     out = []
     while e.clock.now() < at(until):
         n = len(e.ctx.calls); e.clock.advance(60); e.tick()
         if len(e.ctx.calls) == n: continue
         start(e); f = e.intake.flights['sid']; e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
-        e.tool.handle({'action': 'respond', 'outcome': 'progress', 'notify': notify, 'summary': f'Done {len(out)}.'}, session_id='sid')
+        e.tool.handle({'action': 'respond', 'outcome': 'progress', 'notify': f.wake_id != mute, 'summary': f'Done {len(out)}.'}, session_id='sid')
         sent = e.intake.transform_llm_output(response_text='Here it is.', session_id='sid', turn_id='turn') != '[SILENT]'
         e.intake.on_session_end(session_id='sid', turn_id='turn', completed=True, failed=False, interrupted=False)
         out.append((datetime.fromtimestamp(e.clock.now(), timezone.utc).strftime('%dT%H:%M'), f.wake_id, sent)); session(e, busy_since=None, busy_epoch=None, unanswered_count=0)
@@ -68,3 +68,32 @@ def test_after_the_reminder_the_rest_is_free_again(full):
 def test_a_waiting_wake_is_written_once(full):
     e = full; own_work(e, 'promises'); day(e, '15T23:00'); waiting = [o for o in e.store.list_occurrences(state='pending')]; assert waiting
     e.tick(); before = e.store.connection.total_changes; e.tick(); assert e.store.connection.total_changes - before < len(waiting)
+
+
+def limits(e, **changes):
+    e.policy = e.policy.__class__.from_settings({**dict(quiet_hours='', timezone='UTC', max_active=100, max_active_profile=200), **changes}, clock=e.clock)
+
+
+def test_a_follow_up_has_a_share_of_its_own(full):
+    """A role uses the agent's quarter at night, while quiet hours hold the follow-up."""
+    e = full; limits(e, quiet_hours='22:00-08:00'); ask(e, '0 * * * *'); pulse(e, 'role every 1h at 00:10 Look after things')
+    owner_turn(e); w, _ = create(e, kind='at', trigger={'kind': 'at', 'at': 'in 10h'}, requested=False); finish(e)
+    assert [t for t, i, _ in day(e, '15T13:00') if i == w.id]
+
+
+def test_a_reminder_that_mostly_says_nothing_keeps_no_messages(full):
+    e = full; w = ask(e, '0 8-21 * * *'); day(e, '15T12:30', mute=w.id); assert e.owner_need(e.store.get_session(KEY))[2] == 0 and e.owner_need(e.store.get_session(KEY))[0] >= 9
+    owner_turn(e); own = [create(e, kind='at', trigger={'kind': 'at', 'at': f'in {60 * n + 45}m'}, requested=False)[0].id for n in range(5)]; finish(e)
+    got = {i: sent for _, i, sent in day(e, '15T18:59', mute=w.id) if i in own}; assert len(got) == 5 and all(got.values())
+
+
+def test_what_can_no_longer_come_is_not_counted(full):
+    e = full; w = ask(e, '*/30 * * * *'); s = e.store.get_session(KEY)
+    e.store.cas_wake(w.id, 'active', max_fires=3); assert e.owner_need(s)[0] == 3
+    e.store.cas_wake(w.id, 'active', max_fires=None, expires_at=at('15T02:00')); assert e.owner_need(s)[0] <= 4
+    e.store.cas_wake(w.id, 'active', status='paused'); assert e.owner_need(s)[0] == 0
+
+
+def test_a_silence_wake_of_the_agent_waits_instead_of_falling_away(full):
+    e = full; ask(e, '0 18-23 * * *'); s = e.store.get_session(KEY); w = [create(e, kind='owner_silent', trigger={'kind': 'owner_silent', 'after': '1h'}, requested=False)[0] for _ in [owner_turn(e)]][0]; finish(e)
+    pulse(e, 'role every 1h at 00:05 Talk'); day(e, '15T06:00'); assert not [o for o in e.store.list_occurrences(w.id) if o.state == 'skipped']

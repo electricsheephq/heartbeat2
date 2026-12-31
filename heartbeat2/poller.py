@@ -548,6 +548,7 @@ class Poller:
         self.notice(key,text)
 
     def ledger(self,wake,**counts):
+        if self._owner_reserve: self._owner_reserve.clear()  # A turn has begun: what was counted in this tick no longer holds.
         self.store.add_ledger(local_day(self.clock.now(),self.policy.resolved_timezone()),wake.id,**counts)
 
     def timing(self,w):
@@ -1826,35 +1827,48 @@ class Poller:
                 if reason!='quiet_hours' and not reason.startswith('held_'): return True
         return False
 
-    def owner_turns(self,s):
-        """The turns that the owner's recurring reminders in this chat can still need today, up to the day's limit, and those with the ones they had."""
-        n,had,tz,cap=0,0,self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
+    def usually_speaks(self,w):
+        """Whether a repeating reminder needs a message as well as a turn: "check this every hour, tell me only if …" mostly doesn't."""
+        done=[o for o in self.store.list_occurrences(w.id) if o.state=='done'][-5:]
+        return not done or any(o.delivered or o.notify for o in done)
+
+    def owner_need(self,s):
+        """What the owner's recurring reminders in this chat can still need today, up to the day's limit, and that with what they had:
+        (turns, turns and those they had, messages, messages and those they had)."""
+        tz,cap=self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
         today=local_day(self.clock.now(),tz)
         key,counted=(s.session_key,today),self._owner_reserve
         if counted is None: counted={}  # not in a tick
         if key in counted: return counted[key]
         from .commands import wake_quiet_until
+        turns=had=messages=said=0
         for w in self.store.owner_wakes(s.session_key):
             if w.kind not in RECURRING_KINDS: continue
-            had+=(self.store.get_ledger(today,w.id) or {}).get('model_turns',0)
-            n+=len(self.store.list_occurrences(w.id,state='pending'))
+            row=self.store.get_ledger(today,w.id) or {}; had+=row.get('model_turns',0); said+=row.get('delivered',0)
+            left=cap if w.max_fires is None else max(0,w.max_fires-w.fires)
+            n=min(left,sum(o.state in {'pending','claimed'} for o in self.store.list_occurrences(w.id)))
             at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
-            while at is not None and n<cap and local_day(at,tz)<=today:
+            while at is not None and turns+n<cap and n<left and local_day(at,tz)<=today and (w.expires_at is None or at<w.expires_at):
                 n+=wake_quiet_until(self,w,at,now=at) is None  # Quiet hours skip that time.
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
-        counted[key]=n,n+had
+            turns+=n
+            if n and self.usually_speaks(w): messages+=n
+        counted[key]=turns,turns+had,messages,messages+said
         return counted[key]
 
     def kept_for_owner(self,w,s,totals,*,messages=False,silent=False):
         """Whether the turns, or the messages, that are left today are kept for the owner's recurring reminders in this chat. All of the
-        agent's own work leaves them what they can still need. If they need more than three quarters of the day's, it still has the last
-        quarter, unless it can't speak. The limit itself stays as it is."""
+        agent's own work leaves them what they can still need. If they need more than three quarters of the day's, its follow-ups still
+        have a quarter, and so has all of it together, unless a follow-up can't speak. The limit itself stays as it is."""
         if goes_first(w) or is_keep_warm(w): return False
         cap,used=(self.policy.max_messages_per_day,totals['delivered']) if messages else (self.policy.max_model_wakes_per_day,totals['model_turns'])
-        need,whole=self.owner_turns(s)
+        need,whole=self.owner_need(s)[2:] if messages else self.owner_need(s)[:2]
         if not need or used+need<cap: return False
+        if w.trigger_json.get('report_back'):  # It may pass on what a watcher the owner asked for has found (#108).
+            from .desk import agreed_reports
+            if agreed_reports(self.store,s.session_key): return False
         quarter=max(1,cap//4)
-        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone())[messages]>=quarter
+        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w))[messages]>=quarter
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
@@ -1947,7 +1961,7 @@ class Poller:
         # A promise that can't speak leaves half of the day's turns to everything else.
         no_turn=silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2) or self.kept_for_owner(w,s,totals,silent=silent)
         if no_turn or not message_held and self.kept_for_owner(w,s,totals,messages=True):  # A report-back or check-in speaks, or it doesn't run.
-            if is_watcher(w) or is_promise(w) or w.trigger_json.get('report_back'): return 'held_daily_cap',True,None
+            if is_watcher(w) or is_promise(w) or w.kind=='owner_silent' or w.trigger_json.get('report_back'): return 'held_daily_cap',True,None
             return 'daily_model_cap' if no_turn else 'daily_message_cap',False,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None

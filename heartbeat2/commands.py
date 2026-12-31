@@ -358,8 +358,8 @@ def _occurrences(engine, wake):
         'app_closed':'held: app window is closed', 'held_asleep':'held: chat asleep until you write',
         AWAITING_OWNER:'held: '+AWAITING_OWNER_TEXT,
         'asleep':'dropped: chat asleep (no message from you for '+str(engine.policy.sleep_after_days)+'+ days)',
-        'unanswered':'dropped: unanswered mute', 'daily_model_cap':f'dropped: daily model cap ({engine.policy.max_model_wakes_per_day})',
-        'daily_message_cap':f'dropped: daily message cap ({engine.policy.max_messages_per_day})', 'expired_held':'expired while held'}
+        'unanswered':'dropped: unanswered mute', 'daily_model_cap':f'dropped: daily model cap ({engine.policy.max_model_wakes_per_day}, the last ones kept for your reminders)',
+        'daily_message_cap':f'dropped: daily message cap ({engine.policy.max_messages_per_day}, the last ones kept for your reminders)', 'expired_held':'expired while held'}
     def held_clause(o):
         held = o.held_reason
         if not held or held == o.error: return ''
