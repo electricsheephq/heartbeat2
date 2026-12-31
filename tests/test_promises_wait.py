@@ -292,7 +292,7 @@ def test_what_the_owner_still_needs_today_is_counted_once_a_tick(engine, monkeyp
     made = [arm(e, note=f'Promise {n}.') for n in range(5)]
     asked, read = [], e.store.owner_wakes
     monkeypatch.setattr(e.store, 'owner_wakes', lambda key: asked.append(key) or read(key))
-    e.tick(); assert asked == [KEY] and {row(e, p).error for p in made} == {'held_daily_cap'}
+    e.tick(); assert asked == [KEY] and {row(e, p).error for p in made} == {'held_for_reminders'}
     e.store.cas_wake(w.id, 'active', status='cancelled'); e.tick(); assert len(e.ctx.calls) == 1  # The next tick counts anew.
     asked.clear(); e.owner_need(e.store.get_session(KEY)); e.owner_need(e.store.get_session(KEY)); assert len(asked) == 2  # Outside a tick too.
 

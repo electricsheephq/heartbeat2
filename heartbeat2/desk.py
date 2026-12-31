@@ -180,7 +180,7 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
     if held == 'quiet hours' and any(still_arrives(view, w, now) for w in other):
         held += ' (reminders due in these quiet hours at a time the owner chose still arrive)'
     if held: tail.append('- Messages held now: '+held)
-    if kept(): tail.append("- Today's last turns are kept for the owner's repeating reminders; your own work goes on tomorrow")
+    if kept(): tail.append("- Today's last turns are kept for the owner's repeating reminders; your roles and recurring work wait until there is room again")
     omitted = 0
     while True:
         text = '\n'.join(['Your desk:', *rows, *tail, *([f'… {omitted} more'] if omitted else [])])

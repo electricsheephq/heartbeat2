@@ -127,3 +127,14 @@ def test_a_claimed_turn_is_not_counted_twice(full):
 def test_two_turns_a_day_are_not_all_the_agents(full):
     e = full; limits(e, max_model_wakes_per_day=2); a, b = ask(e, '0 12 * * *'), ask(e, '0 18 * * *'); pulse(e, 'role every 3h at 00:10 Talk'); own_work(e, 'promises')
     got = day(e, '15T23:59'); assert len(got) <= 2 and {i for _, i, _ in got} & {a.id, b.id}
+
+
+@pytest.mark.parametrize('hours, safe', [('9,12,15,18', 4), ('8,10,12,14,16,18,20,22', 4)])
+def test_four_messages_a_day_are_safe_and_the_agent_has_two(full, hours, safe):
+    e = full; w = ask(e, f'0 {hours} * * *'); own_work(e, 'roles'); got = day(e, '15T23:59')
+    assert sum(sent for _, i, sent in got if i == w.id) == safe and sum(sent for _, i, sent in got if i != w.id) == 2
+
+
+def test_what_waits_says_why_too(full):
+    e = full; ask(e, '0 18 * * *'); own_work(e, 'promises'); pulse(e, 'role every 1h at 00:07 Look'); day(e, '15T17:00')
+    held = [o for o in e.store.list_occurrences(state='pending') if o.error == 'held_for_reminders']; assert held and 'kept for your repeating reminders' in pulse(e, f'why {held[0].wake_id}')

@@ -1857,8 +1857,8 @@ class Poller:
 
     def kept_for_owner(self,w,s,totals,*,messages=False,silent=False):
         """Whether the turns, or the messages, that are left today are kept for the owner's recurring reminders in this chat. All of the
-        agent's own work leaves them what they can still need. If they need more than three quarters of the day's, it still has a
-        quarter, and its follow-ups have one of the turns for themselves (from four a day on), unless they can't speak. The limit itself stays as it is."""
+        agent's own work leaves them what they can still need, except a share of its own if they need nearly all: a third of the
+        messages, a quarter of the turns, and for its follow-ups a quarter of the turns more (from four a day on), unless they can't speak. The limit itself stays as it is."""
         if goes_first(w) or is_keep_warm(w): return False
         cap,used=(self.policy.max_messages_per_day,totals['delivered']) if messages else (self.policy.max_model_wakes_per_day,totals['model_turns'])
         need,whole=self.owner_need(s)[2:] if messages else self.owner_need(s)[:2]
@@ -1866,8 +1866,8 @@ class Poller:
         if w.trigger_json.get('report_back'):  # It may pass on what a watcher the owner asked for has found (#108).
             from .desk import agreed_reports
             if agreed_reports(self.store,s.session_key): return False
-        quarter=max(1,cap//4)
-        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w) and not messages and cap>=4)[messages]>=quarter
+        share=max(1,cap//(3 if messages else 4))
+        return silent or cap==1 or whole<=cap-share or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w) and not messages and cap>=4)[messages]>=share
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
@@ -1958,9 +1958,10 @@ class Poller:
             return cap,False,None
         silent=message_held and is_promise(w)
         # A promise that can't speak leaves half of the day's turns to everything else.
-        no_turn=silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2) or self.kept_for_owner(w,s,totals,silent=silent)
-        if no_turn or not message_held and self.kept_for_owner(w,s,totals,messages=True):  # A report-back or check-in speaks, or it doesn't run.
-            if is_watcher(w) or is_promise(w) or w.kind=='owner_silent' or w.trigger_json.get('report_back'): return 'held_daily_cap',True,None
+        if silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2): return 'held_daily_cap',True,None
+        # A report-back or check-in speaks, or it doesn't run.
+        if self.kept_for_owner(w,s,totals,silent=silent) or not message_held and self.kept_for_owner(w,s,totals,messages=True):
+            if is_watcher(w) or is_promise(w) or w.kind=='owner_silent' or w.trigger_json.get('report_back'): return 'held_for_reminders',True,None
             return 'kept_for_reminders',False,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
