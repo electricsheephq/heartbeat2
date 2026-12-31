@@ -1833,25 +1833,31 @@ class Poller:
 
     def owner_need(self,s):
         """What the owner's recurring reminders in this chat can still need today, up to the day's limit, and that with what they had:
-        (turns, turns and those they had, messages, messages and those they had)."""
+        (turns, turns and those they had, messages, messages and those they had). The owner's one-time reminders that come before the
+        last of them count too: they may pass the limit, so without room of their own they would take the place kept for it."""
         tz,cap=self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
         today=local_day(self.clock.now(),tz)
         key,counted=(s.session_key,today),self._owner_reserve
         if counted is None: counted={}  # not in a tick
         if key in counted: return counted[key]
         from .commands import wake_quiet_until
-        turns=had=messages=said=0
+        turns=had=messages=said=0; now=self.clock.now(); last,once=None,[]
         for w in self.store.owner_wakes(s.session_key):
-            if w.kind not in RECURRING_KINDS: continue
+            if w.kind not in RECURRING_KINDS:
+                if one_shot(w) and not is_watcher(w):
+                    once+=[now]*len(self.store.list_occurrences(w.id,state='pending')) or [w.next_due_at]*(w.next_due_at is not None)
+                continue
             row=self.store.get_ledger(today,w.id) or {}; had+=row.get('model_turns',0); said+=row.get('delivered',0)
             left=cap if w.max_fires is None else max(0,w.max_fires-w.fires)
             n=min(left,len(self.store.list_occurrences(w.id,state='pending')))
+            if n: last=max(last or now,now)
             at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
             while at is not None and n<cap and n<left and local_day(at,tz)<=today and (w.expires_at is None or at<w.expires_at):
-                n+=wake_quiet_until(self,w,at,now=at) is None  # Quiet hours skip that time.
+                if wake_quiet_until(self,w,at,now=at) is None: n+=1; last=max(last or at,at)  # Quiet hours skip that time.
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
             turns+=n
             messages+=n if self.usually_speaks(w) else min(n,1)  # At the message limit it wouldn't even run.
+        if last is not None: before=sum(at<=last for at in once); turns+=before; messages+=before
         counted[key]=turns,turns+had,messages,messages+said
         return counted[key]
 
@@ -1866,8 +1872,9 @@ class Poller:
         if w.trigger_json.get('report_back'):  # It may pass on what a watcher the owner asked for has found (#108).
             from .desk import agreed_reports
             if agreed_reports(self.store,s.session_key): return False
+        # Its follow-ups and the rest of its work have a share of the turns each; the messages, and very few turns, they share.
         share=max(1,cap//(3 if messages else 4))
-        return silent or cap==1 or whole<=cap-share or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w) and not messages and cap>=4)[messages]>=share
+        return silent or cap==1 or whole<=cap-share or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=None if messages or cap<4 else is_promise(w))[messages]>=share
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise

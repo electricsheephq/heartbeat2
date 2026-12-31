@@ -138,3 +138,27 @@ def test_four_messages_a_day_are_safe_and_the_agent_has_two(full, hours, safe):
 def test_what_waits_says_why_too(full):
     e = full; ask(e, '0 18 * * *'); own_work(e, 'promises'); pulse(e, 'role every 1h at 00:07 Look'); day(e, '15T17:00')
     held = [o for o in e.store.list_occurrences(state='pending') if o.error == 'held_for_reminders']; assert held and 'kept for your repeating reminders' in pulse(e, f'why {held[0].wake_id}')
+
+
+@pytest.mark.parametrize('kind', ['roles', 'promises'])
+def test_one_time_reminders_of_the_owner_dont_take_the_place_kept_for_the_daily_one(full, kind):
+    """They may pass the limit, so the agent has to leave room for them as well."""
+    e = full; w = ask(e); owner_turn(e)
+    once = [create(e, kind='at', trigger={'kind': 'at', 'at': f'in {h}h'}, requested=True)[0].id for h in (10, 13, 16)]; finish(e)
+    own_work(e, kind); got = day(e, '15T23:59'); sent = [i for _, i, said in got if said]
+    assert sent.count(w.id) == 1 and all(sent.count(i) == 1 for i in once) and len(sent) == 6, got
+
+
+def test_a_one_time_reminder_after_the_last_repeating_one_keeps_nothing(full):
+    e = full; ask(e); owner_turn(e); create(e, kind='at', trigger={'kind': 'at', 'at': 'in 22h'}, requested=True); finish(e)
+    assert e.owner_need(e.store.get_session(KEY)) == (1, 1, 1, 1)
+
+
+@pytest.mark.parametrize('first', ['roles', 'promises'])
+def test_follow_ups_and_roles_have_a_share_each_whichever_runs_first(full, first):
+    e = full; ask(e, '0 * * * *'); own_work(e, 'promises'); pulse(e, 'role every 1h at 00:05 Look')
+    wakes = e.store.list_wakes(); role, promise = next(x for x in wakes if x.role), next(x for x in wakes if is_promise(x))
+    a, b = (role, promise) if first == 'roles' else (promise, role); s = e.store.get_session(KEY)
+    kept = lambda x: e.kept_for_owner(x, s, e.daily(KEY))
+    e.ledger(a, model_turns=6); assert kept(a) and not kept(b)
+    e.ledger(b, model_turns=6); assert kept(a) and kept(b)
