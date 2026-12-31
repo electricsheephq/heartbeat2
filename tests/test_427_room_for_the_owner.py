@@ -116,3 +116,14 @@ def test_it_says_why(full):
     from heartbeat2.desk import render_desk
     desk = render_desk(e, s, clock=e.clock, timezone='UTC', policy=e.policy); assert "last messages are kept for the owner's repeating reminders" in desk
     left = [o for o in e.store.list_occurrences(state='skipped') if o.error == 'kept_for_reminders']; assert left and "kept for your repeating reminders" in pulse(e, f'why {left[0].wake_id}')
+
+
+def test_a_claimed_turn_is_not_counted_twice(full):
+    """Eight turns a day, four used, three still needed after this one: the role that is due with the reminder has its turn."""
+    e = full; limits(e, max_model_wakes_per_day=8, wake_spacing_minutes=0); w = ask(e, '0 3,10,15,20 * * *'); e.clock.wall = at('15T02:59'); role = pulse(e, 'role every 1d at 03:00 Look') and [x for x in e.store.list_wakes() if x.role][0]
+    e.ledger(role, model_turns=3); got = day(e, '15T03:30'); assert {i for _, i, _ in got} == {w.id, role.id}
+
+
+def test_two_turns_a_day_are_not_all_the_agents(full):
+    e = full; limits(e, max_model_wakes_per_day=2); a, b = ask(e, '0 12 * * *'), ask(e, '0 18 * * *'); pulse(e, 'role every 3h at 00:10 Talk'); own_work(e, 'promises')
+    got = day(e, '15T23:59'); assert len(got) <= 2 and {i for _, i, _ in got} & {a.id, b.id}

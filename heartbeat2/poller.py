@@ -548,7 +548,6 @@ class Poller:
         self.notice(key,text)
 
     def ledger(self,wake,**counts):
-        if self._owner_reserve: self._owner_reserve.clear()  # A turn has begun: what was counted in this tick no longer holds.
         self.store.add_ledger(local_day(self.clock.now(),self.policy.resolved_timezone()),wake.id,**counts)
 
     def timing(self,w):
@@ -1803,8 +1802,8 @@ class Poller:
         if self.policy.unanswered_gate(w,s.unanswered_count):
             return 'unanswered'
         totals=self.daily(s.session_key)
-        if totals['delivered']>=self.policy.max_messages_per_day or self.kept_for_owner(w,s,totals,messages=True):
-            return 'daily_message_cap'
+        if totals['delivered']>=self.policy.max_messages_per_day: return 'daily_message_cap'
+        if self.kept_for_owner(w,s,totals,messages=True): return 'kept_for_reminders'
         return ''
 
     def spend_hold(self,w):
@@ -1846,9 +1845,9 @@ class Poller:
             if w.kind not in RECURRING_KINDS: continue
             row=self.store.get_ledger(today,w.id) or {}; had+=row.get('model_turns',0); said+=row.get('delivered',0)
             left=cap if w.max_fires is None else max(0,w.max_fires-w.fires)
-            n=min(left,sum(o.state in {'pending','claimed'} for o in self.store.list_occurrences(w.id)))
+            n=min(left,len(self.store.list_occurrences(w.id,state='pending')))
             at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
-            while at is not None and turns+n<cap and n<left and local_day(at,tz)<=today and (w.expires_at is None or at<w.expires_at):
+            while at is not None and n<cap and n<left and local_day(at,tz)<=today and (w.expires_at is None or at<w.expires_at):
                 n+=wake_quiet_until(self,w,at,now=at) is None  # Quiet hours skip that time.
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
             turns+=n
@@ -1859,7 +1858,7 @@ class Poller:
     def kept_for_owner(self,w,s,totals,*,messages=False,silent=False):
         """Whether the turns, or the messages, that are left today are kept for the owner's recurring reminders in this chat. All of the
         agent's own work leaves them what they can still need. If they need more than three quarters of the day's, it still has a
-        quarter, and its follow-ups have one of the turns for themselves, unless they can't speak. The limit itself stays as it is."""
+        quarter, and its follow-ups have one of the turns for themselves (from four a day on), unless they can't speak. The limit itself stays as it is."""
         if goes_first(w) or is_keep_warm(w): return False
         cap,used=(self.policy.max_messages_per_day,totals['delivered']) if messages else (self.policy.max_model_wakes_per_day,totals['model_turns'])
         need,whole=self.owner_need(s)[2:] if messages else self.owner_need(s)[:2]
@@ -1868,7 +1867,7 @@ class Poller:
             from .desk import agreed_reports
             if agreed_reports(self.store,s.session_key): return False
         quarter=max(1,cap//4)
-        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w) and not messages)[messages]>=quarter
+        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=is_promise(w) and not messages and cap>=4)[messages]>=quarter
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
@@ -2065,6 +2064,7 @@ class Poller:
                 s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',error='span_ended')
                 return
             if not s.claim(w.id,o.dedupe_key,epoch=self.epoch,pid=os.getpid()): return
+            if self._owner_reserve: self._owner_reserve.clear()  # What was counted in this tick no longer holds.
             if self._owner_hold_since(o,session) is not None:
                 s.set_meta('accepted:'+o.id,'0')
                 s.set_meta(FIRST_ACCEPTED_PREFIX+o.id,'')

@@ -367,7 +367,7 @@ def _occurrences(engine, wake):
             return ' · was '+reasons[held]
         if held.startswith(('message_held:', 'reported:', 'attempted:')):
             code = held.split(':', 1)[1]
-            label = {'quiet_hours':'quiet hours', 'daily_message_cap':'daily message cap',
+            label = {'quiet_hours':'quiet hours', 'kept_for_reminders':"the day's last messages are kept for your repeating reminders", 'daily_message_cap':'daily message cap',
                      'unanswered':'unanswered mute'}.get(code, code.replace('_', ' '))
             return ' · message held: '+label
         return ' · was held: '+held.replace('_', ' ')

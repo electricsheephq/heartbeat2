@@ -3,7 +3,7 @@ import json
 from types import SimpleNamespace
 
 from .commands import QUIET_ALL_DAY, _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window, still_arrives
-from .model import reads_gate_text, reads_outside_text
+from .model import Wake, reads_gate_text, reads_outside_text
 from .policy import is_watcher, is_keep_warm, agreed_watcher, one_shot
 from .schedule import quiet_end, zone
 from .wake_text import _age
@@ -168,16 +168,19 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
         title = _plain(_clip(_oneline(newest.title or newest.note), 40))
         tail.append(f'- Held for you: {len(reports)} result' + ('s' if len(reports) != 1 else '') +
                     f' your wake turns wanted to send (newest: {title})')
+    # As the poller would answer a role of this chat: the agent may still have its share (#427).
+    kept = lambda **what: hasattr(engine_or_store,'kept_for_owner') and engine_or_store.kept_for_owner(
+        Wake(key,'','every',role=True), session, {'model_turns':counts['model_turns'],'delivered':counts['delivered']-own}, **what)
     held = ('quiet hours' if quiet_until(view,key) is not None else
             "the owner hasn't replied yet" if session.unanswered_count >= policy.max_unanswered else
             "today's message limit" if counts['delivered'] - own >= policy.max_messages_per_day else
-            "today's last messages are kept for the owner's repeating reminders" if hasattr(engine_or_store,'owner_need')
-            and (need := engine_or_store.owner_need(session)[2]) and counts['delivered'] - own + need >= policy.max_messages_per_day else '')
+            "today's last messages are kept for the owner's repeating reminders" if kept(messages=True) else '')
     if held and held == "the owner hasn't replied yet" and any(agreed_watcher(w) for w in store.list_wakes(key, status='active')):
         held += ' (watchers the owner asked for still send their alerts)'
     if held == 'quiet hours' and any(still_arrives(view, w, now) for w in other):
         held += ' (reminders due in these quiet hours at a time the owner chose still arrive)'
     if held: tail.append('- Messages held now: '+held)
+    if kept(): tail.append("- Today's last turns are kept for the owner's repeating reminders; your own work goes on tomorrow")
     omitted = 0
     while True:
         text = '\n'.join(['Your desk:', *rows, *tail, *([f'… {omitted} more'] if omitted else [])])
