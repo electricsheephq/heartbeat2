@@ -1853,9 +1853,11 @@ class Poller:
             n=min(left,len(self.store.list_occurrences(w.id,state='pending')))
             if n: last=max(last or now,now)
             at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
+            anchor=w.trigger_json.get('at') if w.kind=='every' else None
             while at is not None and n<cap and n<left and local_day(at,tz)<=today and (w.expires_at is None or at<w.expires_at):
                 if wake_quiet_until(self,w,at,now=at) is None: n+=1; last=max(last or at,at)  # Quiet hours skip that time.
-                at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
+                at=(next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else
+                    next_every(at,step,anchor=anchor,timezone=tz,since=at) if anchor else at+step)
             turns+=n
             messages+=n if self.usually_speaks(w) else min(n,1)  # At the message limit it wouldn't even run.
         before=sum(at<=last for at in once) if last is not None else 0

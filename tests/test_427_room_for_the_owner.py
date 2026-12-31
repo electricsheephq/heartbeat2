@@ -23,11 +23,11 @@ def own_work(e, kind):
         finish(e)
 
 
-def day(e, until, mute=''):
+def day(e, until, mute='', step=300):
     """Every turn answers with a message, but not those of `mute`; returns (when, wake id, whether it was sent)."""
     out = []
-    while e.clock.now() < at(until):
-        n = len(e.ctx.calls); e.clock.advance(60); e.tick()
+    while e.clock.now() + step <= at(until):
+        n = len(e.ctx.calls); e.clock.advance(step); e.tick()
         if len(e.ctx.calls) == n: continue
         start(e); f = e.intake.flights['sid']; e.intake.post_api_request(session_id='sid', turn_id='turn', usage={})
         e.tool.handle({'action': 'respond', 'outcome': 'progress', 'notify': f.wake_id != mute, 'summary': f'Done {len(out)}.'}, session_id='sid')
@@ -189,3 +189,11 @@ def test_a_reminder_that_ran_without_a_message_is_the_first_thing_the_owner_hear
     lines, shown = held_report_lines(e.store, KEY); held = e.store.held_reports(KEY)
     assert len(held) > 5 and held[0].wake_id != w.id and w.id in {o.wake_id for o in held}  # the oldest is the agent's
     assert shown[0][0] == w.id and w.id in lines[0], lines
+
+
+@pytest.mark.parametrize('every, runs', [('8h', 3), ('9h', 3), ('10h', 2), ('5h', 5)])
+def test_every_few_hours_at_a_time_counts_the_runs_that_will_come(full, every, runs):
+    """The rhythm starts anew at its time of day: `every 9h at 22:00` comes at 07:00, 16:00 and 22:00."""
+    e = full; pulse(e, f'add every {every} at 22:00 Drink'); w = next(x for x in e.store.list_wakes() if x.kind == 'every')
+    day(e, '16T00:01'); need = e.owner_need(e.store.get_session(KEY)); came = [t for t, i, _ in day(e, '16T23:59') if i == w.id]
+    assert need[0] == need[2] == len(came) == runs, came
