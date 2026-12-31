@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 from .commands import QUIET_ALL_DAY, _clip, _oneline, _paused, _time, app_closed_hold, messages_count, quiet_until, quiet_window, still_arrives
 from .model import Wake, reads_gate_text, reads_outside_text
-from .policy import is_watcher, is_keep_warm, agreed_watcher, one_shot
+from .policy import goes_first, is_watcher, is_keep_warm, agreed_watcher, one_shot
 from .schedule import quiet_end, zone
 from .wake_text import _age
 
@@ -38,6 +38,8 @@ def held_report_lines(store, session_key, *, limit=5, payload_ok=True, agreed_on
     # Under the unanswered mute a report-back passes on only the results of watchers the owner asked for (#108).
     pending = [o for o in (agreed_reports(store, session_key) if agreed_only else store.held_reports(session_key))
                if payload_ok or not reads_outside_text(o,store=store)]
+    # What the owner asked for comes first: a reminder of theirs mustn't wait behind the agent's own results (#427).
+    pending.sort(key=lambda o: (w := store.get_wake(o.wake_id)) is None or not goes_first(w))
     shown = pending[:limit]
     lines = []
     for o in shown:
@@ -180,7 +182,7 @@ def render_desk(engine_or_store, session, *, clock, timezone, policy, measure=le
     if held == 'quiet hours' and any(still_arrives(view, w, now) for w in other):
         held += ' (reminders due in these quiet hours at a time the owner chose still arrive)'
     if held: tail.append('- Messages held now: '+held)
-    if kept(): tail.append("- Today's last turns are kept for the owner's repeating reminders; your roles and recurring work wait until there is room again")
+    if kept(): tail.append("- Today's last turns are kept for the owner's repeating reminders; your roles and recurring work are left out until there is room again")
     omitted = 0
     while True:
         text = '\n'.join(['Your desk:', *rows, *tail, *([f'… {omitted} more'] if omitted else [])])

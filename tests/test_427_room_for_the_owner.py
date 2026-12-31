@@ -180,3 +180,12 @@ def test_one_time_reminders_never_give_the_agent_more_messages(full):
     for n in range(4): create(e, kind='at', trigger={'kind': 'at', 'at': f'in {540 + 20 * n}m'}, requested=False)
     finish(e); sent = [i for _, i, said in day(e, '15T23:59') if said]
     assert all(sent.count(i) == 1 for i in once) and sent.count(w.id) >= 3 and not set(sent) - {w.id, *once}, sent
+
+
+def test_a_reminder_that_ran_without_a_message_is_the_first_thing_the_owner_hears(full):
+    """Asked for in chat, it still runs when the day's messages are used up; its result mustn't wait behind those of the roles."""
+    from heartbeat2.desk import held_report_lines
+    e = full; own_work(e, 'roles'); w = ask(e, '0 9,11,13,15,17 * * *'); day(e, '15T17:30')
+    lines, shown = held_report_lines(e.store, KEY); held = e.store.held_reports(KEY)
+    assert len(held) > 5 and held[0].wake_id != w.id and w.id in {o.wake_id for o in held}  # the oldest is the agent's
+    assert shown[0][0] == w.id and w.id in lines[0], lines
