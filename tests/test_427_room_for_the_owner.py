@@ -197,3 +197,18 @@ def test_every_few_hours_at_a_time_counts_the_runs_that_will_come(full, every, r
     e = full; pulse(e, f'add every {every} at 22:00 Drink'); w = next(x for x in e.store.list_wakes() if x.kind == 'every')
     day(e, '16T00:01'); need = e.owner_need(e.store.get_session(KEY)); came = [t for t, i, _ in day(e, '16T23:59') if i == w.id]
     assert need[0] == need[2] == len(came) == runs, came
+
+
+def test_a_one_time_reminder_that_quiet_hours_move_to_tomorrow_keeps_no_room_today(full):
+    """The daily one comes at 23:00 in quiet hours; those set in the afternoon for 22:05 wait until 08:00 (#514)."""
+    e = full; limits(e, quiet_hours='22:00-08:00'); e.clock.wall = at('15T15:00'); pulse(e, 'add every 1d at 23:00 Lock the door'); owner_turn(e)
+    for m in (425, 430, 435): create(e, kind='at', trigger={'kind': 'at', 'at': f'in {m}m'}, requested=True)
+    finish(e); assert e.owner_need(e.store.get_session(KEY)) == (1, 1, 1, 1)
+
+
+def test_a_turn_under_way_still_counts_for_the_reminder_that_has_it(full):
+    """Between the claim and the end nothing falls out of what the reminders need and had (#514)."""
+    e = full; w = ask(e, '0 9,12,15 * * *'); s = lambda: e.store.get_session(KEY); assert e.owner_need(s()) == (3, 3, 3, 3)
+    e.clock.wall = at('15T09:01'); e.tick(); e._owner_reserve = None; o = e.store.list_occurrences(w.id)[-1]
+    assert o.state == 'claimed' and e.owner_need(s()) == (2, 3, 2, 3)
+    start(e); assert e.store.list_occurrences(w.id)[-1].state == 'started' and e.owner_need(s()) == (2, 3, 2, 3)
