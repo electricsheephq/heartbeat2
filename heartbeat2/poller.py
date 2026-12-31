@@ -1872,7 +1872,7 @@ class Poller:
         if span is not None and now>=span.ends_at:
             return 'span_ended',False,None
         if o.state=='pending' and o.held_since is not None and o.error.startswith('held_'):
-            self.store.set_meta('not_before:'+o.id,'')
+            if self.store.get_meta('not_before:'+o.id): self.store.set_meta('not_before:'+o.id,'')
         if w.kind=='owner_silent' and o.dedupe_key.startswith('s:') and (s is None or o.dedupe_key!='s:'+(s.episode_id or '')):
             return 'episode_ended',False,None
         if w.trigger_json.get('own_time'):
@@ -1945,9 +1945,10 @@ class Poller:
             return cap,False,None
         silent=message_held and is_promise(w)
         # A promise that can't speak leaves half of the day's turns to everything else.
-        if silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2) or self.kept_for_owner(w,s,totals,silent=silent):
+        no_turn=silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2) or self.kept_for_owner(w,s,totals,silent=silent)
+        if no_turn or not message_held and self.kept_for_owner(w,s,totals,messages=True):  # A report-back or check-in speaks, or it doesn't run.
             if is_watcher(w) or is_promise(w) or w.trigger_json.get('report_back'): return 'held_daily_cap',True,None
-            return 'daily_model_cap',False,None
+            return 'daily_model_cap' if no_turn else 'daily_message_cap',False,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
         if now<float(self.store.get_meta('not_before:'+o.id) or 0):

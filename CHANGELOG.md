@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Your repeating reminders keep their place on a full day.** The agent's own work (roles, recurring wakes, follow-ups, reports) could use up the day's turns or messages before your "every day at 18:00" came, and it was skipped. In 0.8.0 this happened more often, because the agent's follow-ups wait instead of being dropped. Now the agent's own work leaves your repeating reminders the turns and messages they still need that day. If they need more than three quarters of the day's, the agent keeps the last quarter. The limits themselves stay as they are (24 turns and 6 messages by default), and your own one-time reminders still count toward them, so many of those on one day can still leave no room. (#427)
+- **Less writing while wakes wait.** A wake that waits for room is no longer written to the database at every check.
+- Two notes on 0.8.0:
+  - The change to "every 8h at 22:00" (#492) also holds for the agent's roles: one set to `every 4h at 22:00` now runs round the clock, six times a day instead of two. Check the rhythm of your agent's roles in `/pulse desk`.
+  - A conversation that was already open at the update keeps the old description of the tool until you start a new one with `/new`. Until then a repeating reminder asked for there can still get an end after 7 days.
+
 ## 0.8.0 — 2026-12-31
 
 **Your reminders stay yours.** One you set or ask for runs until you stop it, comes at the times it was set for, survives `/new`, and if one can't come, you are told.
