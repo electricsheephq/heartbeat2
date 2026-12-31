@@ -1801,7 +1801,8 @@ class Poller:
             return 'quiet_hours'
         if self.policy.unanswered_gate(w,s.unanswered_count):
             return 'unanswered'
-        if self.daily(s.session_key)['delivered']>=self.policy.max_messages_per_day:
+        totals=self.daily(s.session_key)
+        if totals['delivered']>=self.policy.max_messages_per_day or self.kept_for_owner(w,s,totals,messages=True):
             return 'daily_message_cap'
         return ''
 
@@ -1843,6 +1844,17 @@ class Poller:
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
         counted[key]=n,n+had
         return counted[key]
+
+    def kept_for_owner(self,w,s,totals,*,messages=False,silent=False):
+        """Whether the turns, or the messages, that are left today are kept for the owner's recurring reminders in this chat. All of the
+        agent's own work leaves them what they can still need. If they need more than three quarters of the day's, it still has the last
+        quarter, unless it can't speak. The limit itself stays as it is."""
+        if goes_first(w) or is_keep_warm(w): return False
+        cap,used=(self.policy.max_messages_per_day,totals['delivered']) if messages else (self.policy.max_model_wakes_per_day,totals['model_turns'])
+        need,whole=self.owner_turns(s)
+        if not need or used+need<cap: return False
+        quarter=max(1,cap//4)
+        return silent or cap==1 or whole<=cap-quarter or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone())[messages]>=quarter
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
@@ -1932,12 +1944,10 @@ class Poller:
                 return 'held_daily_cap',True,None
             return cap,False,None
         silent=message_held and is_promise(w)
-        # A promise leaves the owner's reminders the turns they still need today, except a quarter of the day's for those that can speak if these reminders need more than the rest.
-        # One that can't speak has no such share, and leaves half of the day's too.
-        if (silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2)
-                or is_promise(w) and totals['model_turns']+self.owner_turns(s)[0]>=self.policy.max_model_wakes_per_day
-                and (silent or self.policy.max_model_wakes_per_day==1 or self.owner_turns(s)[1]<=self.policy.max_model_wakes_per_day-max(1,self.policy.max_model_wakes_per_day//4) or self.store.promise_turns_today(s.session_key,self.policy.resolved_timezone())>=max(1,self.policy.max_model_wakes_per_day//4))):
-            return 'held_daily_cap',True,None
+        # A promise that can't speak leaves half of the day's turns to everything else.
+        if silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2) or self.kept_for_owner(w,s,totals,silent=silent):
+            if is_watcher(w) or is_promise(w) or w.trigger_json.get('report_back'): return 'held_daily_cap',True,None
+            return 'daily_model_cap',False,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
         if now<float(self.store.get_meta('not_before:'+o.id) or 0):
@@ -1992,10 +2002,11 @@ class Poller:
                     # (dispatch only clears a message_held: silence) and the owner's result would end as [SILENT].
                     # Dispatch checks the message holds again before the turn.
                     held['force_silent']=False
-                s.update_occurrence(w.id,o.dedupe_key,'pending',error=reason,**held)
+                if o.error!=reason or any(getattr(o,k)!=v for k,v in held.items()):  # It can wait for days: written once, not every tick.
+                    s.update_occurrence(w.id,o.dedupe_key,'pending',error=reason,**held)
                 if reason=='provider_unavailable':
                     if first: self.ledger(w,provider_deferrals=1)
-                elif until: s.set_meta('not_before:'+o.id,str(until))
+                elif until and s.get_meta('not_before:'+o.id)!=str(until): s.set_meta('not_before:'+o.id,str(until))
             else:
                 if reason=='expired': self.promise_expired(w,self.clock.now())
                 s.cas_occurrence(w.id,o.dedupe_key,'pending','skipped',error='expired_held' if o.held_since is not None and reason in {'expired','max_fires'} else reason)
