@@ -268,7 +268,7 @@ def test_muted_receipts_and_cancel(engine, kind):
     result = create(engine, {'kind':kind, **fields}, until={'owner_replies':True})
     assert result.get('ok'), result
     text = receipt(result)
-    assert ('Muted: it is dropped unless you reply first.' if kind == 'at' else
+    assert ('Muted: it runs silently; the result waits for your reply.' if kind == 'at' else
             'Muted: messages are held; work still runs.') in text
     assert 'Cancels if you reply.' in text and 'Expires ' in text
     assert 'Wakes are at least 10 min apart, so it can land a few minutes late.' in text

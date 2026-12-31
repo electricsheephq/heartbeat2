@@ -25,15 +25,10 @@ def test_R7_L5_owner_wake_exempt_from_unanswered(engine, urgent):
     assert e.store.get_wake(w.id).status == 'done'
 
 
-@pytest.mark.parametrize('reason', ['unanswered', 'daily_model_cap', 'daily_message_cap'])
+@pytest.mark.parametrize('reason', ['nothing_to_report'])  # limits postpone the others now (test_promises_wait)
 def test_R7_L5_dispatch_skip_terminal_one_shot(runtime, reason):
     e = runtime.get_engine()
-    if reason == 'unanswered':
-        session(e, unanswered_count=e.policy.max_unanswered)
-    else:
-        setting = 'max_model_wakes_per_day' if reason == 'daily_model_cap' else 'max_messages_per_day'
-        e.policy = replace(e.policy, **{setting: 0})
-    w = arm(e, creator='agent')
+    w = arm(e, creator='agent', trigger_json={'builtin': True, 'report_back': True})
     e.tick()
     o, = e.store.list_occurrences(w.id)
     assert o.state == 'skipped' and o.error == reason
@@ -42,6 +37,18 @@ def test_R7_L5_dispatch_skip_terminal_one_shot(runtime, reason):
     assert current.next_due_at is None and not e.ctx.calls
     assert current.status_reason in commands.handle('list', runtime)
     assert current.status_reason in commands.handle('why ' + w.id, runtime)
+
+
+@pytest.mark.parametrize('reason', ['dm_only', 'destination_changed'])
+def test_R7_L5_a_chat_it_cannot_reach_still_ends_a_promise(runtime, reason):
+    e = runtime.get_engine()
+    session(e, chat_type='group', thread_id='')
+    w = arm(e, creator='agent', thread_id='', chat_type='group', **({'chat_id': 'elsewhere'} if reason == 'destination_changed' else {}))
+    e.tick()
+    o, = e.store.list_occurrences(w.id)
+    assert (o.state, o.error) == ('skipped', reason) and not e.ctx.calls
+    current = e.store.get_wake(w.id)
+    assert (current.status, current.status_reason, current.next_due_at) == ('failed', 'skipped:' + reason, None)
 
 
 def test_R7_L5_builtin_checkin_stays_muted(engine):
@@ -105,8 +112,8 @@ def test_R7_L6_command_quiet_defers_before_unanswered(runtime, creator):
     e.tick()
     if creator == 'agent':
         current = e.store.get_occurrence(w.id, o.dedupe_key)
-        assert current.state == 'skipped' and current.error == 'unanswered'
-        assert e.store.get_wake(w.id).status == 'failed' and not e.ctx.calls
+        assert current.state == 'claimed' and current.held_reason == 'message_held:unanswered'
+        assert len(e.ctx.calls) == 1 and current.force_silent
     else:
         assert len(e.ctx.calls) == 1
         start(e)
@@ -117,7 +124,7 @@ def test_R7_L6_command_quiet_defers_before_unanswered(runtime, creator):
 
 @pytest.mark.parametrize('drop', ['unanswered', 'daily_model_cap', 'daily_message_cap'])
 @pytest.mark.parametrize('window', ['session_paused', 'provider_unavailable', 'quiet_hours'])
-def test_R7_L6_windows_before_dropping_gates(engine, window, drop):
+def test_R7_L6_windows_before_limits(engine, window, drop):
     e = engine
     if drop == 'unanswered':
         session(e, unanswered_count=e.policy.max_unanswered)
@@ -143,7 +150,8 @@ def test_R7_L6_windows_before_dropping_gates(engine, window, drop):
     e.clock.advance(until - e.clock.now())
     e.tick()
     current = e.store.get_occurrence(w.id, o.dedupe_key)
-    assert current.state == 'skipped' and current.error == drop
+    if drop == 'daily_model_cap': assert current.state == 'pending' and current.error == 'held_daily_cap'
+    else: assert current.state == 'claimed' and current.held_reason == 'message_held:' + drop
 
 
 @pytest.mark.parametrize('elapsed', [59, 60])

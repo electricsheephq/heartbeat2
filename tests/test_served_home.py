@@ -457,7 +457,7 @@ def test_backend_role_loss_keeps_own_accepted_claim_held(backend_runtime):
 ])
 def test_a_script_without_a_gateway_cannot_end_a_chat_conversation(tmp_path, clock, monkeypatch, served, platform, inherited):
     """A script that loads the plugins and fires pre_llm_call inherits the chat's session variables but not
-    its turns: it must not orphan or rebind that chat's wakes. A served gateway still treats a new
+    its turns: it must not move that chat's wakes. A served gateway still treats a new
     session id in the chat as /new (positive control)."""
     ctx = GatewayCtx(tmp_path, settings=SETTINGS)
     if not served:
@@ -476,7 +476,7 @@ def test_a_script_without_a_gateway_cannot_end_a_chat_conversation(tmp_path, clo
         rt.hook('pre_llm_call', session_id='harness-1', turn_id='t1', user_message='probe', platform=platform)
         after = e.store.get_wake(w.id)
         if served:
-            assert (after.status, after.status_reason) == ('orphaned', 'session_switched')
+            assert (after.status, after.armed_session_id) == ('active', 'harness-1')
         else:
             assert after.status == 'active'
             assert {x: e.store.get_wake(x).armed_session_id for x in before} == before

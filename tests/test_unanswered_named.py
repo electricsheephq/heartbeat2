@@ -33,7 +33,8 @@ def begin(e, w):
 
 
 def unanswered(e, w):
-    begin(e, w); assert close(e) == '[SILENT]'
+    begin(e, w); e.intake.pre_api_request(session_id='sid', turn_id='turn', api_mode='chat_completions')  # as Hermes does in its own loop
+    assert close(e) == '[SILENT]'
     assert e.store.list_occurrences(w.id, state='done')[-1].outcome == 'unreported'
 
 

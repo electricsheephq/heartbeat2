@@ -135,10 +135,10 @@ def test_wake_text_and_tool_agree_on_what_can_be_put_off(engine):
     start(engine); refused_out_loud(respond(engine, next_check='10m'))
 
 
-def test_a_new_conversation_stops_a_put_off_wake_like_any_other_and_resume_brings_it_back(engine):
+def test_a_put_off_wake_goes_along_to_a_new_conversation(engine):
     w = arm(engine, owner_requested=True); fire(engine, w, next_check='30m')
     engine.clock.advance(60); owner_writes(engine, sid='brand-new')
-    got = engine.store.get_wake(w.id); assert (got.status, got.status_reason) == ('orphaned', 'session_switched')
+    got = engine.store.get_wake(w.id); assert (got.status, got.armed_session_id) == ('active', 'brand-new')
     assert got.owner_requested and got.next_due_at > engine.clock.now()
 
 
@@ -231,7 +231,7 @@ def test_a_reminder_whose_turn_ends_without_an_answer_comes_back_and_finally_say
         assert engine.store.get_wake(w.id).status == 'active'
         engine.tick(); assert len(engine.ctx.calls) == n + 1
         assert (f'ended without an answer ({n}×)' in engine.ctx.calls[-1][0]) == bool(n) and 'you put it off' not in engine.ctx.calls[-1][0]
-        start(engine)
+        start(engine); request(engine)
         assert close(engine, 'The tool is blocked, but: call the pharmacy.') == '[SILENT]'
         engine.clock.advance(601)
     assert engine.store.get_wake(w.id).status == 'done'
@@ -316,7 +316,7 @@ def test_a_put_off_that_would_come_back_after_the_wake_expires_is_refused(engine
 def test_put_offs_and_unanswered_turns_have_their_own_limits(engine):
     w = arm(engine, owner_requested=True)
     for _ in range(UNANSWERED_MAX):
-        engine.tick(); start(engine); close(engine); engine.clock.advance(601)
+        engine.tick(); start(engine); request(engine); close(engine); engine.clock.advance(601)
     engine.tick(); start(engine); assert 'later' in respond(engine, next_check='10m'); close(engine)
     assert engine.put_offs_left(engine.store.get_wake(w.id)) == LATER_MAX - 1
 
@@ -348,9 +348,9 @@ def test_an_owners_reminder_cut_off_before_the_model_answered_comes_back(engine,
     engine.clock.advance(3600); engine.tick(); assert len(engine.ctx.calls) == 2 and engine.store.get_wake(w.id).status == 'done'
 
 
-def test_the_agents_own_wake_cut_off_by_a_restart_still_ends(engine):
+def test_the_agents_own_wake_cut_off_by_a_restart_still_ends_and_is_named(engine):
     w = arm(engine); engine.tick(); start(engine); request(engine); cut(engine, w)
-    assert engine.store.get_wake(w.id).status == 'failed' and 'cut off' not in notices(engine)
+    assert engine.store.get_wake(w.id).status == 'failed' and f'A restart cut off a one-time wake ({w.id}): "' in notices(engine)
 
 
 @pytest.mark.parametrize('how', ['crash', 'stop', 'error'])

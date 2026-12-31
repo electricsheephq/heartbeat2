@@ -13,7 +13,7 @@ model_policy:
   - outcome: done
     notify: true
     summary: Task is complete.
-duration: 3000
+duration: 2600
 expectations:
   required_fires:
   - wake: task

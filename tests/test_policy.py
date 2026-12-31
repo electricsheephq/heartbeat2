@@ -94,7 +94,7 @@ def test_deescalation_and_item_ownership(clock):
 
 @pytest.mark.parametrize("wake,interval,expiry,max_fires", [
     (make_wake(), 3300, 7 * 86400, None),
-    (make_wake(creator="user"), 900, 14 * 86400, None),
+    (make_wake(creator="user"), 900, None, None),  # the owner's runs until they stop it (#452)
     (make_wake(babysit=True, expires_at=10**12, max_fires=100), 900, 4 * 3600, 24),
     (make_wake(expires_at=10**12), 3300, 14 * 86400, None),
 ])
@@ -102,9 +102,9 @@ def test_I18_interval_lifetime_babysit_clamps(wake, interval, expiry, max_fires,
     result = Policy.from_settings({}, clock=clock).clamp(wake)
     assert result.wake.base_interval_s == interval
     assert result.wake.eff_interval_s == interval
-    assert result.wake.expires_at == clock.now() + expiry
+    assert result.wake.expires_at == (clock.now() + expiry if expiry else None)
     assert result.wake.max_fires == max_fires
-    assert "every" in result.clamped and "expires" in result.clamped
+    assert "every" in result.clamped and ("expires" in result.clamped) == bool(expiry)
 
 
 def test_all_length_pacing_probe_and_babysit_clamps(clock):

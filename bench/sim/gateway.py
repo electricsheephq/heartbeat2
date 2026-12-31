@@ -119,7 +119,7 @@ class FakeGateway:
                     conversation_history=[{'role':'user','content':text,'platform_message_id':mid}])
                 if context:
                     for line in context.get('context','').splitlines():
-                        if '/pulse watch' in line:self.cards.append({'t':self.t,'session_key':session['key'],'text':line})
+                        if '/pulse watch' in line or ') is paused: nobody replied' in line:self.cards.append({'t':self.t,'session_key':session['key'],'text':line})
                 if finish:
                     transformed=e.intake.transform_llm_output(session_id=session['sid'],turn_id=turn,response_text=response_text)
                     answer=transformed if transformed is not None else response_text

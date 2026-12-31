@@ -140,7 +140,7 @@ def test_preview_is_read_only_for_nonfinished_wakes(engine, command, kind, statu
 def test_preview_quiet_hours_is_held(engine, command):
     e = engine
     e.policy = replace(e.policy, quiet_hours='00:00-23:59')
-    w = arm(e, 'at', creator='user')
+    w = arm(e, 'at')  # The agent's own: a reminder the owner asks for in quiet hours isn't held by them (#418).
     before = snapshot(e)
     out = command('test '+w.id)
     assert 'Would run now: no — quiet hours until ' in out and '(held; it would wait)' in out

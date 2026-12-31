@@ -18,7 +18,7 @@ FLOCK=('heartbeat2/poller.py','            fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOC
 MUTANTS={
     'governor_pause_off':[('heartbeat2/governor.py','    if rule: pause(engine,w,rule)','    if False: pause(engine,w,rule)')],
     'caps_off':[('heartbeat2/poller.py',"        if cap and not is_keep_warm(w) and not (cap=='daily_message_cap' and message_held) and not (owner_class(w) and one_shot(w)):",'        if False:')],
-    'mute_class_regress':[('heartbeat2/policy.py','unanswered_count >= self.max_unanswered and not owner_class(wake)', 'unanswered_count >= self.max_unanswered and not is_owner(wake)')],
+    'mute_class_regress':[('heartbeat2/policy.py','unanswered_count >= self.max_unanswered and not goes_first(wake)', 'unanswered_count >= self.max_unanswered and not (is_owner(wake) or agreed_watcher(wake))')],
     'dm_only_off':[('heartbeat2/policy.py','        if dm_only_refuses(store, self, session or Session(session_key, platform, chat_type)):','        if False:')],
     'replay_slots':[('heartbeat2/poller.py',"                    if s.get_meta('restart_due:'+w.id):\n",
                      "                    if w.kind in RECURRING_KINDS and due.state=='pending':\n"
@@ -41,8 +41,8 @@ SCENARIOS.update(governor_pause_off=['ignored-ladder'], caps_off=['caps-owner-by
                  mute_class_regress=['mute-classes'], dm_only_off=['dm-only'])
 CONTROL_SCENARIOS = sorted({scenario for mutant in MUTANTS for scenario in SCENARIOS[mutant]})
 GATE_ORDER_MUTANT=[('heartbeat2/poller.py',
-    '        from .commands import quiet_until\n        quiet=quiet_until(self,s.session_key,urgent=w.urgent)',
-    '        mute=self.policy.unanswered_gate(w,s.unanswered_count)\n        if mute: return mute,False,None\n        from .commands import quiet_until\n        quiet=quiet_until(self,s.session_key,urgent=w.urgent)')]
+    '        from .commands import wake_quiet_until\n        quiet=wake_quiet_until(self,w,self.due_at(w,o))',
+    '        mute=self.policy.unanswered_gate(w,s.unanswered_count)\n        if mute: return mute,False,None\n        from .commands import wake_quiet_until\n        quiet=wake_quiet_until(self,w,self.due_at(w,o))')]
 GATE_ORDER_DRIVER='''import json,tempfile
 from bench.sim.gateway import FakeGateway
 scenario={'settings':{},'arms':[],'model_policy':{},'timeline':[]}

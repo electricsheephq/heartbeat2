@@ -243,7 +243,7 @@ def test_local_prompt_line_and_byte_identical_messaging(clock):
     w,o,s=records(clock)
     messaging=render_wake(w,o,replace(s,platform='telegram'),clock=clock)
     # Pins the complete base renderer output, including whitespace; local support must not alter messaging text.
-    assert hashlib.sha256(messaging.encode()).hexdigest() == '172c77311768b353c848dd0a5a0076fd57198c624d8760ecbff4963d91bd971d'
+    assert hashlib.sha256(messaging.encode()).hexdigest() == '932ed76d6d1e0835b90106ff70c1e955e83866e772a59cdab9049e096a6454a0'
     line='Anything you write appears in the app window. When you are not notifying, reply with exactly [SILENT] and nothing else.'
     for platform in ('desktop','tui'):
         local=render_wake(w,o,replace(s,platform=platform),clock=clock)

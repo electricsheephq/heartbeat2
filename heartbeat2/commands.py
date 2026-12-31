@@ -2,24 +2,25 @@
 from contextlib import nullcontext
 from copy import copy
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import re
 
-from .model import Wake, Session, Occurrence, TIME_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
+from .model import Wake, Session, Occurrence, TIME_KINDS, RECURRING_KINDS, EVENT_KINDS, PROBE_KINDS, FINISHED_WAKE_STATUSES, RUN_KEY_PREFIX, RUN_PAYLOAD, AWAITING_OWNER, span_next_due
 from . import delivery, fallback, governor
 from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_requested, agreed_watcher, cap_counts, is_keep_warm, is_watcher, sleeps
-from .schedule import parse_duration, quiet_end, local_day, _DURATION
+from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps
+from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
 DURATIONS = _DURATION.pattern+r'(?:\s*(?:,\s*)?(?:and\s*)?'+_DURATION.pattern+r')*'  # one way to split whitespace: linear
 LIST_RECENT_FINISHED = 10
 FINISHED_STATUSES = FINISHED_WAKE_STATUSES
 QUIET_ALL_DAY = float('inf')
+NAMED_LATE_S = 3600  # a repeating reminder this late is no longer at the time its owner named
 AWAITING_OWNER_TEXT = 'waiting for your next message in this chat'
 HELP = ('/pulse status | desk | list [all] | ledger [7d] | why <id> | add in 2h <note> | '
         'add every 1d at 09:00 <note> | add when silent 24h <note> | '
@@ -35,11 +36,11 @@ def messages_count(delivered, in_flight, cap):
     return f'{sent}/{cap}' + (f' (+{in_flight} in progress)' if in_flight else '')
 
 
-def quiet_until(engine, session_key, *, urgent=False, now=None):
+def quiet_until(engine, session_key, *, urgent=False, now=None, timed=True):
     if urgent and engine.policy.quiet_hours_urgent: return None
     now = engine.clock.now() if now is None else now
     override = json.loads(engine.store.get_meta('quiet:'+session_key) or '{}')
-    until = override['until'] if override.get('until', 0) > now else None
+    until = override['until'] if timed and override.get('until', 0) > now else None
     at = until if until is not None else now
     extra = override.get('ranges', ())
     if not extra:
@@ -62,6 +63,67 @@ def quiet_until(engine, session_key, *, urgent=False, now=None):
         if end is None: return at if at > now else None
         at = end
     return QUIET_ALL_DAY
+
+
+def asked_in_quiet_hours(engine, w, due, now):
+    """Whether this is a one-time reminder the owner asked for during these quiet hours, for a time before they end: it can only
+    have meant now, so they don't hold it (#418). One still waiting in a later night's quiet hours is held like any other."""
+    if w.kind != 'at' or not owner_class(w): return False
+    hours_end = lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
+    asked = hours_end(w.created_at or engine.clock.now())  # A wake that isn't stored yet is asked for now.
+    return asked is not None and asked == hours_end(due) == hours_end(now)
+
+
+def named_times(engine, w, due):
+    """The times the owner named for a repeating wake, seven from `due` on. Empty when `due` isn't one of them: it has no time of
+    day ("every 1d" wanders through the day), the agent put it off, or it was queued by hand."""
+    tz, trigger = engine.policy.resolved_timezone(), w.trigger_json
+    if w.kind == 'cron':
+        own, after = local_neighbours(w, due, tz) is None, lambda t: next_cron(trigger['cron'], now=t, timezone=tz)
+    else:
+        after = lambda t: next_every(t, w.base_interval_s, anchor=trigger['at'], timezone=tz, since=due)
+        own = bool(w.kind == 'every' and trigger.get('at') and w.base_interval_s) and due in (after(due - 1), after(due - w.base_interval_s))
+    times = [due] if own else []
+    while own and len(times) < 7: times.append(after(times[-1]))  # Four hours apart, a day has six times at most.
+    return times
+
+
+def at_named_time(engine, w, due, now):
+    """Whether this is a repeating reminder of the owner's that comes now, at a time they named: quiet hours don't hold it, or it
+    would never come (#475). One that comes more often than every four hours still pauses at night, and
+    one that is over an hour late (HeartBeat was down, say) no longer comes at the time they named."""
+    if w.kind not in RECURRING_KINDS or not is_owner(w) or now - due > NAMED_LATE_S: return False
+    if not named_times(engine, w, due): return False
+    if w.kind == 'every': return w.base_interval_s >= governor.NAG_S
+    # A cron's gaps, counted on a clock that is never changed: an hour that repeats or is missing once a year doesn't count.
+    at, times = datetime.fromtimestamp(due, engine.policy.resolved_timezone()).replace(tzinfo=timezone.utc).timestamp() - 86400, []
+    while len(times) < 8:
+        at = next_cron(w.trigger_json['cron'], now=at, timezone='UTC'); times.append(at)
+    return all(b - a >= governor.NAG_S for a, b in zip(times, times[1:]))
+
+
+def comes_in_quiet_hours(engine, w, due):
+    """The first of a repeating reminder's named times that quiet hours cover and that comes anyway, or None."""
+    if not at_named_time(engine, w, due, due): return None
+    return next((t for t in named_times(engine, w, due) if quiet_until(engine, w.session_key, urgent=w.urgent, now=t, timed=False) is not None
+                 and wake_quiet_until(engine, w, t, now=t) is None), None)
+
+
+def still_arrives(engine, w, now):
+    """Whether this reminder of the owner's is due in the quiet hours that run now, and they don't hold it."""
+    due, hours_end = w.next_due_at, lambda at: quiet_until(engine, w.session_key, now=at, timed=False)
+    if due is None or wake_quiet_until(engine, w, due, now=due) is not None: return False
+    return asked_in_quiet_hours(engine, w, due, now) or hours_end(due) == hours_end(now) is not None and at_named_time(engine, w, due, due)
+
+
+def wake_quiet_until(engine, w, due, *, now=None):
+    """quiet_until for one wake that is due at `due`. A `/pulse quiet for 3h` holds even a reminder that quiet hours don't,
+    until its own end: nothing stored says whether it was sent before or after the reminder was asked for."""
+    now = engine.clock.now() if now is None else now
+    release = quiet_until(engine, w.session_key, urgent=w.urgent, now=now)
+    if release is None or not (asked_in_quiet_hours(engine, w, due, now) or at_named_time(engine, w, due, now)): return release
+    until = json.loads(engine.store.get_meta('quiet:'+w.session_key) or '{}').get('until', 0)
+    return until if until > now else None
 
 
 def quiet_window(store, policy, key, now):
@@ -90,7 +152,7 @@ def _activation(engine, session, wake):
             raise ValueError(APP_BACKEND_REFUSAL)
         if is_keep_warm(wake) or wake.trigger_json.get('own_time'):
             raise ValueError('backend_schedule_only\n'+BACKEND_SCHEDULE_ONLY)
-    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id)
+    active_count, global_active_count = cap_counts(engine.store, session.session_key, exclude_id=wake.id, for_owner=True)
     gate = engine.policy.creation_gate(session_key=session.session_key, platform=session.platform,
         chat_type=session.chat_type, allow_gateway_injection=engine.injection_allowed(),
         creator='user', kind=wake.kind,
@@ -236,7 +298,17 @@ def _item(engine, wake, today_budget=None):
     if not held and _sleeping(engine, wake): held = 'asleep until you write'
     if note := backend_reinject_note(engine.store, wake):
         held = ' · '.join(filter(None, (held, note)))
-    return f'{wake.id} {wake.status} · {_oneline(wake.title) or _clip(_oneline(wake.note),60)} · ' + ('role · ' if wake.role else '') + kind + filter_text(wake, limit=24) + (f' · {due}' if due else '') + role + (' · you asked' if owner_requested(wake) or agreed_watcher(wake) else '') + (f' · {STATUS_REASON_TEXT.get(wake.status_reason, wake.status_reason)}' if wake.status_reason else '') + (' · '+held if held else '')
+    return f'{wake.id} {wake.status} · {_oneline(wake.title) or _clip(_oneline(wake.note),60)} · ' + ('role · ' if wake.role else '') + kind + filter_text(wake, limit=24) + (f' · {due}' if due else '') + role + _asked(engine,wake) + (f' · {STATUS_REASON_TEXT.get(wake.status_reason, wake.status_reason)}' if wake.status_reason else '') + (' · '+held if held else '')
+
+
+def _asked(engine, wake):
+    """That the owner asked for this in chat, and for a recurring reminder in which message (#467)."""
+    if owner_requested(wake) or agreed_watcher(wake): return ' · you asked'
+    if not asked_in_chat(wake): return ''
+    try: at, mid = json.loads(engine.store.get_meta('asked_by:'+wake.id) or 'null')
+    except (ValueError, TypeError): return ' · you asked'
+    when = datetime.fromtimestamp(at, engine.policy.resolved_timezone()).strftime('%a %d %b %H:%M')
+    return f' · you asked {when}' + (f' (message {mid})' if mid else '')
 
 
 def app_closed_hold(engine, wake):
@@ -462,7 +534,7 @@ def _test(engine,w,session,cache_line,wake_cache=''):
         'in_flight':'another wake is running','provider_unavailable':'provider unavailable','dm_only':'DMs only',
         'plugin_off':'HeartBeat 2.0 is off in settings','paused_all':'HeartBeat 2.0 is paused',
         'not_before':'waiting to retry a failed delivery' if retry else 'waiting out an earlier hold',
-        'app_closed':'the app window is closed',
+        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_asleep':'chat asleep until you write',
         AWAITING_OWNER:AWAITING_OWNER_TEXT,
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
@@ -717,13 +789,15 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                             target[name]=target.get(name,0)+value
                 active = [w for w in engine.store.list_wakes(key) if w.status in {'active','proposed','paused'}]
                 role_today = {w.id: _role_today(engine,w) for w in active if w.role}  # read once: header and rows agree
+                silent = min(engine.store.silent_promise_turns_today(key,engine.policy.resolved_timezone()),daily['model_turns'])
+                silent = f' ({silent} silent follow-up{"s" if silent!=1 else ""})' if silent else ''
                 next_due = min((x for w in active if w.status=='active' and not is_keep_warm(w) and not _resting(engine,w,role_today.get(w.id)) and not _sleeping(engine,w)
                                 for x in (w.next_due_at,w.deadline_at) if x is not None),default=None)
                 lines = [f'HeartBeat 2.0: {"on" if session.enabled and engine.policy.enabled else "off"} · poller {status["state"]}'
                          + (f' ({status["reason"]})' if status.get('reason') else ''),
                          f'allow_gateway_injection: {str(engine.injection_allowed()).lower()}',
                          f'Local time: {_time(engine,engine.clock.now())} · zone {zone_name} ({zone_source}) · quiet: {quiet_label}',
-                         f'Today: fires {counts.get("fires",0)} · checks {counts.get("checks",0)} · model wakes {daily["model_turns"]}/{engine.policy.max_model_wakes_per_day} · messages {messages_count(daily["delivered"],engine.store.messages_in_flight(key),engine.policy.max_messages_per_day)} · engaged {counts.get("engaged",0)} · {cache.display(counts)}',
+                         f'Today: fires {counts.get("fires",0)} · checks {counts.get("checks",0)} · model wakes {daily["model_turns"]}/{engine.policy.max_model_wakes_per_day}{silent} · messages {messages_count(daily["delivered"],engine.store.messages_in_flight(key),engine.policy.max_messages_per_day)} · engaged {counts.get("engaged",0)} · {cache.display(counts)}',
                          f'Active items: {sum(w.status=="active" for w in active)} · next due: {_time(engine,next_due)}',
                          # What the create limits count: active and proposed items, not the check-in, own time or keep-warm (#171).
                          f'Limits: {used} of {engine.policy.max_active} items in this chat, {profile_used} of {engine.policy.max_active_profile} in this profile '
@@ -816,11 +890,13 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                 if not engine.store.cas_session(key, {'enabled':session.enabled}, enabled=action=='on'):
                     raise ValueError('concurrent session change')
                 if action=='off':
+                    engine.store.set_meta('moved_notice:'+key,'')  # They know how to stop them (#417).
                     for span in engine.store.span_list(key, open_only=True):
                         engine.store.span_close(span, 'session_off')
                 engine.signal()
                 return f'HeartBeat 2.0 {action} for this chat.'
             if action == 'quiet':
+                ends = {str(quiet_until(engine,key)),str(json.loads(engine.store.get_meta('quiet:'+key) or '{}').get('until'))}
                 if rest=='default':
                     engine.store.connection.execute('DELETE FROM meta WHERE key=?',('quiet:'+key,))
                     override=None
@@ -833,7 +909,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
                     override = {'range':rest}
                 if override is not None: engine.store.set_meta('quiet:'+key,json.dumps(override))
                 for occurrence in engine.store.list_occurrences(session_key=key,state='pending'):
-                    if occurrence.error=='quiet_hours':
+                    if occurrence.error=='quiet_hours' or engine.store.get_meta('not_before:'+occurrence.id) in ends:  # Something else may hold it by now.
                         engine.store.set_meta('not_before:'+occurrence.id,'')
                 engine.signal()
                 if rest=='default': return 'Quiet hours follow your settings again: '+(engine.policy.quiet_hours or 'none')
@@ -862,7 +938,7 @@ def handle(raw_args, runtime, *, proof=None, source=None):
             lines = []
             for wake in wakes:
                 if action == 'why':
-                    reason=wake.reason or ('you asked (via /pulse add)' if wake.creator=='user' else 'you asked in chat' if owner_requested(wake) or agreed_watcher(wake) else 'the named task')
+                    reason=wake.reason or ('you asked (via /pulse add)' if wake.creator=='user' else 'you asked in chat' if _asked(engine,wake) else 'the named task')
                     filters=filter_text(wake)
                     output=f'{_item(engine,wake)}\nWhy: {reason}\nNote: {wake.note}\nStatus reason: {wake.status_reason or "none"}\n'+(f'Filters: {filters.strip()}\n' if filters else '')+f'Fires {wake.fires}, no-ops {wake.noop_streak}, ignored {wake.ignored_streak}, errors {wake.error_streak}\n'+_occurrences(engine,wake)
                     if wake.trigger_json.get('own_time'):
@@ -928,12 +1004,13 @@ def _transition(engine,session,wake,action,seconds):
             fresh=engine.tool.feasible(replace(wake,next_due_at=max(wake.next_due_at or now,now)),extend=True)
             changes={'expires_at':fresh.expires_at}
         else: changes={}
-        changes.update(status=status,status_reason='resumed' if orphan else '')
+        changes.update(status=status,status_reason='resumed' if orphan else '',**governor.owner_replied(wake))
         if orphan: changes['armed_session_id']=session.current_session_id
     elif action in {'cancel','stop'}: changes={'status':'cancelled','status_reason':'command'}
     else: changes={'status':'paused','status_reason':'watch_requested' if action=='watch' else 'command'}
     if not engine.store.cas_wake(wake.id,wake.status,expected_version=wake.version,**changes):
         raise ValueError('concurrent item change')
+    if action=='resume' and governor.owner_replied(wake): governor.begin_again(engine,wake)
     pause_start = engine.clock.now() if action == 'pause' and seconds else None
     pause_until = pause_start + seconds if pause_start is not None else None
     engine.store.set_meta('resume_after:'+wake.id,str(pause_until) if pause_until is not None else '')

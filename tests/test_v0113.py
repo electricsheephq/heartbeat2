@@ -77,7 +77,7 @@ def test_requested_reminder_bypasses_daily_caps(engine, cap):
 
 
 # A watcher the owner asks for is no longer a negative control: tests/test_108_agreed_watchers.py (#108 item 1).
-@pytest.mark.parametrize('control', ['undeclared', 'internal', 'empty', 'every', 'stale'])
+@pytest.mark.parametrize('control', ['undeclared', 'internal', 'empty', 'self', 'stale'])
 def test_negative_controls(engine, control):
     if control == 'internal':
         engine.intake.pre_llm_call(session_id='sid', turn_id='internal',
@@ -87,17 +87,20 @@ def test_negative_controls(engine, control):
         if control == 'stale':
             engine.intake.pre_llm_call(session_id='sid', turn_id='later',
                                      user_message='Internal event', platform='telegram')
-    kind = 'every' if control == 'every' else 'subagent_done' if control == 'watcher' else 'at'
+    kind = 'self' if control == 'self' else 'subagent_done' if control == 'watcher' else 'at'
     w, result = create(engine, requested=control != 'undeclared', kind=kind)
     assert flag(w) is False
     if control != 'undeclared':
-        assert result.get('owner_asked_ignored') == ('not_one_shot_or_watcher' if kind != 'at' else 'not_owner_turn')
+        assert result.get('owner_asked_ignored') == ('not_for_this_kind' if kind != 'at' else 'not_owner_turn')
     else:
         assert 'owner_asked_ignored' not in result
     finish(engine)
     session(engine, unanswered_count=engine.policy.max_unanswered)
     o = pending(engine, w)
-    expected = '' if kind in {'subagent_done', 'every'} else 'unanswered'
+    # The agent's own one-time wake is muted, not exempt: it runs silently.
+    held = {'subagent_done', 'at'}
+    expected = ''
+    assert engine.message_hold_reason(w, engine.store.get_session(KEY)) == 'unanswered'
     assert engine.gate(w, o, engine.store.get_session(KEY))[0] == expected
     session(engine, unanswered_count=0)
     for setting, expected in [('max_model_wakes_per_day','daily_model_cap'),
@@ -105,9 +108,9 @@ def test_negative_controls(engine, control):
         old = engine.policy
         engine.policy = replace(old, **{setting:0})
         assert engine.gate(w, o, engine.store.get_session(KEY))[0] == (
-            'held_daily_cap' if kind == 'subagent_done' and setting == 'max_model_wakes_per_day'
-            else '' if kind in {'every', 'subagent_done'} and setting == 'max_messages_per_day' else expected)
-        if kind == 'subagent_done' and setting == 'max_messages_per_day':
+            'held_daily_cap' if kind in held and setting == 'max_model_wakes_per_day'
+            else '' if setting == 'max_messages_per_day' else expected)
+        if kind in held and setting == 'max_messages_per_day':
             assert engine.message_hold_reason(w, engine.store.get_session(KEY)) == 'daily_message_cap'
         engine.policy = old
     if kind == 'subagent_done':
@@ -165,6 +168,8 @@ def test_cosmetic_update_preserves(engine, edit):
 @pytest.mark.parametrize('wid', ['single', 'all'])
 @pytest.mark.parametrize('declared', [False, True])
 def test_pause_preserves_agent_resume_requires_declaration(engine, wid, declared):
+    # Decided in #364: a pause and a restart keep a reminder the owner's only when the agent says the owner asked for it.
+    # An undeclared resume is the agent's own change, so it still ends that.
     owner_turn(engine)
     w, _ = create(engine)
     target = w.id if wid == 'single' else 'all'

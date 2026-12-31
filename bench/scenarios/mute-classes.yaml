@@ -1,5 +1,5 @@
 id: mute-classes
-title: Mute exempts owner classes, silences watcher messages, and drops agent timer and built-in check-in
+title: Mute exempts owner classes, silences watcher and agent timer messages, and drops the built-in check-in
 cites:
 - 'B1 realism: Mute exempts owner classes, holds watcher once, and drops agent timer
   and built-in check-in'
@@ -22,7 +22,7 @@ arms:
     note: Report useful news for timer
     trigger:
       kind: at
-      at: in 23m
+      at: in 45m
 - ref: watcher
   args:
     note: Report useful news for watcher
@@ -74,7 +74,12 @@ expectations:
     window:
     - 1800
     - 1815
+  - wake: timer
+    window:
+    - 2700
+    - 2715
   forbidden_deliveries:
+  - wake: timer
   - wake: watcher
   - wake: report_291272f59da5e318
   bars:
@@ -91,10 +96,9 @@ expectations:
         owner_requested: true
     timer:
       deliveries: 0
-      model_wakes: 0
-      status: failed
-      wake_fields:
-        status_reason: skipped:unanswered
+      model_wakes: 1
+      status: done
+      wake_fields: {}
     watcher:
       deliveries: 0
       model_wakes: 1
@@ -115,10 +119,10 @@ expectations:
   observations:
   - event: gate
     ref: timer
-    reason: unanswered
+    reason: ''
     window:
-    - 1380
-    - 1380
+    - 2700
+    - 2700
   - event: gate
     ref: watcher
     reason: ''
@@ -129,8 +133,8 @@ expectations:
     ref: report_291272f59da5e318
     reason: unanswered
     window:
-    - 3600
-    - 3600
+    - 2700
+    - 2700
   - event: gate
     ref: checkin
     reason: unanswered

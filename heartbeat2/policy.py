@@ -23,6 +23,32 @@ def is_owner(wake):
     return wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin') and not wake.agent_edited
 
 
+def asked_in_chat(wake):
+    """A recurring reminder the agent set because the owner asked for it in their own message (#467).
+
+    It lasts like one set with /pulse add, and no reply is not a no. What it costs still counts as the agent's, so it is not
+    owner_class. In quiet hours and at the daily message limit it works silently and its message waits, as before.
+    With `self` the agent chooses the times, so that stays its own."""
+    return (bool(wake.owner_requested) and wake.creator == 'agent' and wake.kind in {'every', 'cron'} and wake.parent_wake_id is None
+            and not wake.babysit and not wake.role and not wake.trigger_json.get('builtin'))
+
+
+def only_owner_ends(wake):
+    """A repeating wake the owner set or asked for. The agent can't cancel it from its own turn, so `done` there means done for this time (#457)."""
+    return asked_in_chat(wake) or (wake.creator == 'user' and not wake.role and not wake.trigger_json.get('builtin')
+                                   and wake.kind in RECURRING_KINDS)
+
+
+def owner_recurring(wake):
+    """A recurring reminder that is still as the owner wanted it: the agent hasn't changed it by itself."""
+    return only_owner_ends(wake) and not wake.agent_edited
+
+
+def runs_until_stopped(wake):
+    """No lifetime ends it, only an end somebody chose for it (#452)."""
+    return only_owner_ends(wake) and not wake.babysit
+
+
 def owner_requested(wake):
     return (bool(wake.owner_requested) and wake.creator == 'agent' and wake.kind == 'at'
             and wake.parent_wake_id is None and not wake.babysit and not wake.trigger_json.get('builtin'))
@@ -35,7 +61,7 @@ def owner_class(wake):
 def sleeps(wake):
     """The agent's own work, which sleeps once the owner has been away `sleep_after_days` (#62). Owner wakes, reminders and
     watchers the owner asked for, and the owner's keep-warm still run."""
-    return not owner_class(wake) and not agreed_watcher(wake) and not is_keep_warm(wake)
+    return not owner_class(wake) and not owner_recurring(wake) and not agreed_watcher(wake) and not is_keep_warm(wake)
 
 
 def agreed_watcher(wake):
@@ -45,6 +71,11 @@ def agreed_watcher(wake):
     agent spend still apply, so it is not owner_class."""
     return (bool(wake.owner_requested) and wake.creator == 'agent' and is_watcher(wake) and wake.parent_wake_id is None
             and not wake.babysit and not wake.role and not wake.trigger_json.get('builtin'))
+
+
+def goes_first(wake):
+    """The owner's own wake, or one they asked for: it never waits behind a promise that can't speak."""
+    return owner_class(wake) or owner_recurring(wake) or agreed_watcher(wake)
 
 
 def is_watcher(wake):
@@ -57,6 +88,13 @@ def holds_messages(wake):
 
 def one_shot(wake):
     return wake.kind == 'at'
+
+
+def is_promise(wake):
+    """The agent's own one-time wake, or one of the owner's that the agent changed by itself: a limit postpones it and never
+    ends it. Muted or at the message limit it works silently and its result is held; at a turn or cost limit, or while the chat
+    sleeps, it waits. Quiet hours hold it as before."""
+    return one_shot(wake) and not owner_class(wake) and not wake.trigger_json.get('builtin')
 
 
 def is_keep_warm(wake):
@@ -151,9 +189,9 @@ def zone_name(tz, now=0.0, *, localtime=False) -> str:
         return "local"
 
 
-def cap_counts(store, session_key, exclude_id=None) -> tuple[int, int]:
+def cap_counts(store, session_key, exclude_id=None, *, for_owner=False) -> tuple[int, int]:
     """Settings-owned built-ins never consume user wake slots."""
-    return store.active_wake_counts(session_key, exclude_id)
+    return store.active_wake_counts(session_key, exclude_id, for_owner=for_owner)
 
 
 def unknown_kind(kind):
@@ -497,7 +535,7 @@ class Policy:
             return Gate(False, 'builtin_settings_owned', 'Keep-warm is the owner\'s: they turn it on and off with /pulse warm on|off.')
         if wake.role and babysit:
             return Gate(False, 'role_not_babysit')
-        if wake.creator == "user" and not wake.role and created_in != "human_turn":
+        if (wake.creator == "user" and not wake.role or asked_in_chat(wake)) and created_in != "human_turn":
             return Gate(False, "owner_item")
         if action not in {"update", "resume", "pause", "cancel", "off"}:
             return Gate(False, "unknown_action")
@@ -553,6 +591,7 @@ class Policy:
         return 'max_reminder_days' if reminder else 'max_lifetime_days'
 
     def max_life_s(self, wake):
+        if runs_until_stopped(wake): return math.inf
         setting = self.lifetime_setting(wake)
         days = getattr(self, setting)
         if setting == 'max_reminder_days':
@@ -625,9 +664,9 @@ class Policy:
             if old != interval:
                 clamped["check_every"] = f"{old} → {interval} (probe_floor)"
         now = self.clock.now()
-        if not ((wake.role or wake.trigger_json.get('builtin')) and wake.expires_at is None):
+        if not ((wake.role or wake.trigger_json.get('builtin') or runs_until_stopped(wake)) and wake.expires_at is None):
             max_life = self.max_life_s(wake)
-            # The implicit expiry stays max_lifetime_days for every wake; only a long owner
+            # The implicit expiry stays max_lifetime_days for every other wake; only a long owner
             # reminder outlives it, via the hard end and Tool.feasible's due-based grace.
             base_life = min(self.max_lifetime_days * 86400, 4 * 3600) if wake.babysit else self.max_lifetime_days * 86400
             default_life = min(base_life, 7 * 86400) if wake.creator == "agent" and wake.kind in RECURRING_KINDS else min(base_life, max_life)
@@ -666,7 +705,7 @@ class Policy:
         return bool(self.sleep_after_days) and last is not None and now - last >= self.sleep_after_days * 86400
 
     def unanswered_gate(self, wake: Wake, unanswered_count: int) -> str | None:
-        if unanswered_count >= self.max_unanswered and not owner_class(wake) and not agreed_watcher(wake):
+        if unanswered_count >= self.max_unanswered and not goes_first(wake):
             return "held_unanswered" if is_watcher(wake) else "unanswered"
         return None
 

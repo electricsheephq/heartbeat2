@@ -65,8 +65,8 @@ def test_mute_holds_recurring_messages_but_drops_builtin_checkin(engine, kind, c
         assert current.error == 'unanswered' and current.state == 'skipped'
 
 
-@pytest.mark.parametrize('creator,expected', [('user','claimed'), ('agent','skipped')])
-def test_caps_owner_at_bypasses_agent_at_drops(engine, creator, expected):
+@pytest.mark.parametrize('creator,expected', [('user','claimed'), ('agent','pending')])
+def test_caps_owner_at_bypasses_agent_at_waits(engine, creator, expected):
     engine.policy = replace(engine.policy, max_model_wakes_per_day=0, max_messages_per_day=0)
     w = arm(engine, creator=creator)
     engine.tick()

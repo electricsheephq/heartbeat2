@@ -229,6 +229,24 @@ def test_owner_photo_during_wake(make_rig):
                if isinstance(m.get("content"), list) for part in m["content"]), "model never saw image"
 
 
+def test_owner_photo_interrupts_a_reminder_that_then_comes_again(make_rig):
+    """With Hermes' default `busy_input_mode: interrupt` a photo or a voice note stops the running turn, under the same
+    reason as /stop (#458). The reminder had said nothing yet, so it comes back ten minutes later."""
+    rig = make_rig(busy="interrupt")
+    rig.director.busy = "interrupt"
+    rig.busy_action(photo=True)
+    wid = rig.arm()
+    row = rig.settled(wid, ("done", "interrupted"))
+    wake = next(w for w in rig.rows("wakes") if w["id"] == wid)
+    if row["state"] == "done":  # This Hermes let the turn finish first: then the reminder must have been said.
+        assert row["delivered"] == 1, row
+        return
+    row = rig.occurrence(wid)  # Hermes before 0.23 shows HeartBeat the photo only after the turn's end.
+    assert row["error"] == "owner_message", (row, wake)
+    assert wake["status"] == "active" and wake["error_streak"] == 0, wake
+    assert 0 < wake["next_due_at"] - time.time() <= 601, wake
+
+
 def test_midturn_compaction_carrier(make_rig):
     from tests.fakes.fake_llm_provider import Text, ToolCall
 
@@ -426,32 +444,39 @@ def test_owner_reply_clears_mute(make_rig):
         rig.settled(w["id"])
     assert rig.session()["unanswered_count"] == 2
     assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 2
-    third = rig.settled(wakes[2]["id"], ("skipped",))
-    assert third["error"] == "unanswered" and len(rig.director.wake_starts) == 2
+    # The third is postponed, not dropped: it runs silently, and the owner's next turn has its result.
+    third = rig.settled(wakes[2]["id"])
+    assert third["held_reason"] == "message_held:unanswered" and third["delivered"] == 0, third
+    assert len(rig.director.wake_starts) == 3 and rig.session()["unanswered_count"] == 2
+    assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 2
     rig.owner("I am back [in:returned]", "reply to returned")
     assert rig.session()["unanswered_count"] == 0
+    assert rig.occurrence(wakes[2]["id"])["held_reason"] == "reported:unanswered"
     fourth = rig.agent_arm("after-reply", {"kind": "at", "at": "in 5s"})
     row = rig.settled(fourth)
-    assert row["delivered"] == 1 and len(rig.director.wake_starts) == 3
+    assert row["delivered"] == 1 and len(rig.director.wake_starts) == 4
     assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 3
     rig.assert_tools_ok()
 
 
-def test_new_session_orphans_wake(make_rig):
+def test_new_session_carries_wake_over(make_rig):
+    """A reminder due after /new arrives once in the new conversation, which says once that it moved (#417)."""
     rig = make_rig()
-    wid = rig.arm(delay="20s")
+    wid = rig.arm()
     old_sid = rig.session()["current_session_id"]
     rig.owner("/new")
-    rig.wait(lambda: any(w["status"] == "orphaned" for w in rig.rows("wakes")), "wake orphaned", 20)
-    assert rig.session()["current_session_id"] != old_sid
+    rig.wait(lambda: rig.session()["current_session_id"] != old_sid, "new conversation", 20)
+    wake = next(w for w in rig.rows("wakes") if w["id"] == wid)
+    assert (wake["status"], wake["armed_session_id"]) == ("active", rig.session()["current_session_id"]), wake
     from tests.fakes.fake_llm_provider import Text
+
+    phrase = "1 reminder from the previous conversation moved to this one"
 
     def notice(record):
         users = [m for m in record["body"]["messages"] if m["role"] == "user"]
         # Scripted model surfaces the notice supplied by the plugin, no invented notice.
         content = str(users[-1]["content"])
-        phrase = "Wakes from the old conversation were orphaned after /new."
-        assert phrase in content, content
+        assert phrase in content and "were orphaned after /new" not in content, content
         return Text(phrase)
 
     from tests.e2e.core.history._helpers import Script
@@ -459,13 +484,14 @@ def test_new_session_orphans_wake(make_rig):
     script = Script()
     script.actions = [notice]
     rig.llm._responder = script
-    rig.owner("hello again [in:new-session]", "Wakes from the old conversation were orphaned after /new.")
-    script.raise_errors("orphan notice")
+    rig.owner("hello again [in:new-session]", phrase)
+    script.raise_errors("moved notice")
     rig.llm._responder = rig.director
-    rig.tick_barrier(seconds=25)
-    assert len(rig.director.wake_starts) == 0
-    assert rig.wake_openers() == [], "orphaned wake reached the model"
-    assert sum("Wakes from the old conversation were orphaned after /new." in t for t in rig.texts()) == 1
+    row = rig.settled(wid)
+    rig.tick_barrier()
+    assert row["delivered"] == 1 and len(rig.wake_openers()) == 1, row
+    assert sum("WAKE-DELIVERED" in t for t in rig.texts()) == 1
+    assert sum(phrase in t for t in rig.texts()) == 1
 
 
 def test_api_error_watcher_no_self_loop(make_rig):
