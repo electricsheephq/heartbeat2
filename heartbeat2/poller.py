@@ -1835,7 +1835,7 @@ class Poller:
         """What the owner's recurring reminders in this chat can still need today, up to the day's limit, and that with what they had:
         (turns, turns and those they had, messages, messages and those they had). The owner's one-time reminders that come before the
         last of them count too: they may pass the limit, so without room of their own they would take the place kept for it.
-        But they don't add to the turns that open the agent's share: they would give it more turns, not fewer."""
+        But they don't add to what opens the agent's share: they would give it more, not less."""
         tz,cap=self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
         today=local_day(self.clock.now(),tz)
         key,counted=(s.session_key,today),self._owner_reserve
@@ -1858,8 +1858,8 @@ class Poller:
                 at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
             turns+=n
             messages+=n if self.usually_speaks(w) else min(n,1)  # At the message limit it wouldn't even run.
-        before=sum(at<=last for at in once) if last is not None else 0; messages+=before
-        counted[key]=turns+before,turns+had,messages,messages+said
+        before=sum(at<=last for at in once) if last is not None else 0
+        counted[key]=turns+before,turns+had,messages+before,messages+said
         return counted[key]
 
     def kept_for_owner(self,w,s,totals,*,messages=False,silent=False):

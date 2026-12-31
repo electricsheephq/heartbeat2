@@ -171,3 +171,12 @@ def test_one_time_reminders_never_give_the_agent_more_turns(full):
     finish(e); own_work(e, 'promises'); [pulse(e, f'role every 1h at 00:{n}5 Look after {n}') for n in range(3)]
     got = day(e, '15T23:59'); mine = {w.id} | {x.id for x in e.store.list_wakes() if x.owner_requested}
     assert sum(i == w.id for _, i, _ in got) >= 16 and sum(i not in mine for _, i, _ in got) <= 7, got
+
+
+def test_one_time_reminders_never_give_the_agent_more_messages(full):
+    """Four repeating messages leave the agent only what is left over, also when one-time reminders come first and between."""
+    e = full; w = ask(e, '0 14,16,18,20 * * *'); owner_turn(e)
+    once = [create(e, kind='at', trigger={'kind': 'at', 'at': f'in {m}m'}, requested=True)[0].id for m in (449, 479, 1139)]
+    for n in range(4): create(e, kind='at', trigger={'kind': 'at', 'at': f'in {540 + 20 * n}m'}, requested=False)
+    finish(e); sent = [i for _, i, said in day(e, '15T23:59') if said]
+    assert all(sent.count(i) == 1 for i in once) and sent.count(w.id) >= 3 and not set(sent) - {w.id, *once}, sent
