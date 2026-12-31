@@ -162,3 +162,12 @@ def test_follow_ups_and_roles_have_a_share_each_whichever_runs_first(full, first
     kept = lambda x: e.kept_for_owner(x, s, e.daily(KEY))
     e.ledger(a, model_turns=6); assert kept(a) and not kept(b)
     e.ledger(b, model_turns=6); assert kept(a) and kept(b)
+
+
+def test_one_time_reminders_never_give_the_agent_more_turns(full):
+    """Seventeen runs a day leave the agent only what is left over; two one-time reminders more must not open its share."""
+    e = full; limits(e, max_messages_per_day=100); w = ask(e, '0 6-22 * * *'); owner_turn(e)
+    for m in (1280, 1300): create(e, kind='at', trigger={'kind': 'at', 'at': f'in {m}m'}, requested=True)
+    finish(e); own_work(e, 'promises'); [pulse(e, f'role every 1h at 00:{n}5 Look after {n}') for n in range(3)]
+    got = day(e, '15T23:59'); mine = {w.id} | {x.id for x in e.store.list_wakes() if x.owner_requested}
+    assert sum(i == w.id for _, i, _ in got) >= 16 and sum(i not in mine for _, i, _ in got) <= 7, got
