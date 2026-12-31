@@ -310,6 +310,8 @@ def _item(engine, wake, today_budget=None):
     if wake.status in FINISHED_STATUSES: due = ''
     elif wake.status == 'paused': due = _paused(engine, wake)
     elif today_budget and wake.status == 'active' and today_budget[0] >= today_budget[1]: due = 'resting until tomorrow'
+    elif (runs_until_stopped(wake) and wake.status == 'active' and (wake.max_fires is not None and wake.fires >= wake.max_fires
+            or None not in (wake.expires_at,wake.next_due_at) and wake.next_due_at >= wake.expires_at)): due = 'no further run'
     else: due = 'next '+_time(engine,wake.next_due_at or wake.deadline_at)
     role = f' · today {today_budget[0]}/{today_budget[1]}' if today_budget else ''
     if is_keep_warm(wake) and wake.status == 'active' and wake.next_due_at is None: due = 'no ping due now: ' + _no_ping_reason(engine, wake)
@@ -330,7 +332,11 @@ def _ends(engine, wake):
     """The end somebody chose for a repeating reminder of the owner's (#514); without one it runs until they stop it."""
     if not runs_until_stopped(wake) or wake.status in FINISHED_STATUSES: return ''
     from .tool import runs_left
-    return (f' · ends {_time(engine,wake.expires_at)}' if wake.expires_at is not None else '') + (f' · {runs_left(wake)}' if wake.max_fires is not None else '')
+    end = ''
+    if wake.expires_at is not None:
+        at = datetime.fromtimestamp(wake.expires_at, engine.policy.resolved_timezone())  # Midnight belongs to the day before: "until Friday".
+        end = f' · ends after {at-timedelta(days=1):%Y-%m-%d}' if (at.hour,at.minute) == (0,0) else f' · ends {_time(engine,wake.expires_at)}'
+    return end + (f' · {runs_left(wake)}' if wake.max_fires is not None else '')
 
 
 def _asked(engine, wake):

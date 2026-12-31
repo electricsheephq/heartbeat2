@@ -68,7 +68,7 @@ DESCRIPTION = ('Reminders and follow-ups in this chat, once or repeating ("remin
                'For a one-time "at" wake, an "every" or "cron" reminder or a watcher the owner asks for in their current message, set owner_asked=true: '
                "a one-time reminder then fires like the owner's own (not muted, not capped), and a recurring one runs until they stop it: "
                "tell them so in one line. A watcher's alerts are not held by the "
-               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs, to change its text, or to give it an end (until.expires \"none\" takes it away again): "
+               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs, to change its text, or to give it an end (for a repeating one, until.expires \"none\" or until.max_fires 0 takes it away again): "
                "without it, changing, resuming or ending one makes it yours. Never set it for your own ideas, follow-ups or changes.")
 SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 # A wake orphaned at a session boundary can come back (orphaned within ORPHAN_RESUME_DAYS); a one-shot that came due
@@ -96,7 +96,11 @@ def off_loses(engine, key):
 
 
 def takes_away(expires):
-    return str(expires).strip().lower() == 'none' if expires is not None else False
+    return isinstance(expires, str) and expires.strip().lower() == 'none'
+
+
+def names_end(until):
+    return 'expires' in until and not takes_away(until['expires'])
 
 
 def runs_left(w):
@@ -605,11 +609,7 @@ class Tool:
                             # A watcher or one-time wake has a lifetime, counted from when it was created.
                             return {'error':'too_old','detail':f'This reminder is older than {e.policy.max_lifetime_days:g} days, so it can\'t become a '
                                     f'watcher, a one-time or a self-paced wake. Create a new one, then cancel {w.id}.'}
-                        ends = args.get('until') if isinstance(args.get('until'),dict) else {}
-                        if (action == 'update' and runs_until_stopped(w) and not asked
-                                and (w.expires_at is not None and takes_away(ends.get('expires')) or w.max_fires is not None and ends.get('max_fires') == 0)):
-                            return {'error':'owners_end','detail':'The owner chose this end. Take it away only when they ask for it in their current message, with owner_asked=true.'}
-                        runs = ends.get('max_fires')
+                        runs = (args.get('until') or {}).get('max_fires')
                         if (action == 'update' and runs_until_stopped(w) and new_kind in RECURRING_KINDS
                                 and type(runs) is int and runs != w.max_fires and 0 < runs <= w.fires):
                             return {'error':'already_run','detail':f'max_fires counts every run since it was set, and {w.id} has run {w.fires} times. '
@@ -680,7 +680,11 @@ class Tool:
                         result = e.policy.clamp(candidate,cache_ttl=e.timing(candidate)['cache_ttl'])
                         candidate = result.wake
                         clamps.update(result.clamped)
-                        candidate = self.feasible(candidate,explicit_expiry='expires' in until)
+                        candidate = self.feasible(candidate,explicit_expiry=names_end(until))
+                        fewer = action == 'update' and runs_until_stopped(candidate) and (candidate.expires_at is None and base.expires_at is not None
+                                                                                         or candidate.max_fires is None and w.max_fires is not None)
+                        if fewer and not asked:  # However the change is put: only the owner's word makes a reminder of theirs go on for longer (#514).
+                            return {'error':'owners_end','detail':'This reminder of the owner has an end. Take it away only when they ask for that in their current message, with owner_asked=true.'}
                     else:
                         candidate = replace(w,status='paused' if action=='pause' else 'cancelled',
                                             status_reason='agent_timed' if pause_seconds is not None else 'agent')
@@ -691,6 +695,8 @@ class Tool:
                     if asked_in_chat(candidate) and not asked_in_chat(w): self.note_asked(w,session_id)
                     if action == 'update' and (becomes_endless or 'expires' in until and runs_until_stopped(candidate)):  # reconcile() must not take this end for one an older version gave
                         e.store.set_meta('end_kept:'+w.id,'' if candidate.expires_at is None else '1')
+                    if action == 'update' and fewer and candidate.expires_at is None and candidate.max_fires is None:
+                        e.store.set_meta('still_wanted:'+w.id,str(e.clock.now()))  # They just said so: no need to ask for a while.
                     if action == 'update' and governor.stays_unanswered(w) and not governor.stays_unanswered(candidate):  # from now on silence counts; so far it didn't
                         e.store.set_meta('keeps_on:'+w.id,''); governor.begin_again(e,w)
                     if gate_changed:
@@ -1052,10 +1058,9 @@ class Tool:
             if key in pacing:
                 updates[attr]=parse_duration(pacing[key])
         until=args.get('until',{})
-        if 'expires' in until:
-            # "none" takes the end away again (#514); what isn't the owner's gets the usual one back from the policy.
-            updates['expires_at']=(None if takes_away(until['expires']) else
-                                   parse_at(until['expires'],now=e.clock.now(),timezone=e.policy.resolved_timezone()))
+        if names_end(until): updates['expires_at']=parse_at(until['expires'],now=e.clock.now(),timezone=e.policy.resolved_timezone())
+        # "none" takes a repeating wake's end away again (#514); what isn't the owner's gets the usual one back from the policy.
+        elif 'expires' in until and kind in RECURRING_KINDS: updates['expires_at']=None
         if 'max_fires' in until: updates['max_fires']=None if until['max_fires']==0 and until['max_fires'] is not False else until['max_fires']
         if 'owner_replies' in until: updates['cancel_on_reply']=until['owner_replies']
         if 'deadline' in trigger and reparse_deadline:
@@ -1128,7 +1133,7 @@ class Tool:
             elif kind in PROBE_KINDS: due=now
             else: due=None
             w=replace(w,next_due_at=due)
-        feasible=self.feasible(w,explicit_expiry='expires' in until)
+        feasible=self.feasible(w,explicit_expiry=names_end(until))
         if feasible.expires_at!=w.expires_at:
             result.clamped['expires']=f'{feasible.expires_at} (covers the first due time)'
         return replace(result,wake=feasible)
