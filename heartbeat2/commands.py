@@ -12,7 +12,7 @@ from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps, nearly_full, only_owner_ends, owner_recurring
+from .policy import BACKEND_SCHEDULE_ONLY, runs_until_stopped, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps, nearly_full, only_owner_ends, owner_recurring
 from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION, zone
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
@@ -323,7 +323,14 @@ def _item(engine, wake, today_budget=None):
     if not held and _sleeping(engine, wake): held = 'asleep until you write'
     if note := backend_reinject_note(engine.store, wake):
         held = ' · '.join(filter(None, (held, note)))
-    return f'{wake.id} {wake.status} · {_oneline(wake.title) or _clip(_oneline(wake.note),60)} · ' + ('role · ' if wake.role else '') + kind + filter_text(wake, limit=24) + (f' · {due}' if due else '') + role + _asked(engine,wake) + (f' · {STATUS_REASON_TEXT.get(wake.status_reason, wake.status_reason)}' if wake.status_reason else '') + (' · '+held if held else '')
+    return f'{wake.id} {wake.status} · {_oneline(wake.title) or _clip(_oneline(wake.note),60)} · ' + ('role · ' if wake.role else '') + kind + filter_text(wake, limit=24) + (f' · {due}' if due else '') + _ends(engine,wake) + role + _asked(engine,wake) + (f' · {STATUS_REASON_TEXT.get(wake.status_reason, wake.status_reason)}' if wake.status_reason else '') + (' · '+held if held else '')
+
+
+def _ends(engine, wake):
+    """The end somebody chose for a repeating reminder of the owner's (#514); without one it runs until they stop it."""
+    if not runs_until_stopped(wake) or wake.status in FINISHED_STATUSES: return ''
+    from .tool import runs_left
+    return (f' · ends {_time(engine,wake.expires_at)}' if wake.expires_at is not None else '') + (f' · {runs_left(wake)}' if wake.max_fires is not None else '')
 
 
 def _asked(engine, wake):

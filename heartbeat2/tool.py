@@ -68,7 +68,7 @@ DESCRIPTION = ('Reminders and follow-ups in this chat, once or repeating ("remin
                'For a one-time "at" wake, an "every" or "cron" reminder or a watcher the owner asks for in their current message, set owner_asked=true: '
                "a one-time reminder then fires like the owner's own (not muted, not capped), and a recurring one runs until they stop it: "
                "tell them so in one line. A watcher's alerts are not held by the "
-               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs, to change its text, or to give it an end: "
+               "unanswered mute, but daily caps still apply. Set it too when the owner asks you to move, pause or resume a reminder of theirs, to change its text, or to give it an end (until.expires \"none\" takes it away again): "
                "without it, changing, resuming or ending one makes it yours. Never set it for your own ideas, follow-ups or changes.")
 SCHEMA = {'name':'pulse','description':DESCRIPTION,'parameters':PARAMETERS}
 # A wake orphaned at a session boundary can come back (orphaned within ORPHAN_RESUME_DAYS); a one-shot that came due
@@ -93,6 +93,15 @@ def off_loses(engine, key):
     waiting = sum(w.next_due_at is not None and w.next_due_at <= now or bool(engine.store.list_occurrences(w.id, state='pending')) for w in once)
     return (f"{len(once)} one-time {'item is' if len(once) == 1 else 'items are'} set here; one that comes due while it is off is lost"
             + (f", and {waiting} waiting now {'is' if waiting == 1 else 'are'} lost at once" if waiting else '') + '. ')
+
+
+def takes_away(expires):
+    return str(expires).strip().lower() == 'none' if expires is not None else False
+
+
+def runs_left(w):
+    n = max(0, w.max_fires-w.fires)
+    return f"{n} more run{'' if n == 1 else 's'}"
 
 
 def current_session_key():
@@ -596,7 +605,11 @@ class Tool:
                             # A watcher or one-time wake has a lifetime, counted from when it was created.
                             return {'error':'too_old','detail':f'This reminder is older than {e.policy.max_lifetime_days:g} days, so it can\'t become a '
                                     f'watcher, a one-time or a self-paced wake. Create a new one, then cancel {w.id}.'}
-                        runs = (args.get('until') or {}).get('max_fires')
+                        ends = args.get('until') if isinstance(args.get('until'),dict) else {}
+                        if (action == 'update' and runs_until_stopped(w) and not asked
+                                and (w.expires_at is not None and takes_away(ends.get('expires')) or w.max_fires is not None and ends.get('max_fires') == 0)):
+                            return {'error':'owners_end','detail':'The owner chose this end. Take it away only when they ask for it in their current message, with owner_asked=true.'}
+                        runs = ends.get('max_fires')
                         if (action == 'update' and runs_until_stopped(w) and new_kind in RECURRING_KINDS
                                 and type(runs) is int and runs != w.max_fires and 0 < runs <= w.fires):
                             return {'error':'already_run','detail':f'max_fires counts every run since it was set, and {w.id} has run {w.fires} times. '
@@ -676,7 +689,7 @@ class Tool:
                     if (updates or gate_changed) and not e.store.cas_wake(w.id,w.status,expected_version=w.version,**updates):
                         return {'error':'concurrent_change'}
                     if asked_in_chat(candidate) and not asked_in_chat(w): self.note_asked(w,session_id)
-                    if action == 'update' and becomes_endless:  # reconcile() must not take this end for one an older version gave
+                    if action == 'update' and (becomes_endless or 'expires' in until and runs_until_stopped(candidate)):  # reconcile() must not take this end for one an older version gave
                         e.store.set_meta('end_kept:'+w.id,'' if candidate.expires_at is None else '1')
                     if action == 'update' and governor.stays_unanswered(w) and not governor.stays_unanswered(candidate):  # from now on silence counts; so far it didn't
                         e.store.set_meta('keeps_on:'+w.id,''); governor.begin_again(e,w)
@@ -867,6 +880,7 @@ class Tool:
             year=datetime.fromtimestamp(w.expires_at,p.resolved_timezone()).strftime(' %Y') if w.expires_at-e.clock.now()>300*86400 else ''
             parts.append(f'Expires {local(w.expires_at)}{year}.')
         elif runs_until_stopped(w) and w.max_fires is None: parts.append('Runs until you stop it.')
+        if runs_until_stopped(w) and w.max_fires is not None: parts.append(f'Stops after {runs_left(w)}.')
         if w.cancel_on_reply: parts.append('Cancels if you reply.')
         text=' '.join(parts)
         if len(text)>240: text=text.replace('Wakes are at least ','Wakes at least ').replace(' min apart, so it can land a few minutes late.',' min apart; may land a few minutes late.')
@@ -1039,8 +1053,10 @@ class Tool:
                 updates[attr]=parse_duration(pacing[key])
         until=args.get('until',{})
         if 'expires' in until:
-            updates['expires_at']=parse_at(until['expires'],now=e.clock.now(),timezone=e.policy.resolved_timezone())
-        if 'max_fires' in until: updates['max_fires']=until['max_fires']
+            # "none" takes the end away again (#514); what isn't the owner's gets the usual one back from the policy.
+            updates['expires_at']=(None if takes_away(until['expires']) else
+                                   parse_at(until['expires'],now=e.clock.now(),timezone=e.policy.resolved_timezone()))
+        if 'max_fires' in until: updates['max_fires']=None if until['max_fires']==0 and until['max_fires'] is not False else until['max_fires']
         if 'owner_replies' in until: updates['cancel_on_reply']=until['owner_replies']
         if 'deadline' in trigger and reparse_deadline:
             updates['deadline_at']=parse_at(trigger['deadline'],now=e.clock.now(),timezone=e.policy.resolved_timezone())
