@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.1 — 2027-01-01
+
+**Your repeating reminders come on full days too.** 0.8.0 could skip them when the agent's own work had used up the day's turns or messages. No daily limit changes, no new Hermes hook and no change to the database. Going back to 0.8.0 needs no extra step, but brings that fault back.
 
 - **Your repeating reminders keep their place on a full day.** The agent's own work (roles, recurring wakes, follow-ups, reports) could use up the day's turns or messages before your "every day at 18:00" came, and it was skipped. In 0.8.0 this happened more often, because the agent's follow-ups wait instead of being dropped. Now the agent's own work leaves your repeating reminders the turns and messages they are expected to need that day. The limits stay as they are (24 turns and 6 messages by default). (#427)
   - With the default limits, up to four messages a day of your reminders are safe from the agent's own work. Your one-time reminders that come before the last repeating one count too. A reminder that said nothing in its last five runs has one message kept, not one for each run.
