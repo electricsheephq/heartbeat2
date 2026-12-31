@@ -570,7 +570,8 @@ class Policy:
         if action == "resume" and wake.status != "paused" and wake.status != "proposed" and not orphan_resume:
             return Gate(False, "not_resumable")
         if wake.status in {"done", "cancelled", "orphaned", "expired", "failed"} and not orphan_resume:
-            return Gate(False, "terminal_wake", "It has already ended. If the owner wants it to go on, create it anew.")
+            return Gate(False, "terminal_wake", "A new conversation stopped it. Resume it first (id=orphaned, or the owner with /pulse resume orphaned), then change it."
+                        if wake.status == "orphaned" else "It has already ended. If the owner wants it to go on, create it anew.")
         if action in {"pause", "cancel", "off"}:
             return Gate(True)
         if not self.enabled:

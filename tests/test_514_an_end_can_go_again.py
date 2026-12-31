@@ -85,3 +85,9 @@ def test_the_list_names_no_time_that_never_comes(e):
 def test_one_that_has_ended_says_what_to_do(e):
     w, _ = asked(e, max_fires=5); e.store.cas_wake(w.id, 'active', status='done', status_reason='max_fires'); owner_turn(e)
     r = e.tool.handle({'action': 'update', 'id': w.id, 'owner_asked': True, 'until': {'max_fires': 0}}, session_id='sid'); assert r['error'] == 'terminal_wake' and 'create it anew' in r['detail']
+
+
+def test_one_that_a_new_conversation_stopped_is_resumed_not_made_anew(e):
+    w, _ = asked(e); e.store.cas_wake(w.id, 'active', status='orphaned', status_reason='session_switched'); owner_turn(e)
+    r = e.tool.handle({'action': 'update', 'id': w.id, 'owner_asked': True, 'trigger': {'kind': 'cron', 'cron': '0 14 * * *'}}, session_id='sid')
+    assert r['error'] == 'terminal_wake' and 'Resume it first' in r['detail'] and 'anew' not in r['detail']

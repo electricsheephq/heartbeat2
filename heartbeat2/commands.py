@@ -336,7 +336,7 @@ def _ends(engine, wake):
     if wake.expires_at is not None:
         at = datetime.fromtimestamp(wake.expires_at, engine.policy.resolved_timezone())  # Midnight belongs to the day before: "until Friday".
         end = f' · ends after {at-timedelta(days=1):%Y-%m-%d}' if (at.hour,at.minute) == (0,0) else f' · ends {_time(engine,wake.expires_at)}'
-    return end + (f' · {runs_left(wake)}' if wake.max_fires is not None else '')
+    return end + (f' · {runs_left(wake)}' if wake.max_fires is not None and wake.fires < wake.max_fires else '')
 
 
 def _asked(engine, wake):
