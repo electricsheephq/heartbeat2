@@ -1908,7 +1908,8 @@ class Poller:
         for w in self.store.owner_wakes(s.session_key):
             if w.kind not in RECURRING_KINDS:
                 if one_shot(w) and not is_watcher(w):
-                    once+=[now]*len(self.store.list_occurrences(w.id,state='pending')) or [w.next_due_at]*(w.next_due_at is not None)
+                    times=[(self.due_at(w,o),now) for o in self.store.list_occurrences(w.id,state='pending')] or [(w.next_due_at,)*2]*(w.next_due_at is not None)
+                    once+=[wake_quiet_until(self,w,due,now=t) or t for due,t in times]  # Quiet hours put it off, maybe to tomorrow.
                 continue
             row=self.store.get_ledger(today,w.id) or {}; had+=row.get('model_turns',0); said+=row.get('delivered',0)
             left=cap if w.max_fires is None else max(0,w.max_fires-w.fires)
