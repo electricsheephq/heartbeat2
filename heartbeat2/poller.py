@@ -791,18 +791,23 @@ class Poller:
         if self.store.backend:
             self._app_closed_until={o.id:self._app_closed_until[o.id] for o in occurrences if o.id in self._app_closed_until}
         wakes={o.wake_id:self.store.get_wake(o.wake_id) for o in occurrences}
-        for o in sorted(occurrences,key=lambda o:not self.before_the_queue(wakes[o.wake_id],o)):  # Otherwise as they came due.
+        for o in sorted(occurrences,key=lambda o:not self.before_the_queue(wakes[o.wake_id])):  # Otherwise as they came due.
             if not self.eligible(): break
             w=self.store.get_wake(o.wake_id)
             if w is None: continue  # A legacy session may have been stamped after listing.
             cache_line=self.cache_line(w)  # Pricing may fetch metadata; never hold the write lock.
             self.evaluate(w,lambda o=o,cache_line=cache_line:self.dispatch(o,cache_line=cache_line))
 
-    def before_the_queue(self,w,o):
-        """A reminder of the owner's, or an alert they asked for, doesn't wait behind the agent's own work. One that comes again within
-        the hour waits its turn: it would leave the agent none."""
-        return (w is not None and goes_first(w) and not w.role and not is_keep_warm(w)
-                and not (w.kind in RECURRING_KINDS and w.next_due_at is not None and w.next_due_at-self.due_at(w,o)<3600))
+    def before_the_queue(self,w):
+        """A reminder of the owner's, or an alert they asked for, doesn't wait behind the agent's own work. One that comes more often than
+        once an hour waits its turn: it would leave the agent none."""
+        if w is None or not goes_first(w) or w.role or is_keep_warm(w): return False
+        if w.kind not in RECURRING_KINDS: return True
+        gap=w.eff_interval_s or w.base_interval_s or 0
+        if w.kind=='cron' and gap<3600:  # For a cron this is only the least it may be.
+            plan=lambda at: next_cron(w.trigger_json['cron'],now=at,timezone=self.policy.resolved_timezone(),minimum_interval_s=gap)
+            first=plan(self.clock.now()); gap=plan(first)-first
+        return gap>=3600
 
     def _shared_route(self, chat):
         return (not self.store.backend and chat is not None
@@ -1833,6 +1838,16 @@ class Poller:
                 if reason!='quiet_hours' and not reason.startswith('held_'): return True
         return False
 
+    def owner_due(self,w,s,soon):
+        """Whether a reminder of the owner's comes due by `soon`, so that a turn of the agent's own work now would make it late."""
+        from .commands import wake_quiet_until
+        if goes_first(w) and not w.role or is_keep_warm(w): return False
+        now=self.clock.now(); counted={} if self._owner_reserve is None else self._owner_reserve; key=(s.session_key,'due',soon)
+        if key not in counted:  # Every waiting wake asks: once a tick.
+            counted[key]=any(x.next_due_at is not None and now<x.next_due_at<=soon and not is_watcher(x) and self.before_the_queue(x)
+                             and wake_quiet_until(self,x,x.next_due_at,now=x.next_due_at) is None for x in self.store.owner_wakes(s.session_key))
+        return counted[key]
+
     def usually_speaks(self,w):
         """Whether a repeating reminder needs a message as well as a turn: "check this every hour, tell me only if …" mostly doesn't."""
         done=[o for o in self.store.list_occurrences(w.id) if o.state=='done'][-5:]
@@ -1988,7 +2003,7 @@ class Poller:
         if s.busy_since is not None: return 'busy',True,None
         spacing=self.policy.wake_spacing_minutes*60
         last=self.last_turn(s,goes_first(w))
-        if last is not None and now-last<spacing or silent and self.owner_first(s,now+spacing): return 'wake_spacing',True,None
+        if last is not None and now-last<spacing or silent and self.owner_first(s,now+spacing) or self.owner_due(w,s,now+spacing): return 'wake_spacing',True,None
         if span is not None:
             # A pending slot may have been queued before a settings change raised the gap.
             due=span_next_due(span,self.store.span_occurrences(span_id)[:-1])
