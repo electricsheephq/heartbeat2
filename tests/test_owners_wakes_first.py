@@ -255,3 +255,17 @@ def test_after_midnight_the_new_days_limit_counts(full, turns, yields):
     for x in e.store.list_wakes():
         if x.id != w.id: e.store.cas_wake(x.id, 'active', next_due_at=at('16T00:00'))
     assert aside(e, e.store.get_wake(w.id)) is yields
+
+
+@pytest.mark.parametrize('quiet, free, came', [('22:00-08:00', '21:55', '15T21:55'), ('', '21:55', '15T21:55')])
+def test_the_guarantee_never_passes_a_reminder_that_was_waiting_already(full, quiet, free, came):
+    """Three turns of the owner's, then a busy chat: their fourth reminder, due a minute before the agent's wake, lost its last place before the night."""
+    e = full; limits(e, quiet_hours=quiet, max_model_wakes_per_day=80, max_messages_per_day=40, max_unanswered=99); mine = [add(e, f'add every 1d at {t} Tablet') for t in ('19:30', '20:00', '20:30', '20:52')]
+    e.clock.wall = at('15T19:00'); w = one(e, 'in 113m'); day(e, '15T20:40', step=60); session(e, busy_since=e.clock.now(), busy_epoch='x')
+    while e.clock.now() < at('15T' + free): e.clock.advance(60); session(e, busy_since=e.clock.now(), busy_epoch='x'); e.tick()
+    session(e, busy_since=None, busy_epoch=None); got = day(e, '15T22:30', step=60); assert when(got, mine[-1])[0] <= '15T21:56' and got[0][1] == mine[-1].id, got
+
+
+def test_reading_the_owners_times_does_not_read_their_history(queue, monkeypatch):
+    e = queue; w = add(e, 'add every 1d at 01:15 Tablet'); asked, read = [], e.store.list_occurrences
+    monkeypatch.setattr(e.store, 'list_occurrences', lambda *a, **by: asked.append(by.get('state')) or read(*a, **by)); assert e.owners_times(e.store.get_session(KEY), at('15T02:00')) and set(asked) == {'pending'}

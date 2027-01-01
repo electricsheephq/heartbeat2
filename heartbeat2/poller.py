@@ -807,12 +807,13 @@ class Poller:
 
     def place(self,w,o=None,kept=None):
         """1 for a reminder of the owner's, an alert they asked for or a /pulse run: they don't wait behind the agent's own work (2).
-        0 for one of those behind whose turn has come."""
+        One of those behind whose turn has come gets 1 as well: it goes before the owner's that came due after it, never before one that
+        was waiting already."""
         try:
             if w is None or is_keep_warm(w): return 2
             if o is not None and o.dedupe_key.startswith(RUN_KEY_PREFIX): return 1
             if self.ahead(w) and not (is_watcher(w) and sum(x.id==w.id and at>self.clock.now()-3600 for x,at in self.recent_turns(w.session_key,kept))>2): return 1
-            return 0 if o is not None and self.turn_has_come(w,o,kept) else 2
+            return 1 if o is not None and self.turn_has_come(w,o,kept) else 2
         except Exception: return 2  # One broken row must not stop the others; evaluate() deals with it.
 
     def ahead(self,w):
@@ -1889,8 +1890,8 @@ class Poller:
         for x in mine:
             try:
                 if self.place(x)!=1: continue
-                rows=self.store.list_occurrences(x.id); held=[float(self.store.get_meta('not_before:'+o.id) or 0) for o in rows if o.state=='pending']  # Until quiet hours end, for example.
-                at=(None if rows else x.deadline_at) if is_watcher(x) else x.next_due_at  # One that has fired has no deadline any more.
+                rows=self.store.list_occurrences(x.id,state='pending'); held=[float(self.store.get_meta('not_before:'+o.id) or 0) for o in rows]  # Until quiet hours end, for example.
+                at=(None if rows or x.fires else x.deadline_at) if is_watcher(x) else x.next_due_at  # One that has fired has no deadline any more.
                 if at is not None and (x.expires_at is not None and at>=x.expires_at or x.max_fires is not None and x.fires>=x.max_fires): at=None
                 if at is not None and (quiet:=wake_quiet_until(self,x,at,now=at)) is not None: at=None if x.kind in RECURRING_KINDS else quiet
                 if at is not None and full and x.kind in RECURRING_KINDS and not holds_messages(x) and local_day(at,tz)==local_day(now,tz): at=None
