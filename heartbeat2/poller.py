@@ -1912,8 +1912,6 @@ class Poller:
                     once+=[wake_quiet_until(self,w,due,now=t) or t for due,t in times]  # Quiet hours put it off, maybe to tomorrow.
                 continue
             row=self.store.get_ledger(today,w.id) or {}; had+=row.get('model_turns',0); said+=row.get('delivered',0)
-            for o in self.store.list_occurrences(w.id):  # A turn under way is in the day's counts, but not yet in the ledger.
-                had+=o.state=='claimed'; said+=o.state in {'claimed','started'} and not o.force_silent
             left=cap if w.max_fires is None else max(0,w.max_fires-w.fires)
             n=min(left,len(self.store.list_occurrences(w.id,state='pending')))
             if n: last=max(last or now,now)
