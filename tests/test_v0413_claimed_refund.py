@@ -1,5 +1,6 @@
 """#191: a changed trigger retires an unstarted claim when it is refunded."""
 from dataclasses import replace
+import json
 
 import pytest
 
@@ -201,6 +202,7 @@ def test_marked_claim_that_starts_settles_normally(engine, settlement):
         end(e)
     else:
         as_other_process(e, w.id, old.dedupe_key)
+        e.intake.flights.clear()  # a new process has none
         e.process_start = True
         e.reconcile()
     actual = e.store.get_occurrence(w.id, old.dedupe_key)
@@ -295,8 +297,8 @@ def test_attempt_caps_supersede_marked_claim_and_preserve_deadline(engine, monke
         assert e.store.get_meta('supersede_on_refund:'+old.id) is None
         assert terminal_calls == [w.id]
         assert e.store.get_wake(w.id).error_streak == 1
-        expected_notice = '["A wake was not acknowledged after three attempts."]' if site == 'ack_timeout' else None
-        assert e.store.get_meta('notice:'+KEY) == expected_notice
+        line, = json.loads(e.store.get_meta('notice:'+KEY))
+        assert f'A run of a watcher ({w.id}) never began: ' in line
 
     watcher = e.store.get_wake(w.id)
     assert watcher.status == 'active' and watcher.deadline_at > e.clock.now()

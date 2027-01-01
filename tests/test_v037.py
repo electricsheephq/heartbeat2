@@ -11,9 +11,10 @@ from test_v0113 import owner_turn
 
 SUMMARY = 'Prepared the release notes for the owner.'
 OWNER_HEADER = ("HeartBeat 2.0: while the owner's limits held your messages, your wake turns "
-                'finished these and wanted to tell the owner. In this reply, tell them what still matters, briefly:')
+                'finished these and wanted to tell the owner. In this reply, tell them what still matters, briefly. Each line says when it was for; a reminder from then may be out of date, so name that time:')
 WAKE_HEADER = ('Held for the owner (their limits held these earlier). '
-               'If you message them this turn, include what still matters:')
+               'If you message them this turn, include what still matters. '
+               'Each line says when it was for; a reminder from then may be out of date, so name that time:')
 
 
 def desk(e):
@@ -124,7 +125,7 @@ def test_held_and_forced_silent_turns_never_receive_report_list(engine):
             o = e.store.get_occurrence(w.id, o.dedupe_key)
         e.dispatch(o)
         assert WAKE_HEADER not in e.ctx.calls[-1][0]
-        assert f'- {w.title} ({w.id}): {SUMMARY}' not in e.ctx.calls[-1][0]
+        assert f'- {w.title} ({w.id}' not in e.ctx.calls[-1][0]
         assert not e.store.get_meta('report_shown:' + o.id)
         start(e)
         end(e, 'no_change', False)

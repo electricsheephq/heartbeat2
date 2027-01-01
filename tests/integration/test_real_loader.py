@@ -139,7 +139,8 @@ def test_real_loader_worker_registration_and_same_session_silence(tmp_path, monk
 
 
 def test_a_reminder_asked_for_in_quiet_hours_through_real_hermes(tmp_path, monkeypatch, clock):
-    """The owner asks in chat at 23:00 for 23:20: the receipt and the delivery agree, and one asked for before still waits (#418)."""
+    """The owner asks in chat at 23:00 for 23:20: the receipt and the delivery agree, and a span asked for before still waits (#418).
+    One at a clock time they named doesn't (#487)."""
     home = tmp_path/'home'
     plugin = home/'plugins/heartbeat2'
     shutil.copytree(ROOT,plugin,ignore=shutil.ignore_patterns('.git','.venv','.pytest_cache','__pycache__'))
@@ -187,7 +188,10 @@ def test_a_reminder_asked_for_in_quiet_hours_through_real_hermes(tmp_path, monke
             return result
         try:
             clock.advance(9*3600)  # 21:00
-            assert 'Quiet hours hold it until' in ask('before','23:10')['receipt']
+            assert 'Quiet hours hold it until' in ask('before','in 130m')['receipt']
+            named = ask('named','tomorrow 06:00')
+            assert '06:00 is in your quiet hours; it comes anyway.' in named['receipt'], named['receipt']
+            engine.store.cas_wake(named['wake']['id'],'active',status='cancelled')
             clock.advance(2*3600)  # 23:00
             tonight = ask('tonight','in 20m')
             assert 'Quiet hours' not in tonight['receipt'], tonight['receipt']

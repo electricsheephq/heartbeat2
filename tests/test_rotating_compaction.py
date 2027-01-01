@@ -57,7 +57,7 @@ def lineage(monkeypatch):
             assert kind == 'stale-sibling' and parent in next_key
 
     monkeypatch.setitem(sys.modules, 'hermes_state', SimpleNamespace(SessionDB=SessionDB))
-    return SimpleNamespace(child=child, db=SessionDB, rows=rows, reads=reads)
+    return SimpleNamespace(child=child, db=SessionDB, rows=rows, reads=reads, next_key=next_key)
 
 
 def arm(e, **fields):
@@ -160,7 +160,7 @@ def test_branch_then_rotate(hosts, lineage, monkeypatch, enabled):
     bind(monkeypatch, e, branch)
     wid = arm(e)
     if not enabled:
-        assert pulse(e, 'off') == 'HeartBeat 2.0 off for this chat.'
+        assert pulse(e, 'off').startswith('HeartBeat 2.0 off for this chat.')
     lineage.child(branch, tip)
     bind(monkeypatch, e, tip)
 
@@ -253,7 +253,7 @@ def test_restrictions_survive_rotation(hosts, lineage, monkeypatch, setting, spl
     bind(monkeypatch, e, K0)
     wid = arm(e)
     if setting == 'off':
-        assert pulse(e, 'off') == 'HeartBeat 2.0 off for this chat.'
+        assert pulse(e, 'off').startswith('HeartBeat 2.0 off for this chat.')
     else:
         assert e.store.cas_session(K0, {'paused_until': None}, paused_until=e.clock.now() + 600)
         assert 'paused' in pulse(e, 'pause ' + wid).lower()
