@@ -4,7 +4,7 @@
 
 **Documentation only.** The plugin's code is the same as in 0.8.1; there is no need to hurry with this update.
 
-- **The README now says when a message can be taken for yours by mistake.** Under "Known limits": a bot's message that waited while the chat was busy, a few turns that Hermes starts itself, and a subagent on Hermes 0.23.x can count as yours, so a reminder set there can pass the daily limits. The README also names the cases in which a message of yours isn't recognised, and when a silent wake can show its reply on Hermes 0.21. These limits were only in the release notes until now.
+- **The README now says when a message can be taken for yours by mistake.** Under "Known limits": a bot's message that waited while the chat was busy, a few turns that Hermes starts itself, and a subagent on Hermes 0.23.x can count as yours, so a one-time reminder set there can pass the daily limits. The README also names the cases in which a message of yours isn't recognised, and when a silent wake can show its reply on Hermes 0.21. These limits were only in the release notes until now.
 
 ## 0.8.1 — 2027-01-01
 
