@@ -19,7 +19,7 @@ from threading import Lock
 import time
 import uuid
 
-from .model import (Wake, Span, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
+from .model import (Wake, Span, RUN_KEY_PREFIX, RECURRING_KINDS, TIME_KINDS, PROBE_KINDS, EVENT_KINDS, AWAITING_OWNER,
                     FINISHED_WAKE_STATUSES, GATE_INPUT_PREFIX,
                     RUN_KEY_PREFIX, agent_authored, span_id_from_key, span_next_due)
 from .grants import armed_thread, destination_changed, dm_only_refuses, grant_scope
@@ -787,27 +787,49 @@ class Poller:
             except Exception: pass
 
     def dispatch_pending(self):
-        occurrences=self.store.list_occurrences(state='pending')
+        occurrences=self.waiting()
         if self.store.backend:
             self._app_closed_until={o.id:self._app_closed_until[o.id] for o in occurrences if o.id in self._app_closed_until}
-        wakes={o.wake_id:self.store.get_wake(o.wake_id) for o in occurrences}
-        for o in sorted(occurrences,key=lambda o:not self.before_the_queue(wakes[o.wake_id])):  # Otherwise as they came due.
+        for o in occurrences:
             if not self.eligible(): break
             w=self.store.get_wake(o.wake_id)
             if w is None: continue  # A legacy session may have been stamped after listing.
             cache_line=self.cache_line(w)  # Pricing may fetch metadata; never hold the write lock.
             self.evaluate(w,lambda o=o,cache_line=cache_line:self.dispatch(o,cache_line=cache_line))
 
-    def before_the_queue(self,w):
-        """A reminder of the owner's, or an alert they asked for, doesn't wait behind the agent's own work. One that comes more often than
-        once an hour waits its turn: it would leave the agent none."""
-        if w is None or not goes_first(w) or w.role or is_keep_warm(w): return False
-        if w.kind not in RECURRING_KINDS: return True
-        gap=w.eff_interval_s or w.base_interval_s or 0
-        if w.kind=='cron' and gap<3600:  # For a cron this is only the least it may be.
-            plan=lambda at: next_cron(w.trigger_json['cron'],now=at,timezone=self.policy.resolved_timezone(),minimum_interval_s=gap)
-            first=plan(self.clock.now()); gap=plan(first)-first
-        return gap>=3600
+    def waiting(self):
+        """The waiting occurrences in the order they get a turn: the owner's, the agent's own, each as they came due."""
+        rows=self.store.list_occurrences(state='pending'); wakes={o.wake_id:self.store.get_wake(o.wake_id) for o in rows}
+        return sorted(rows,key=lambda o:self.place(wakes[o.wake_id],o))
+
+    def place(self,w,o=None):
+        """1 for a reminder of the owner's, an alert they asked for or a /pulse run: they don't wait behind the agent's own work (2).
+        0 for the agent's own when its turn has come. What comes more often than once an hour waits like the agent's."""
+        try:
+            if w is None or is_keep_warm(w): return 2
+            if o is not None and o.dedupe_key.startswith(RUN_KEY_PREFIX): return 1
+            if not goes_first(w) or w.role: return 0 if self.agents_turn(w.session_key) else 2
+            if is_watcher(w): return 2 if sum(x.id==w.id and at>self.clock.now()-3600 for x,at in self.recent_turns(w.session_key))>2 else 1
+            if w.kind not in RECURRING_KINDS: return 1
+            gap=w.eff_interval_s or w.base_interval_s or 0
+            if w.kind=='cron' and gap<3600:  # For a cron this is only the least it may be.
+                plan=lambda at: next_cron(w.trigger_json['cron'],now=at,timezone=self.policy.resolved_timezone(),minimum_interval_s=gap)
+                first=plan(self.clock.now()); gap=plan(first)-first
+            return 1 if gap>=3600 else 2
+        except Exception: return 2  # One broken row must not stop the others; evaluate() deals with it.
+
+    def recent_turns(self,key):
+        """The wake turns of this chat in the last three hours, newest first: (wake, when it began)."""
+        kept={} if self._owner_reserve is None else self._owner_reserve
+        if (key,'turns') not in kept:
+            try: kept[key,'turns']=[x for x in self.store.turns_since(key,self.clock.now()-10800) if not is_keep_warm(x[0])]
+            except Exception: kept[key,'turns']=[]  # A broken row: no guarantee this time, but no stop either.
+        return kept[key,'turns']
+
+    def agents_turn(self,key):
+        """Whether the last three turns all went to the owner's wakes: then the agent's own work has the next, or many reminders would leave it none."""
+        last=self.recent_turns(key)[:3]
+        return len(last)==3 and all(goes_first(w) and not w.role for w,_ in last)
 
     def _shared_route(self, chat):
         return (not self.store.backend and chat is not None
@@ -1838,15 +1860,21 @@ class Poller:
                 if reason!='quiet_hours' and not reason.startswith('held_'): return True
         return False
 
-    def owner_due(self,w,s,soon):
-        """Whether a reminder of the owner's comes due by `soon`, so that a turn of the agent's own work now would make it late."""
+    def owner_due(self,w,o,s,spacing):
+        """Whether a reminder of the owner's comes due within the spacing, so that a turn of the agent's own work now would make it late.
+        The agent doesn't step aside when its turn has come, or when its wake would expire meanwhile."""
         from .commands import wake_quiet_until
-        if goes_first(w) and not w.role or is_keep_warm(w): return False
-        now=self.clock.now(); counted={} if self._owner_reserve is None else self._owner_reserve; key=(s.session_key,'due',soon)
-        if key not in counted:  # Every waiting wake asks: once a tick.
-            counted[key]=any(x.next_due_at is not None and now<x.next_due_at<=soon and not is_watcher(x) and self.before_the_queue(x)
-                             and wake_quiet_until(self,x,x.next_due_at,now=x.next_due_at) is None for x in self.store.owner_wakes(s.session_key))
-        return counted[key]
+        if self.place(w,o)==1 or is_keep_warm(w) or goes_first(w) and not w.role or self.agents_turn(s.session_key): return False
+        now=self.clock.now(); soon=now+spacing
+        if w.expires_at is not None and w.expires_at<=soon+spacing: return False
+        kept={} if self._owner_reserve is None else self._owner_reserve
+        if (s.session_key,'due') not in kept:  # Every waiting wake asks: once a tick.
+            def due(x):
+                try: return (x.next_due_at is not None and now<x.next_due_at<=soon and not is_watcher(x) and self.place(x)==1
+                             and wake_quiet_until(self,x,x.next_due_at,now=x.next_due_at) is None)
+                except Exception: return False
+            kept[s.session_key,'due']=any(due(x) for x in self.store.owner_wakes(s.session_key))
+        return kept[s.session_key,'due']
 
     def usually_speaks(self,w):
         """Whether a repeating reminder needs a message as well as a turn: "check this every hour, tell me only if …" mostly doesn't."""
@@ -2003,7 +2031,7 @@ class Poller:
         if s.busy_since is not None: return 'busy',True,None
         spacing=self.policy.wake_spacing_minutes*60
         last=self.last_turn(s,goes_first(w))
-        if last is not None and now-last<spacing or silent and self.owner_first(s,now+spacing) or self.owner_due(w,s,now+spacing): return 'wake_spacing',True,None
+        if last is not None and now-last<spacing or silent and self.owner_first(s,now+spacing) or self.owner_due(w,o,s,spacing): return 'wake_spacing',True,None
         if span is not None:
             # A pending slot may have been queued before a settings change raised the gap.
             due=span_next_due(span,self.store.span_occurrences(span_id)[:-1])

@@ -608,6 +608,13 @@ class Store:
                                            f"AND {self._host_filter('wakes.session_key')}", (session_key,)).fetchall()
         return [w for w in (_record(Wake, row) for row in rows) if goes_first(w)]
 
+    def turns_since(self, session_key, since):
+        """The turns that began in this chat since then, newest first: (wake, when)."""
+        with self._lock:
+            rows = self.connection.execute("SELECT w.*, o.started_at AS began FROM occurrences o JOIN wakes w ON w.id=o.wake_id WHERE w.session_key=? AND o.started_at>? "
+                                           f"AND {self._host_filter('w.session_key')} ORDER BY o.started_at DESC", (session_key, since)).fetchall()
+        return [(_record(Wake, row), row['began']) for row in rows]
+
     def active_wake_counts(self, session_key, exclude_id=None, *, for_owner=False):
         """Count slots across the profile while keeping wake records private to their host. `for_owner`: what the owner adds
         doesn't have to fit beside the agent's one-time wakes that are due and wait for room."""

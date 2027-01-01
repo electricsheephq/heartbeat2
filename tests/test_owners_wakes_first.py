@@ -70,19 +70,54 @@ def test_the_agent_waits_when_a_reminder_is_about_to_come(queue):
 def test_it_does_not_wait_for_one_that_quiet_hours_hold(queue, quiet):
     e = queue; limits(e, quiet_hours=quiet, max_model_wakes_per_day=80, max_messages_per_day=40, max_unanswered=99, quiet_hours_urgent=True)
     w = add(e, 'add in 74m Tablet'); e.clock.wall = at('15T01:08'); s = e.store.get_session(KEY); agents = next(x for x in e.store.list_wakes() if x.id != w.id)
-    assert e.owner_due(agents, s, at('15T01:18')) is (not quiet) and not e.owner_due(w, s, at('15T01:18'))
+    assert e.owner_due(agents, None, s, 600) is (not quiet) and not e.owner_due(w, None, s, 600)
 
 
 @pytest.mark.parametrize('text, first', [('add every 1h Drink', True), ('add every 30m Drink', False), ('add every 1d at 18:00 Tablet', True), ('add in 74m Tablet', True)])
 def test_which_ones_go_first(full, text, first):
-    w = add(full, text); assert full.before_the_queue(w) is first, (w.kind, w.base_interval_s, w.eff_interval_s)
+    w = add(full, text); assert (full.place(w) == 1) is first, (w.kind, w.base_interval_s, w.eff_interval_s)
 
 
 def test_a_role_and_the_agents_own_do_not(full):
     e = full; r = add(e, 'role every 1d at 09:00 Look'); owner_turn(e); w, _ = create(e, kind='at', trigger={'kind': 'at', 'at': 'in 1h'}, requested=False); finish(e)
-    assert not e.before_the_queue(r) and not e.before_the_queue(w) and not e.before_the_queue(None)
+    assert e.place(r) == e.place(w) == e.place(None) == 2
 
 
 @pytest.mark.parametrize('cron, first', [('0 18 * * *', True), ('0 18 * * 1-5', True), ('0 * * * *', True), ('*/15 * * * *', False)])
 def test_a_cron_is_judged_by_its_real_rhythm(full, cron, first):
-    assert full.before_the_queue(replace(ask(full, cron), eff_interval_s=900, base_interval_s=900)) is first  # the stored interval is only the least
+    assert (full.place(replace(ask(full, cron), eff_interval_s=900, base_interval_s=900)) == 1) is first  # the stored interval is only the least
+
+
+@pytest.mark.parametrize('kind', ['roles', 'promises'])
+@pytest.mark.parametrize('hourly, spacing', [((0, 20, 40), 10), ((30,), 30), ((0, 30), 15), (range(0, 60, 10), 10)])
+def test_the_agent_always_gets_its_turn(full, kind, hourly, spacing):
+    """With the owner's reminders closer together than twice the spacing it had none at all."""
+    e = full; limits(e, max_model_wakes_per_day=300, max_messages_per_day=300, max_unanswered=99, wake_spacing_minutes=spacing)
+    mine = {ask(e, f'{m} * * * *').id for m in hourly}; own_work(e, kind); got = day(e, '15T12:00', step=60); agent = [t for t, i, _ in got if i not in mine]
+    gaps = [float(b[3:5]) * 60 + float(b[6:]) - float(a[3:5]) * 60 - float(a[6:]) for a, b in zip(agent, agent[1:])]; assert len(agent) >= 3 and max(gaps) <= 245, agent
+    assert len(got) - len(agent) >= len(got) / 2
+
+
+def test_a_wake_that_would_expire_does_not_step_aside(full):
+    e = full; limits(e, max_model_wakes_per_day=80, max_messages_per_day=40); owner_turn(e)
+    w, _ = create(e, kind='at', trigger={'kind': 'at', 'at': 'in 55m'}, requested=False); finish(e); e.store.cas_wake(w.id, 'active', expires_at=at('15T01:06'))
+    add(e, 'add in 62m Tablet'); assert when(day(e, '15T02:00', step=60), w) == ['15T00:56']
+
+
+@pytest.mark.parametrize('broken', ['[1,2]', 'null'])
+def test_one_broken_row_does_not_stop_the_order(queue, broken):
+    e = queue; w, bad = add(e, 'add in 74m Tablet'), add(e, 'add in 30m Broken'); e.tick(); e.store.add_occurrence(bad.id, 't:5'); e.store.add_occurrence(w.id, 't:6')
+    with e.store.atomic(): e.store.connection.execute('UPDATE wakes SET trigger_json=?,next_due_at=NULL WHERE id=?', (broken, bad.id))
+    assert [o.wake_id for o in e.waiting()][0] == w.id and e.place(e.store.get_wake(bad.id)) == 2
+
+
+def test_an_alert_that_fires_all_the_time_waits_its_turn(full):
+    e = full; w = add(e, 'add in 5h Tablet'); w = replace(w, kind='file', trigger_json={'kind': 'file', 'path': '/x'}); now = e.clock.now(); assert e.place(w) == 1
+    e.recent_turns = lambda key: [(w, now - 60 * n) for n in (10, 20, 30)]; assert e.place(w) == 2
+
+
+def test_pulse_run_and_pulse_test_know_the_order(queue):
+    e = queue; e.clock.wall = at('15T01:08'); e.tick(); owner = add(e, 'add in 1m Tablet'); role = add(e, 'role every 1d at 09:00 Look')
+    e.clock.wall = at('15T01:10'); e.store.add_occurrence(owner.id, 't:1.5'); pulse(e, f'run {role.id}')
+    first = e.waiting()[0]; assert first.wake_id == owner.id and e.waiting()[1].wake_id == role.id
+    agents = next(o for o in e.waiting() if o.wake_id not in (owner.id, role.id)); assert e.place(e.store.get_wake(agents.wake_id), agents) == 2

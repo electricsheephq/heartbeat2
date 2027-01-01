@@ -138,14 +138,14 @@ def test_a_competitor_paused_by_its_own_drop_does_not_take_the_turn(engine, comm
 
 
 def test_a_competitor_whose_drop_does_not_pause_it_still_goes_first(engine, command):
-    e = engine
+    e = engine  # All three are a /pulse run: those keep their order among themselves.
     first, o = queued(e, command, error_streak=e.policy.error_pause_after-2)
     e.store.set_meta('accepted:'+o.id, '3')
-    e.store.add_occurrence(first.id, 't:second')
+    e.store.add_occurrence(first.id, 'r:second')
     second, _ = queued(e, command)
     assert f'Would run now: no — another wake ({first.id}) takes the turn first (held; it would wait)' in command('test '+second.id)
     e.tick()
-    assert e.store.get_wake(first.id).status == 'active' and claimed(e, first) == ['t:second'] and claimed(e, second) == []
+    assert e.store.get_wake(first.id).status == 'active' and claimed(e, first) == ['r:second'] and claimed(e, second) == []
 
 
 def test_a_held_turn_of_a_paused_competitor_waits_and_does_not_go_first(engine, command):
