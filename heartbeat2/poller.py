@@ -831,11 +831,13 @@ class Poller:
         return kept[key,'turns']
 
     def turn_has_come(self,w,o):
-        """Whether one that waits behind the owner's has waited for an hour while the last three turns all went to those ahead."""
+        """Whether one that waits behind the owner's has waited for an hour while the last three turns all went to those ahead. For the
+        agent's own work these are all of the owner's, the frequent ones too."""
         now=self.clock.now()
         if now-min(self.due_at(w,o),o.created_at or now)<3600: return False  # An event's key holds no time.
         last=self.recent_turns(w.session_key)[:3]
-        return len(last)==3 and all(self.ahead(x) for x,_ in last)
+        own=not goes_first(w) or bool(w.role)
+        return len(last)==3 and all(goes_first(x) and not x.role if own else self.ahead(x) for x,_ in last)
 
     def _shared_route(self, chat):
         return (not self.store.backend and chat is not None
