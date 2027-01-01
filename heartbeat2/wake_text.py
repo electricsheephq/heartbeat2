@@ -191,7 +191,7 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
         lines.append(escape_text(held_reports))
     if occurrence.held_since is not None:
         since=datetime.fromtimestamp(occurrence.held_since,zone(timezone))
-        reason={'held_unanswered':"you hadn't replied",'held_daily_cap':'daily cap','held_paused':'wake was paused','held_asleep':'the chat was asleep'}.get(occurrence.held_reason,'held')
+        reason={'held_unanswered':"you hadn't replied",'held_daily_cap':'daily cap','held_for_reminders':"room kept for the owner's repeating reminders",'held_paused':'wake was paused','held_asleep':'the chat was asleep'}.get(occurrence.held_reason,'held')
         if occurrence.held_reason==AWAITING_OWNER:
             merged = f'; {occurrence.held_matches} matches merged' if occurrence.held_matches > 0 else ''
             lines.append(f'Held since {since:%H:%M}, waiting for a message in this chat{merged}.')
@@ -251,7 +251,8 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
     if session.platform in LOCAL_SURFACES:
         lines.append('Anything you write appears in the app window. When you are not notifying, reply with exactly [SILENT] and nothing else.')
     message_labels={'quiet_hours':'quiet hours','unanswered':"the owner hasn't replied yet",
-                    'daily_message_cap':"today's message limit"}
+                    'daily_message_cap':"today's message limit",
+                    'kept_for_reminders':"today's last messages are kept for the owner's repeating reminders"}
     if message_held in message_labels:
         lines.append(f'Messages are held right now ({message_labels[message_held]}). Your work still counts; '
                      "if the owner should hear about this, respond with notify=true, an outcome other than no_change, and a plain-sentence summary: nothing is sent now, but HeartBeat keeps the summary and hands it back on the owner's next message"

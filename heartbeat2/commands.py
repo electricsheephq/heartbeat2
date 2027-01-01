@@ -379,20 +379,20 @@ def _gate_details(engine,wake):
 
 
 def _occurrences(engine, wake):
-    reasons={'held_unanswered':'held: waiting for your reply', 'held_daily_cap':'held: waiting for daily capacity', 'held_paused':'held: wake paused',
+    reasons={'held_unanswered':'held: waiting for your reply', 'held_daily_cap':'held: waiting for daily capacity', 'held_for_reminders':"held: the day's last turns or messages are kept for your repeating reminders", 'held_paused':'held: wake paused',
         'app_closed':'held: app window is closed', 'held_asleep':'held: chat asleep until you write',
         AWAITING_OWNER:'held: '+AWAITING_OWNER_TEXT,
         'asleep':'dropped: chat asleep (no message from you for '+str(engine.policy.sleep_after_days)+'+ days)',
-        'unanswered':'dropped: unanswered mute', 'daily_model_cap':f'dropped: daily model cap ({engine.policy.max_model_wakes_per_day})',
+        'unanswered':'dropped: unanswered mute', 'daily_model_cap':f'dropped: daily model cap ({engine.policy.max_model_wakes_per_day})', 'kept_for_reminders':"left out: the day's last turns or messages are kept for your repeating reminders",
         'daily_message_cap':f'dropped: daily message cap ({engine.policy.max_messages_per_day})', 'expired_held':'expired while held'}
     def held_clause(o):
         held = o.held_reason
         if not held or held == o.error: return ''
-        if held in {'held_unanswered','held_daily_cap','held_paused','held_asleep',AWAITING_OWNER}:
+        if held in {'held_unanswered','held_daily_cap','held_for_reminders','held_paused','held_asleep',AWAITING_OWNER}:
             return ' · was '+reasons[held]
         if held.startswith(('message_held:', 'reported:', 'attempted:')):
             code = held.split(':', 1)[1]
-            label = {'quiet_hours':'quiet hours', 'daily_message_cap':'daily message cap',
+            label = {'quiet_hours':'quiet hours', 'kept_for_reminders':"the day's last messages are kept for your repeating reminders", 'daily_message_cap':'daily message cap',
                      'unanswered':'unanswered mute'}.get(code, code.replace('_', ' '))
             return ' · message held: '+label
         return ' · was held: '+held.replace('_', ' ')
@@ -598,14 +598,14 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                                          message_held=message_held,cache_line=wake_cache,held_reports='')
             raise _DryRun
     except _DryRun: pass
-    reasons={'quiet_hours':'quiet hours','busy':'chat is busy','daily_model_cap':'daily model cap',
+    reasons={'quiet_hours':'quiet hours','kept_for_reminders':"the day's last turns or messages are kept for your repeating reminders",'busy':'chat is busy','daily_model_cap':'daily model cap',
         'daily_message_cap':'daily message cap','role_budget':'daily role budget','daily_cost_cap':'daily cost cap',
         'session_off':'this chat is off','session_paused':'this chat is paused','injection_disabled':'gateway injection is disabled',
         'wake_inactive':'wake is not active','held_paused':'wake is paused','wake_spacing':'wake spacing',
         'in_flight':'another wake is running','provider_unavailable':'provider unavailable','dm_only':'DMs only',
         'plugin_off':'HeartBeat 2.0 is off in settings','paused_all':'HeartBeat 2.0 is paused',
         'not_before':'waiting to retry a failed delivery' if retry else 'waiting out an earlier hold',
-        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_asleep':'chat asleep until you write',
+        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_for_reminders':"the day's last turns or messages are kept for your repeating reminders", 'held_asleep':'chat asleep until you write',
         AWAITING_OWNER:AWAITING_OWNER_TEXT,
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
