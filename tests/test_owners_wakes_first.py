@@ -142,3 +142,27 @@ def test_hourly_and_frequent_ones_together_leave_the_agent_its_turn(full, kind, 
     e = full; limits(e, max_model_wakes_per_day=300, max_messages_per_day=300, max_unanswered=99, wake_spacing_minutes=spacing)
     mine = {ask(e, f'{m} * * * *').id for m in hourly}; often = add(e, f'add every {every} Drink'); own_work(e, kind); got = day(e, '15T10:00')
     assert sum(i not in mine | {often.id} for _, i, _ in got) >= 5 and len(when(got, often)) >= 5, got
+
+
+def test_pulse_test_names_the_owners_as_the_one_ahead(queue):
+    e = queue; e.clock.wall = at('15T01:05'); e.policy = replace(e.policy, wake_spacing_minutes=0); owner = add(e, 'add in 9h Tablet'); agents = next(x for x in e.store.list_wakes() if x.id != owner.id)
+    e.store.add_occurrence(agents.id, 't:1'); e.store.add_occurrence(owner.id, 't:2'); rows = e.store.list_occurrences()
+    assert f'another wake ({owner.id}) takes the turn first' in pulse(e, f'test {agents.id}') and 'Would run now: yes' in pulse(e, f'test {owner.id}') and e.store.list_occurrences() == rows
+
+
+def test_a_span_that_is_about_to_end_does_not_step_aside(queue):
+    from types import SimpleNamespace as NS
+    e = queue; add(e, 'add in 74m Tablet'); e.clock.wall = at('15T01:08'); s = e.store.get_session(KEY); w = next(x for x in e.store.list_wakes() if x.creator == 'agent')
+    assert e.owner_due(w, None, s, 600) and not e.owner_due(w, None, s, 600, NS(ends_at=at('15T01:12'))) and e.owner_due(w, None, s, 600, NS(ends_at=at('15T03:00')))
+
+
+@pytest.mark.parametrize('text, waits', [('add every 1d at 01:15 Tablet', False), ('add in 74m Tablet', True)])
+def test_nobody_waits_for_a_reminder_that_the_message_limit_stops(queue, text, waits):
+    e = queue; w = add(e, text); e.clock.wall = at('15T01:08'); s = e.store.get_session(KEY); agents = next(x for x in e.store.list_wakes() if x.creator == 'agent')
+    assert e.owner_due(agents, None, s, 600); e.ledger(w, delivered=40); assert e.owner_due(agents, None, s, 600) is waits
+
+
+def test_a_follow_up_that_cannot_speak_has_its_turn_too(full):
+    """Muted, the agent's follow-ups let the owner's reminders go first. With three of those an hour they waited for hours."""
+    e = full; limits(e, max_model_wakes_per_day=80, max_messages_per_day=6, max_unanswered=99); mine = {ask(e, f'{m} * * * *').id for m in (0, 20, 40)}
+    own_work(e, 'promises'); got = day(e, '15T10:00'); assert sum(i not in mine and not sent for _, i, sent in got) >= 4, got

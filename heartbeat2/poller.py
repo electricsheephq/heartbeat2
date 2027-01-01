@@ -1868,17 +1868,19 @@ class Poller:
                 if reason!='quiet_hours' and not reason.startswith('held_'): return True
         return False
 
-    def owner_due(self,w,o,s,spacing):
+    def owner_due(self,w,o,s,spacing,span=None):
         """Whether a reminder of the owner's comes due within the spacing, so that a turn of the agent's own work now would make it late.
         It doesn't step aside when its turn has come, or when it would expire meanwhile."""
         from .commands import wake_quiet_until
         if self.place(w,o)!=2 or is_keep_warm(w) or goes_first(w) and not w.role: return False
         now=self.clock.now(); soon=now+spacing
-        if w.expires_at is not None and w.expires_at<=soon+spacing: return False
+        if min(w.expires_at or math.inf,span.ends_at if span else math.inf)<=soon+spacing: return False
         kept={} if self._owner_reserve is None else self._owner_reserve
         if (s.session_key,'due') not in kept:  # Every waiting wake asks: once a tick.
+            full=self.daily(s.session_key)['delivered']>=self.policy.max_messages_per_day  # Then one set with /pulse add doesn't run.
             def due(x):
                 try: return (x.next_due_at is not None and now<x.next_due_at<=soon and not is_watcher(x) and self.place(x)==1
+                             and not (full and x.kind in RECURRING_KINDS and not holds_messages(x))
                              and wake_quiet_until(self,x,x.next_due_at,now=x.next_due_at) is None)
                 except Exception: return False
             kept[s.session_key,'due']=any(due(x) for x in self.store.owner_wakes(s.session_key))
@@ -2039,7 +2041,7 @@ class Poller:
         if s.busy_since is not None: return 'busy',True,None
         spacing=self.policy.wake_spacing_minutes*60
         last=self.last_turn(s,goes_first(w))
-        if last is not None and now-last<spacing or silent and self.owner_first(s,now+spacing) or self.owner_due(w,o,s,spacing): return 'wake_spacing',True,None
+        if last is not None and now-last<spacing or silent and self.place(w,o)!=0 and self.owner_first(s,now+spacing) or self.owner_due(w,o,s,spacing,span): return 'wake_spacing',True,None
         if span is not None:
             # A pending slot may have been queued before a settings change raised the gap.
             due=span_next_due(span,self.store.span_occurrences(span_id)[:-1])

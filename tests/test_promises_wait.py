@@ -354,14 +354,14 @@ def test_an_owners_wake_that_is_itself_held_does_not_hold_promises(engine):
     e.tick(); assert row(e, w).error == 'held_daily_cap' and turn(e) == '[SILENT]' and status(e, p) == 'done'
 
 
-def test_an_owner_who_wants_something_every_5_minutes_holds_promises_visibly(engine):
+def test_an_owner_who_wants_something_every_5_minutes_holds_a_promise_for_an_hour(engine):
+    """Before 0.8.2 it waited until it expired."""
     e = engine; mute(e); limit(e, max_model_wakes_per_day=1000)
     p = arm(e, expires_at=e.clock.now() + DAY); w = owners(e, 'every', every=300, expires_at=e.clock.now() + 2 * DAY)
     limit(e, min_interval_minutes=5)
-    busy = lambda e, wid: respond(e, outcome='progress', notify=False)
-    turns = play(e, 23, 300, busy)
-    assert {wid for _, wid in turns} == {w.id} and (status(e, p), row(e, p).state, row(e, p).error) == ('active', 'pending', 'wake_spacing')
-    play(e, 2, 300, busy); assert status(e, p) == 'expired' and owner_writes(e).count(p.id) == 1
+    busy = lambda e, wid: respond(e, outcome='done' if wid == p.id else 'progress', notify=wid == p.id, summary='It is done.')
+    first = play(e, .9, 300, busy); assert {wid for _, wid in first} == {w.id} and (status(e, p), row(e, p).state, row(e, p).error) == ('active', 'pending', 'wake_spacing')
+    later = play(e, .5, 300, busy); assert [wid for _, wid in later].count(p.id) == 1 and status(e, p) == 'done' and 'It is done.' in owner_writes(e)
 
 
 def test_the_check_of_a_waiting_one_never_reads_the_history_of_the_chat(engine, monkeypatch):
