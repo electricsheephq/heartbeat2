@@ -100,7 +100,8 @@ def test_one_broken_row_does_not_stop_the_order(queue, broken):
 
 def test_an_alert_that_fires_all_the_time_waits_its_turn(full):
     e = full; w = add(e, 'add in 5h Tablet'); w = replace(w, kind='file', trigger_json={'kind': 'file', 'path': '/x'}); now = e.clock.now(); assert e.place(w) == 1
-    e.recent_turns = lambda key: [(w, now - 60 * n) for n in (10, 20, 30)]; assert e.place(w) == 2
+    for alerts, place in ((2, 1), (3, 2)):
+        e.recent_turns = lambda key, kept=None: [(w, now - 600 * n) for n in range(1, alerts + 1)]; assert e.place(w) == place
 
 
 def test_pulse_run_and_pulse_test_know_the_order(queue):
@@ -246,3 +247,11 @@ def test_nobody_waits_for_a_reminder_that_has_ended(queue):
     e = queue; w = add(e, 'add every 1d at 01:15 Tablet'); s, until = e.store.get_session(KEY), at('15T02:00'); assert e.owners_times(s, until) == [at('15T01:15')]
     e.store.cas_wake(w.id, 'active', expires_at=at('15T01:10')); assert e.owners_times(s, until) == []
     e.store.cas_wake(w.id, 'active', expires_at=None, max_fires=1, fires=1); assert e.owners_times(s, until) == []
+
+
+@pytest.mark.parametrize('turns, yields', [(1, False), (2, True)])
+def test_after_midnight_the_new_days_limit_counts(full, turns, yields):
+    e = full; limits(e, max_model_wakes_per_day=turns); add(e, 'add every 1d at 00:00 Tablet'); w = one(e, 'in 2h'); e.clock.wall = at('15T23:55')
+    for x in e.store.list_wakes():
+        if x.id != w.id: e.store.cas_wake(x.id, 'active', next_due_at=at('16T00:00'))
+    assert aside(e, e.store.get_wake(w.id)) is yields

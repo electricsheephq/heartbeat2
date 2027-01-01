@@ -1904,14 +1904,14 @@ class Poller:
         from .commands import wake_quiet_until
         if self.place(w,o)!=2 or is_keep_warm(w) or goes_first(w) and not w.role: return False
         now,spacing=self.clock.now(),self.policy.wake_spacing_minutes*60
-        free,near,ahead,times=now,self.near(),0,self.owners_times(s,now+3600+spacing)
+        free,near,ahead,times,starts=now,self.near(),0,self.owners_times(s,now+3600+spacing),[]
         def after(free,ahead):
             """The next place that no reminder of the owner's needs, and how many of theirs come before it."""
             for at in times[ahead:]:
                 if at>=free+near: break
-                free=max(at,free if ahead else at)+spacing; ahead+=1
+                starts.append(max(at,free if ahead else at)); free=starts[-1]+spacing; ahead+=1
             return free,ahead
-        free,ahead=after(free,ahead)
+        free,ahead=after(free,ahead); tz=self.policy.resolved_timezone(); day=local_day(free,tz); theirs=sum(local_day(at,tz)==day for at in starts)
         if not ahead or free>now+3600: return False
         kept={} if self._owner_reserve is None else self._owner_reserve
         others=kept.setdefault((s.session_key,'aside'),set()); last=free; seen=ahead  # Those that already let the owner's go first need places too.
@@ -1920,9 +1920,8 @@ class Poller:
         if last>=min(lasts,math.inf if w.expires_at is None else w.expires_at,math.inf if span is None else span.ends_at): return False
         # In quiet hours already, its work goes on silently all the same.
         if message_held!='quiet_hours' and wake_quiet_until(self,w,self.due_at(w,o) if o is not None else free,now=free) is not None: return False
-        tz=self.policy.resolved_timezone()
-        if local_day(free,tz)==local_day(now,tz) and (totals['model_turns']+ahead>=self.policy.max_model_wakes_per_day
-                                                      or not message_held and totals['delivered']+ahead>=self.policy.max_messages_per_day): return False
+        turns,said=(totals['model_turns'],totals['delivered']) if day==local_day(now,tz) else (0,0)  # After midnight the limits begin anew.
+        if turns+theirs>=self.policy.max_model_wakes_per_day or not message_held and said+theirs>=self.policy.max_messages_per_day: return False
         others.add(w.id); return True
 
     def usually_speaks(self,w):
