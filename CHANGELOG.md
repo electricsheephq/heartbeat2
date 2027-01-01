@@ -29,6 +29,7 @@
   - After a move, a cron wake due within about a day of a clock change in the new zone comes at its old time first and can come again at the new one that day; `every … at` wakes don't.
   - After a long flight west, almost two days can lie between two daily reminders: each calendar day gets one. With several times a day, one can repeat or be left out on the travel day, and after a very long flight east a daily one can come twice on the day you land.
   - The limits listed for 0.8.0 still apply, except those about changed quiet hours (#415) and a repeating reminder asked for in chat at a time in quiet hours (#475).
+- CI now also loads the plugin and runs the gateway E2E suite against Hermes v1.1.1 and v1.1.2, and gives the unit suite 30 minutes instead of 20. (PR #518)
 
 ## 0.8.1 — 2027-01-01
 
