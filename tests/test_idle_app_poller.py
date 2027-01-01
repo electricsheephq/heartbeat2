@@ -94,7 +94,7 @@ def test_the_gateway_keeps_cleaning_up_the_profile(app, hosts):
 def test_it_idles_too_when_heartbeat_is_off_from_the_start(hosts):
     _, backend = hosts
     backend.paused = lambda: True
-    assert writes(backend, rounds=12) == 2  # taking the lock, and one sign of life
+    assert writes(backend, rounds=12) == 3  # the zone it goes by (once), taking the lock, and one sign of life
 
 
 def test_the_time_before_the_first_app_chat_never_counts_as_its_downtime(app, monkeypatch):

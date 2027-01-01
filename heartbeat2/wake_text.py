@@ -175,6 +175,12 @@ def render_wake(wake: Wake, occurrence: Occurrence, session: Session, *, clock: 
             say_late = True
             lines.append(f"This reminder was due {due_local:%a %d %b %H:%M} and is {_age(late_by_s)} late: "
                          + ("say that it is late." if worked else "deliver it now and say it is late."))
+    elif (held_by in HOLD_LABELS and late_by_s is not None and late_by_s > LATE_NOTE_S and first_due is None and not put_off
+          and (wake.kind in {'at', 'cron'} or wake.trigger_json.get('at')) and (owner_class(wake) or only_owner_ends(wake))):
+        # A hold is no outage, but "leave for the airport" must not be passed on at 8:00 as if 8:00 were its time (#488).
+        # After a put-off its due time is the agent's, and `every 2h` has none that the owner named.
+        lines.append(f"This reminder was due {datetime.fromtimestamp(now - late_by_s, zone(timezone)):%a %d %b %H:%M} and is {_age(late_by_s)} late: "
+                     "name the time it was for, and don't pass it on as if it were on time.")
     if wake.scratch:
         lines.append(f"Scratch: {escape_text(wake.scratch)}")
     if desk and (wake.role or wake.trigger_json.get('own_time')):

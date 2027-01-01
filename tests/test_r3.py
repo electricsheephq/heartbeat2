@@ -324,7 +324,8 @@ def test_R3_R9_file_skill():
         if trigger.get('kind')=='file':assert Path(trigger['path']).is_absolute()
 
 
-def test_R3_R10_recording_context_registers_everything(fake_ctx):
+def test_R3_R10_recording_context_registers_everything(fake_ctx, monkeypatch):
+    monkeypatch.setattr(registration,'job_cards',lambda: False)
     registration.register(fake_ctx)
     assert set(fake_ctx.tools)=={'pulse'}
     assert set(fake_ctx.hooks)==set(registration.HOOKS)-{'pre_tool_call'}  # only for a Hermes with job cards

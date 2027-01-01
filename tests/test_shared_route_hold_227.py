@@ -14,7 +14,7 @@ from test_engine import KEY, arm, end, engine, pending, start
 TOPIC = 'agent:telegram:group:unit:topic:7'
 OTHER_TOPIC = 'agent:telegram:group:unit:topic:8'
 HOLD = 'held_awaiting_owner'
-DEAD_NOTICE = 'A wake was not acknowledged after three attempts.'
+DEAD_NOTICE = 'never began: Hermes did not confirm its turn after three attempts'
 WAIT_NOTICE = 'A wake is waiting for your next message in this chat; it runs right after.'
 
 
@@ -68,7 +68,7 @@ def inject_three(e, w, *, human_after_first=False, first_attempt=1):
 
 
 def notices(e, key):
-    return json.loads(e.store.get_meta('notice:' + key) or '[]')
+    return [DEAD_NOTICE if DEAD_NOTICE in line else line for line in json.loads(e.store.get_meta('notice:' + key) or '[]')]
 
 
 @pytest.mark.parametrize('site', ['acks', 'claim_barrier'])

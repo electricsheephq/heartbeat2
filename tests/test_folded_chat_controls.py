@@ -1,4 +1,5 @@
 """The owner can inspect and control a chat after its settings are folded."""
+from dataclasses import replace
 import json
 
 import pytest
@@ -89,3 +90,59 @@ def test_own_time_rearms_the_younger_fold_survivor(hosts, lineage, monkeypatch):
     active, = store.list_wakes(K0, status='active')
     assert active.id == younger.id
     assert store.get_wake(root.id).status_reason == 'folded_own_time'
+
+
+@pytest.mark.parametrize('before, after', [('both', 'on'), ('both', 'off'), ('younger', 'on'), ('younger', 'off'), ('younger paused', 'on')])
+def test_a_chat_that_is_its_own_again_gets_its_own_schedule(hosts, lineage, monkeypatch, before, after):
+    """Its old wake stayed with the chat it was folded into. A second one under the same id failed on every tick (#429)."""
+    engine, _ = hosts
+    engine.ctx._manager.has_tui_message_injector = True
+    monkeypatch.setattr(policy, 'local_injection_supported', lambda: True)
+    store = engine.store
+    def enter(key, own_time='on'):
+        bind(monkeypatch, engine, key, platform='desktop')
+        assert engine.tool.identity().session_key == key
+        assert store.cas_session(key, {'episode_id': store.get_session(key).episode_id}, episode_id=key, last_human_at=engine.clock.now())
+        if own_time: assert f'{own_time} in this chat' in pulse(engine, 'owntime ' + own_time)
+    enter(K0, 'on' if before == 'both' else None); enter(K1); engine.own_time()
+    child, = store.list_wakes(K1)
+    if 'paused' in before: governor.pause(engine, child, 'fixture_rule')
+    lineage.child(K0, K1); engine.reconcile(); engine.own_time()
+    assert store.get_wake(child.id).session_key == K0
+    enter(K0, after); engine.own_time()
+    kept = [(w.id, w.status, w.version) for w in store.list_wakes(K0)]
+
+    lineage.next_key.pop(K0); lineage.rows[K1] = {'parent_session_id': None}  # Hermes lost the link between the two.
+    engine._chat_keys.clear(); engine._missing_chat_keys.clear()
+    enter(K1)
+    for _ in range(3): engine.own_time()
+    assert [(w.id, w.status, w.version) for w in store.list_wakes(K0)] == kept  # nothing is written there, tick after tick
+    own, = store.list_wakes(K1)
+    assert (own.status, own.version) == ('active', 0) and own.id != child.id and own.next_due_at > engine.clock.now()
+    assert 'off in this chat' in pulse(engine, 'owntime off'); engine.own_time()
+    assert not store.list_wakes(K1, status='active')
+    assert 'on in this chat' in pulse(engine, 'owntime on'); engine.own_time()
+    assert [w.id for w in store.list_wakes(K1, status='active')] == [own.id]
+
+    hours = engine.policy.own_time_hours  # The setting off and on again brings back each chat's own schedule, not the one left behind.
+    active = [w.id for w in store.list_wakes(K0, status='active')] or ([child.id] if 'paused' in before else [])
+    for value in (0, hours): engine.policy = replace(engine.policy, own_time_hours=value); engine.own_time(); engine.own_time()
+    assert [w.id for w in store.list_wakes(K0, status='active')] == active and [w.id for w in store.list_wakes(K1, status='active')] == [own.id]
+
+    lineage.child(K0, K1); engine._chat_keys.clear(); engine._missing_chat_keys.clear()
+    engine.process_start = True; engine.reconcile()  # The link is back, and a restart folds them: one schedule again.
+    for _ in range(3): engine.own_time()
+    assert not store.list_wakes(K1) and sum(w.status in {'active', 'paused'} for w in store.list_wakes(K0)) == (after == 'on')
+
+
+def test_a_messaging_chat_whose_id_is_taken_gets_one_schedule_not_one_a_tick(engine):
+    engine.policy = replace(engine.policy, own_time_hours=4)
+    session = engine.store.get_session(KEY)
+    assert engine.store.cas_session(KEY, {'episode_id': session.episode_id}, episode_id='e', last_human_at=engine.clock.now())
+    engine.own_time(); first, = engine.store.list_wakes(KEY)
+    engine.store.connection.execute("UPDATE wakes SET session_key='agent:telegram:dm:other' WHERE id=?", (first.id,))
+    for _ in range(4): engine.own_time()
+    own, = engine.store.list_wakes(KEY); assert own.id != first.id and own.version == 0
+    assert engine.store.cas_wake(own.id, 'active', status='cancelled', status_reason='command')  # Stopped by the owner, it stays stopped.
+    for _ in range(4): engine.own_time()
+    assert [(w.id, w.status) for w in engine.store.list_wakes(KEY)] == [(own.id, 'cancelled')]
