@@ -782,13 +782,15 @@ class Store:
                     totals['delivered'] += posts['count']
         return totals
 
-    def promise_turns_today(self, key, timezone):
-        """The turns that the agent's own one-time wakes had in this chat today."""
-        from .policy import is_promise
+    def agents_part_today(self, key, timezone, *, promises=None):
+        """The turns and messages that the agent's own work had in this chat today: all but the owner's wakes and those they asked for.
+        `promises`: only its one-time wakes, or with False only the rest."""
+        from .policy import goes_first, is_keep_warm, is_promise
         with self._lock:
-            rows = self.connection.execute(f"SELECT w.*, l.model_turns AS turns FROM ledger l JOIN wakes w ON w.id=l.wake_id WHERE l.day=? AND w.session_key=? "
+            rows = self.connection.execute(f"SELECT w.*, l.model_turns AS turns, l.delivered AS said FROM ledger l JOIN wakes w ON w.id=l.wake_id WHERE l.day=? AND w.session_key=? "
                                            f"AND {self._host_filter('w.session_key')}", (local_day(self.clock.now(), timezone), key)).fetchall()
-        return sum(row['turns'] for row in rows if is_promise(_record(Wake, row)))
+        rows = [row for row in rows if not (goes_first(w := _record(Wake, row)) or is_keep_warm(w)) and promises in (None, is_promise(w))]
+        return sum(row['turns'] for row in rows), sum(row['said'] for row in rows)
 
     def silent_promise_turns_today(self, key, timezone):
         """Those of them that ran silently, because the owner couldn't be told at that moment."""

@@ -59,7 +59,7 @@ ACK_QUEUED_MAX_S = 3600  # other turns in the chat can stretch that wait to this
 KEEP_WARM_NOTICE_AFTER = 7200  # keep-warm unable to ping this long is worth one line to the owner (#234)
 BACKEND_RESEND_MIN_AGE_S = 30
 BACKEND_RESEND_SAMPLE_GAP_S = 5  # One default Runtime tick, measured on the monotonic clock.
-FINAL_SKIP_REASONS = frozenset({'unanswered','asleep','daily_model_cap','daily_cost_cap','daily_message_cap','dm_only','destination_changed',
+FINAL_SKIP_REASONS = frozenset({'unanswered','asleep','kept_for_reminders','daily_model_cap','daily_cost_cap','daily_message_cap','dm_only','destination_changed',
     'non_gateway','session_off','source_disabled','cancel_on_reply','expired','max_fires','nothing_to_report'})
 # Every claim records its poller's epoch; an epoch outside this set was minted
 # by another (for a startup replay: the crashed) process.
@@ -1863,8 +1863,9 @@ class Poller:
             return 'quiet_hours'
         if self.policy.unanswered_gate(w,s.unanswered_count):
             return 'unanswered'
-        if self.daily(s.session_key)['delivered']>=self.policy.max_messages_per_day:
-            return 'daily_message_cap'
+        totals=self.daily(s.session_key)
+        if totals['delivered']>=self.policy.max_messages_per_day: return 'daily_message_cap'
+        if self.kept_for_owner(w,s,totals,messages=True): return 'kept_for_reminders'
         return ''
 
     def spend_hold(self,w):
@@ -1887,24 +1888,58 @@ class Poller:
                 if reason!='quiet_hours' and not reason.startswith('held_'): return True
         return False
 
-    def owner_turns(self,s):
-        """The turns that the owner's recurring reminders in this chat can still need today, up to the day's limit, and those with the ones they had."""
-        n,had,tz,cap=0,0,self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
+    def usually_speaks(self,w):
+        """Whether a repeating reminder needs a message as well as a turn: "check this every hour, tell me only if …" mostly doesn't."""
+        done=[o for o in self.store.list_occurrences(w.id) if o.state=='done'][-5:]
+        return not done or any(o.delivered or o.notify for o in done)
+
+    def owner_need(self,s):
+        """What the owner's recurring reminders in this chat can still need today, up to the day's limit, and that with what they had:
+        (turns, turns and those they had, messages, messages and those they had). The owner's one-time reminders that come before the
+        last of them count too: they may pass the limit, so without room of their own they would take the place kept for it.
+        But they don't add to what opens the agent's share: they would give it more, not less."""
+        tz,cap=self.policy.resolved_timezone(),self.policy.max_model_wakes_per_day
         today=local_day(self.clock.now(),tz)
         key,counted=(s.session_key,today),self._owner_reserve
         if counted is None: counted={}  # not in a tick
         if key in counted: return counted[key]
         from .commands import wake_quiet_until
+        turns=had=messages=said=0; now=self.clock.now(); last,once=None,[]
         for w in self.store.owner_wakes(s.session_key):
-            if w.kind not in RECURRING_KINDS: continue
-            had+=(self.store.get_ledger(today,w.id) or {}).get('model_turns',0)
-            n+=len(self.store.list_occurrences(w.id,state='pending'))
+            if w.kind not in RECURRING_KINDS:
+                if one_shot(w) and not is_watcher(w):
+                    once+=[now]*len(self.store.list_occurrences(w.id,state='pending')) or [w.next_due_at]*(w.next_due_at is not None)
+                continue
+            row=self.store.get_ledger(today,w.id) or {}; had+=row.get('model_turns',0); said+=row.get('delivered',0)
+            left=cap if w.max_fires is None else max(0,w.max_fires-w.fires)
+            n=min(left,len(self.store.list_occurrences(w.id,state='pending')))
+            if n: last=max(last or now,now)
             at,step=w.next_due_at,w.eff_interval_s or w.base_interval_s or 60
-            while at is not None and n<cap and local_day(at,tz)<=today:
-                n+=wake_quiet_until(self,w,at,now=at) is None  # Quiet hours skip that time.
-                at=next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else at+step
-        counted[key]=n,n+had
+            anchor=w.trigger_json.get('at') if w.kind=='every' else None
+            while at is not None and n<cap and n<left and local_day(at,tz)<=today and (w.expires_at is None or at<w.expires_at):
+                if wake_quiet_until(self,w,at,now=at) is None: n+=1; last=max(last or at,at)  # Quiet hours skip that time.
+                at=(next_cron(w.trigger_json['cron'],now=at,timezone=tz,minimum_interval_s=step) if w.kind=='cron' else
+                    next_every(at,step,anchor=anchor,timezone=tz,since=at) if anchor else at+step)
+            turns+=n
+            messages+=n if self.usually_speaks(w) else min(n,1)  # At the message limit it wouldn't even run.
+        before=sum(at<=last for at in once) if last is not None else 0
+        counted[key]=turns+before,turns+had,messages+before,messages+said
         return counted[key]
+
+    def kept_for_owner(self,w,s,totals,*,messages=False,silent=False):
+        """Whether the turns, or the messages, that are left today are kept for the owner's recurring reminders in this chat. All of the
+        agent's own work leaves them what they can still need, except a share of its own if they need nearly all: a third of the
+        messages, a quarter of the turns, and for its follow-ups a quarter of the turns more (from four a day on), unless they can't speak. The limit itself stays as it is."""
+        if goes_first(w) or is_keep_warm(w): return False
+        cap,used=(self.policy.max_messages_per_day,totals['delivered']) if messages else (self.policy.max_model_wakes_per_day,totals['model_turns'])
+        need,whole=self.owner_need(s)[2:] if messages else self.owner_need(s)[:2]
+        if not need or used+need<cap: return False
+        if w.trigger_json.get('report_back'):  # It may pass on what a watcher the owner asked for has found (#108).
+            from .desk import agreed_reports
+            if agreed_reports(self.store,s.session_key): return False
+        # Its follow-ups and the rest of its work have a share of the turns each; the messages, and very few turns, they share.
+        share=max(1,cap//(3 if messages else 4))
+        return silent or cap==1 or whole<=cap-share or self.store.agents_part_today(s.session_key,self.policy.resolved_timezone(),promises=None if messages or cap<4 else is_promise(w))[messages]>=share
 
     def last_turn(self,s,owner):
         """When the wake turn began that the next one keeps its distance from. The owner's own wakes don't wait behind a promise
@@ -1923,7 +1958,7 @@ class Poller:
             return 'span_ended',False,None
         # Quiet hours are looked up anew below: their end may have moved with the zone or a setting since it was stored.
         if o.state=='pending' and (o.error=='quiet_hours' or o.held_since is not None and o.error.startswith('held_')):
-            self.store.set_meta('not_before:'+o.id,'')
+            if self.store.get_meta('not_before:'+o.id): self.store.set_meta('not_before:'+o.id,'')
         if w.kind=='owner_silent' and o.dedupe_key.startswith('s:') and (s is None or o.dedupe_key!='s:'+(s.episode_id or '')):
             return 'episode_ended',False,None
         if w.trigger_json.get('own_time'):
@@ -1995,12 +2030,12 @@ class Poller:
                 return 'held_daily_cap',True,None
             return cap,False,None
         silent=message_held and is_promise(w)
-        # A promise leaves the owner's reminders the turns they still need today, except a quarter of the day's for those that can speak if these reminders need more than the rest.
-        # One that can't speak has no such share, and leaves half of the day's too.
-        if (silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2)
-                or is_promise(w) and totals['model_turns']+self.owner_turns(s)[0]>=self.policy.max_model_wakes_per_day
-                and (silent or self.policy.max_model_wakes_per_day==1 or self.owner_turns(s)[1]<=self.policy.max_model_wakes_per_day-max(1,self.policy.max_model_wakes_per_day//4) or self.store.promise_turns_today(s.session_key,self.policy.resolved_timezone())>=max(1,self.policy.max_model_wakes_per_day//4))):
-            return 'held_daily_cap',True,None
+        # A promise that can't speak leaves half of the day's turns to everything else.
+        if silent and totals['model_turns']>=max(1,self.policy.max_model_wakes_per_day//2): return 'held_daily_cap',True,None
+        # A report-back or check-in speaks, or it doesn't run.
+        if self.kept_for_owner(w,s,totals,silent=silent) or not message_held and self.kept_for_owner(w,s,totals,messages=True):
+            if is_watcher(w) or is_promise(w) or w.kind=='owner_silent' or w.trigger_json.get('report_back'): return 'held_for_reminders',True,None
+            return 'kept_for_reminders',False,None
         flood=json.loads(self.store.get_meta('injections') or '[]')
         if sum(now-t<60 for t in flood)>=5: return 'global_flood',True,None
         if now<float(self.store.get_meta('not_before:'+o.id) or 0):
@@ -2055,10 +2090,11 @@ class Poller:
                     # (dispatch only clears a message_held: silence) and the owner's result would end as [SILENT].
                     # Dispatch checks the message holds again before the turn.
                     held['force_silent']=False
-                s.update_occurrence(w.id,o.dedupe_key,'pending',error=reason,**held)
+                if o.error!=reason or any(getattr(o,k)!=v for k,v in held.items()):  # It can wait for days: written once, not every tick.
+                    s.update_occurrence(w.id,o.dedupe_key,'pending',error=reason,**held)
                 if reason=='provider_unavailable':
                     if first: self.ledger(w,provider_deferrals=1)
-                elif until: s.set_meta('not_before:'+o.id,str(until))
+                elif until and s.get_meta('not_before:'+o.id)!=str(until): s.set_meta('not_before:'+o.id,str(until))
             else:
                 if reason=='expired': self.promise_expired(w,self.clock.now())
                 s.cas_occurrence(w.id,o.dedupe_key,'pending','skipped',error='expired_held' if o.held_since is not None and reason in {'expired','max_fires'} else reason)
@@ -2102,6 +2138,7 @@ class Poller:
                 s.cas_occurrence(w.id,o.dedupe_key,'pending','superseded',error='span_ended')
                 return
             if not s.claim(w.id,o.dedupe_key,epoch=self.epoch,pid=os.getpid()): return
+            if self._owner_reserve: self._owner_reserve.clear()  # What was counted in this tick no longer holds.
             if self._owner_hold_since(o,session) is not None:
                 s.set_meta('accepted:'+o.id,'0')
                 s.set_meta(FIRST_ACCEPTED_PREFIX+o.id,'')

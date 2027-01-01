@@ -12,7 +12,7 @@ from . import cache
 from .grants import (GROUP_ALONE, UNGRANTED, FALLBACK_ACTIONS, PRIVATE_ACTIONS, PRIVATE_BEST_EFFORT, PRIVATE_CLOSED, PRIVATE_GROUP_CONFIRM, PRIVATE_GROUP_UNSUPPORTED, PRIVATE_LOCAL_UNSUPPORTED, TELEGRAM_GROUP_TYPES,
                      armed_thread, authorize, dm_only_refuses, event_route_refuses, grant_scope, groups_keep_senders_apart,
                      observed_thread, private_status, requested_action, thread_unknown)
-from .policy import BACKEND_SCHEDULE_ONLY, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps, nearly_full, only_owner_ends, owner_recurring
+from .policy import BACKEND_SCHEDULE_ONLY, runs_until_stopped, INJECTION_CONFIG, LOCAL_SURFACES, MESSAGING_PLATFORMS, deliverable_platform, platform_refusal, session_platform, owner_class, owner_requested, agreed_watcher, asked_in_chat, cap_counts, is_keep_warm, is_owner, is_watcher, sleeps, nearly_full, only_owner_ends, owner_recurring
 from .schedule import parse_duration, quiet_end, local_day, local_neighbours, next_cron, next_every, _DURATION, zone
 from .tool import session_env, Infeasible, filter_text, OTHER_BACKEND_WINDOW, backend_reinject_note, pause_skip_notice, ORPHAN_RESUME_REASONS
 
@@ -310,6 +310,8 @@ def _item(engine, wake, today_budget=None):
     if wake.status in FINISHED_STATUSES: due = ''
     elif wake.status == 'paused': due = _paused(engine, wake)
     elif today_budget and wake.status == 'active' and today_budget[0] >= today_budget[1]: due = 'resting until tomorrow'
+    elif (runs_until_stopped(wake) and wake.status == 'active' and (wake.max_fires is not None and wake.fires >= wake.max_fires
+            or None not in (wake.expires_at,wake.next_due_at) and wake.next_due_at >= wake.expires_at)): due = 'no further run'
     else: due = 'next '+_time(engine,wake.next_due_at or wake.deadline_at)
     role = f' · today {today_budget[0]}/{today_budget[1]}' if today_budget else ''
     if is_keep_warm(wake) and wake.status == 'active' and wake.next_due_at is None: due = 'no ping due now: ' + _no_ping_reason(engine, wake)
@@ -323,7 +325,18 @@ def _item(engine, wake, today_budget=None):
     if not held and _sleeping(engine, wake): held = 'asleep until you write'
     if note := backend_reinject_note(engine.store, wake):
         held = ' · '.join(filter(None, (held, note)))
-    return f'{wake.id} {wake.status} · {_oneline(wake.title) or _clip(_oneline(wake.note),60)} · ' + ('role · ' if wake.role else '') + kind + filter_text(wake, limit=24) + (f' · {due}' if due else '') + role + _asked(engine,wake) + (f' · {STATUS_REASON_TEXT.get(wake.status_reason, wake.status_reason)}' if wake.status_reason else '') + (' · '+held if held else '')
+    return f'{wake.id} {wake.status} · {_oneline(wake.title) or _clip(_oneline(wake.note),60)} · ' + ('role · ' if wake.role else '') + kind + filter_text(wake, limit=24) + (f' · {due}' if due else '') + _ends(engine,wake) + role + _asked(engine,wake) + (f' · {STATUS_REASON_TEXT.get(wake.status_reason, wake.status_reason)}' if wake.status_reason else '') + (' · '+held if held else '')
+
+
+def _ends(engine, wake):
+    """The end somebody chose for a repeating reminder of the owner's (#514); without one it runs until they stop it."""
+    if not runs_until_stopped(wake) or wake.status in FINISHED_STATUSES: return ''
+    from .tool import runs_left
+    end = ''
+    if wake.expires_at is not None:
+        at = datetime.fromtimestamp(wake.expires_at, engine.policy.resolved_timezone())  # Midnight belongs to the day before: "until Friday".
+        end = f' · ends after {at-timedelta(days=1):%Y-%m-%d}' if (at.hour,at.minute) == (0,0) else f' · ends {_time(engine,wake.expires_at)}'
+    return end + (f' · {runs_left(wake)}' if wake.max_fires is not None and wake.fires < wake.max_fires else '')
 
 
 def _asked(engine, wake):
@@ -379,20 +392,20 @@ def _gate_details(engine,wake):
 
 
 def _occurrences(engine, wake):
-    reasons={'held_unanswered':'held: waiting for your reply', 'held_daily_cap':'held: waiting for daily capacity', 'held_paused':'held: wake paused',
+    reasons={'held_unanswered':'held: waiting for your reply', 'held_daily_cap':'held: waiting for daily capacity', 'held_for_reminders':"held: the day's last turns or messages are kept for your repeating reminders", 'held_paused':'held: wake paused',
         'app_closed':'held: app window is closed', 'held_asleep':'held: chat asleep until you write',
         AWAITING_OWNER:'held: '+AWAITING_OWNER_TEXT,
         'asleep':'dropped: chat asleep (no message from you for '+str(engine.policy.sleep_after_days)+'+ days)',
-        'unanswered':'dropped: unanswered mute', 'daily_model_cap':f'dropped: daily model cap ({engine.policy.max_model_wakes_per_day})',
+        'unanswered':'dropped: unanswered mute', 'daily_model_cap':f'dropped: daily model cap ({engine.policy.max_model_wakes_per_day})', 'kept_for_reminders':"left out: the day's last turns or messages are kept for your repeating reminders",
         'daily_message_cap':f'dropped: daily message cap ({engine.policy.max_messages_per_day})', 'expired_held':'expired while held'}
     def held_clause(o):
         held = o.held_reason
         if not held or held == o.error: return ''
-        if held in {'held_unanswered','held_daily_cap','held_paused','held_asleep',AWAITING_OWNER}:
+        if held in {'held_unanswered','held_daily_cap','held_for_reminders','held_paused','held_asleep',AWAITING_OWNER}:
             return ' · was '+reasons[held]
         if held.startswith(('message_held:', 'reported:', 'attempted:')):
             code = held.split(':', 1)[1]
-            label = {'quiet_hours':'quiet hours', 'daily_message_cap':'daily message cap',
+            label = {'quiet_hours':'quiet hours', 'kept_for_reminders':"the day's last messages are kept for your repeating reminders", 'daily_message_cap':'daily message cap',
                      'unanswered':'unanswered mute'}.get(code, code.replace('_', ' '))
             return ' · message held: '+label
         return ' · was held: '+held.replace('_', ' ')
@@ -598,14 +611,14 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                                          message_held=message_held,cache_line=wake_cache,held_reports='')
             raise _DryRun
     except _DryRun: pass
-    reasons={'quiet_hours':'quiet hours','busy':'chat is busy','daily_model_cap':'daily model cap',
+    reasons={'quiet_hours':'quiet hours','kept_for_reminders':"the day's last turns or messages are kept for your repeating reminders",'busy':'chat is busy','daily_model_cap':'daily model cap',
         'daily_message_cap':'daily message cap','role_budget':'daily role budget','daily_cost_cap':'daily cost cap',
         'session_off':'this chat is off','session_paused':'this chat is paused','injection_disabled':'gateway injection is disabled',
         'wake_inactive':'wake is not active','held_paused':'wake is paused','wake_spacing':'wake spacing',
         'in_flight':'another wake is running','provider_unavailable':'provider unavailable','dm_only':'DMs only',
         'plugin_off':'HeartBeat 2.0 is off in settings','paused_all':'HeartBeat 2.0 is paused',
         'not_before':'waiting to retry a failed delivery' if retry else 'waiting out an earlier hold',
-        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_asleep':'chat asleep until you write',
+        'app_closed':'the app window is closed', 'held_daily_cap':'waiting for daily capacity', 'held_for_reminders':"the day's last turns or messages are kept for your repeating reminders", 'held_asleep':'chat asleep until you write',
         AWAITING_OWNER:AWAITING_OWNER_TEXT,
         'checkin_not_due':'the owner has not been quiet long enough','ack_timeout':'not acknowledged after three attempts',
         'eval_backoff':'retrying after an error','drop_pauses':'an earlier unacknowledged turn pauses the wake first'}
