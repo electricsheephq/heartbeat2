@@ -24,7 +24,8 @@ def hermes():
         return NS(agent=importlib.import_module('run_agent').AIAgent,
                   compression=importlib.import_module('agent.conversation_compression'),
                   compressor=importlib.import_module('agent.context_compressor').ContextCompressor,
-                  micro=importlib.import_module('agent.micro_compaction').MicroCompactionMixin,
+                  # Hermes v1.1.2 dropped micro-compaction; its repair of the message order still merges such rows.
+                  micro=importlib.import_module('agent.micro_compaction').MicroCompactionMixin if find_spec('agent.micro_compaction') else None,
                   repair=consecutive_user_merger(),
                   steer=importlib.import_module('agent.prompt_builder').steer_user_row,
                   stamp=importlib.import_module('agent.message_metadata').stamp_message_uid,
@@ -144,7 +145,7 @@ def test_uid_real_loop(hermes, engine, tmp_path, case, platform):
                 elif scenario == 3 and n == 1:
                     owner_rows = [r for r in history if 'Gateway message origin' in str(r.get('content'))]
                     assert len(owner_rows) == 2 and all(r.get('message_uid') for r in owner_rows)
-                    merged = h.micro._merge_adjacent_user_turns(NS(), owner_rows)
+                    merged = h.micro._merge_adjacent_user_turns(NS(), owner_rows) if h.micro else h.repair(owner_rows)[0]
                     assert len(merged) == 1 and merged[0].get('_absorbed_message_uids')
                     history[:] = merged + [r for r in history if r not in owner_rows]
                 elif scenario == 4 and n == 1:
