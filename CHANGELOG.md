@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.8.2 — 2027-01-02
+
+**Your reminders no longer wait behind the agent's own wakes.** No daily limit changes, no new Hermes hook and no change to the database.
+
+- **Yours go first.** By default HeartBeat leaves ten minutes between two wake turns in a chat (`wake_spacing_minutes`). When the agent had planned more than that, its wakes formed a queue, and a reminder of yours waited at the end of it: with twelve ahead of it, one came an hour and three quarters late. This was so in every version. Now your reminders and the alerts you asked for go before the agent's own wakes. The agent also starts none of its own in the ten minutes before a reminder of yours, if its wake still has a free place afterwards: within the hour, before it expires or quiet hours begin, and within the daily limits. One can still be up to ten minutes late when there is no such place or when you set it for less than ten minutes ahead. Several of yours within a few minutes come ten minutes apart, and in a busy chat one waits until the chat is free. HeartBeat can't foresee an alert or the end of a silence, so those can come after a turn of the agent's. So that the agent isn't crowded out, a reminder that comes more often than once an hour, and a watcher after its third alert in an hour, wait their turn as before. And when three turns in a row, within three hours, went to wakes ahead of one that can send a message and has waited for an hour, that one goes before all that came due after it. It can then also pass a reminder of yours that comes more often than once an hour, once and by about ten minutes. `/pulse run` goes first too, and `/pulse test` knows the new order.
+- **The README now says when a message can be taken for yours by mistake.** Under "Known limits": a bot's message that waited while the chat was busy, a few turns that Hermes starts itself, and a subagent on Hermes 0.23.x can count as yours, so a one-time reminder set there can pass the daily limits. The README also names the cases in which a message of yours isn't recognised, and when a silent wake can show its reply on Hermes 0.21. These limits were only in the release notes until now.
+
 ## 0.8.1 — 2027-01-01
 
 **Your repeating reminders come on full days too.** 0.8.0 could skip them when the agent's own work had used up the day's turns or messages. No daily limit changes, no new Hermes hook and no change to the database. Going back to 0.8.0 needs no extra step, but brings that fault back.

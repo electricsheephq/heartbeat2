@@ -506,9 +506,11 @@ def _test(engine,w,session,cache_line,wake_cache=''):
                     try: return engine.clock.now()>=backoff_until(other) and not preview_gate(other,x)[0]
                     except Exception: return False  # A tick isolates a broken wake (Poller.evaluate); so does the preview.
                 drops={}
-                for x in engine.store.list_occurrences(state='pending'):
+                kept={}; mine=engine.place(w,o,kept)
+                for x in engine.waiting(kept):
                     if x.wake_id==w.id and (not waiting or x.dedupe_key==o.dedupe_key): break
                     other=engine.store.get_wake(x.wake_id)
+                    if engine.place(other,x,kept)>mine: break
                     if x.wake_id==w.id or other is None or other.session_key!=w.session_key: continue
                     if pauses(other,drops.get(other.id,0)) or not passes(other,x): continue
                     if unacknowledged(x):
