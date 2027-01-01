@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8.2 — 2027-01-02
+
+**Documentation only.** The plugin's code is the same as in 0.8.1; there is no need to hurry with this update.
+
+- **The README now says when a message can be taken for yours by mistake.** Under "Known limits": a bot's message that waited while the chat was busy, a few turns that Hermes starts itself, and a subagent on Hermes 0.23.x can count as yours, so a reminder set there can pass the daily limits. The README also names the cases in which a message of yours isn't recognised, and when a silent wake can show its reply on Hermes 0.21. These limits were only in the release notes until now.
+
 ## 0.8.1 — 2027-01-01
 
 **Your repeating reminders come on full days too.** 0.8.0 could skip them when the agent's own work had used up the day's turns or messages. No daily limit changes, no new Hermes hook and no change to the database. Going back to 0.8.0 needs no extra step, but brings that fault back.
