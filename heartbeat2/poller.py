@@ -1889,8 +1889,9 @@ class Poller:
         for x in mine:
             try:
                 if self.place(x)!=1: continue
-                held=[float(self.store.get_meta('not_before:'+o.id) or 0) for o in self.store.list_occurrences(x.id,state='pending')]  # Until quiet hours end, for example.
-                at=x.deadline_at if is_watcher(x) else x.next_due_at
+                rows=self.store.list_occurrences(x.id); held=[float(self.store.get_meta('not_before:'+o.id) or 0) for o in rows if o.state=='pending']  # Until quiet hours end, for example.
+                at=(None if rows else x.deadline_at) if is_watcher(x) else x.next_due_at  # One that has fired has no deadline any more.
+                if at is not None and (x.expires_at is not None and at>=x.expires_at or x.max_fires is not None and x.fires>=x.max_fires): at=None
                 if at is not None and (quiet:=wake_quiet_until(self,x,at,now=at)) is not None: at=None if x.kind in RECURRING_KINDS else quiet
                 if at is not None and full and x.kind in RECURRING_KINDS and not holds_messages(x) and local_day(at,tz)==local_day(now,tz): at=None
                 times+=[t for t in (*held,at) if t is not None and now<t<=until]
@@ -1903,16 +1904,26 @@ class Poller:
         from .commands import wake_quiet_until
         if self.place(w,o)!=2 or is_keep_warm(w) or goes_first(w) and not w.role: return False
         now,spacing=self.clock.now(),self.policy.wake_spacing_minutes*60
-        free,near,ahead=now,self.near(),0
-        for at in self.owners_times(s,now+3600+spacing):
-            if at>=free+near: break
-            free=max(at,free if ahead else at)+spacing; ahead+=1
+        free,near,ahead,times=now,self.near(),0,self.owners_times(s,now+3600+spacing)
+        def after(free,ahead):
+            """The next place that no reminder of the owner's needs, and how many of theirs come before it."""
+            for at in times[ahead:]:
+                if at>=free+near: break
+                free=max(at,free if ahead else at)+spacing; ahead+=1
+            return free,ahead
+        free,ahead=after(free,ahead)
         if not ahead or free>now+3600: return False
-        ends=min(w.created_at+self.policy.max_life_s(w),math.inf if w.expires_at is None else w.expires_at,math.inf if span is None else span.ends_at)
-        if free>=ends or wake_quiet_until(self,w,self.due_at(w,o) if o is not None else free,now=free) is not None: return False
+        kept={} if self._owner_reserve is None else self._owner_reserve
+        others=kept.setdefault((s.session_key,'aside'),set()); last=free; seen=ahead  # Those that already let the owner's go first need places too.
+        for _ in others-{w.id}: last,seen=after(last+spacing,seen)
+        lasts=math.inf if w.role or w.trigger_json.get('builtin') else w.created_at+self.policy.max_life_s(w)
+        if last>=min(lasts,math.inf if w.expires_at is None else w.expires_at,math.inf if span is None else span.ends_at): return False
+        # In quiet hours already, its work goes on silently all the same.
+        if message_held!='quiet_hours' and wake_quiet_until(self,w,self.due_at(w,o) if o is not None else free,now=free) is not None: return False
         tz=self.policy.resolved_timezone()
-        return local_day(free,tz)!=local_day(now,tz) or (totals['model_turns']+ahead<self.policy.max_model_wakes_per_day
-                                                         and (bool(message_held) or totals['delivered']+ahead<self.policy.max_messages_per_day))
+        if local_day(free,tz)==local_day(now,tz) and (totals['model_turns']+ahead>=self.policy.max_model_wakes_per_day
+                                                      or not message_held and totals['delivered']+ahead>=self.policy.max_messages_per_day): return False
+        others.add(w.id); return True
 
     def usually_speaks(self,w):
         """Whether a repeating reminder needs a message as well as a turn: "check this every hour, tell me only if …" mostly doesn't."""

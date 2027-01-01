@@ -227,3 +227,22 @@ def test_a_silent_one_never_starts_just_before_the_owners(full):
     e = full; limits(e, max_model_wakes_per_day=80, max_messages_per_day=3, max_unanswered=99); mine = [add(e, f'add in {m}m Tablet') for m in (59, 69, 79, 89)]
     w = one(e, 'in 5m'); e.ledger(w, delivered=3); session(e, busy_since=e.clock.now(), busy_epoch='x'); e.clock.wall = at('15T00:59'); session(e, busy_since=None, busy_epoch=None)
     got = [(t, i) for t, i, _ in day(e, '15T02:00', step=60)]; assert [t for t, i in got if i != w.id] == ['15T01:00', '15T01:10', '15T01:20', '15T01:30'] and dict((i, t) for t, i in got)[w.id] >= '15T01:31', got
+
+
+@pytest.mark.parametrize('quiet, age', [('', 0), ('', 30), ('00:00-08:00', 30)])
+def test_a_role_steps_aside_however_old_it_is_and_also_in_quiet_hours(full, quiet, age):
+    """No lifetime ends a role, and in quiet hours it goes on silently: it loses nothing by waiting."""
+    e = full; limits(e, quiet_hours=quiet, max_model_wakes_per_day=80); role, mine = add(e, 'role every 1h at 00:55 Look'), add(e, 'add every 1d at 02:00 Tablet')
+    e.store.cas_wake(role.id, 'active', next_due_at=at('15T01:55')); e.store.connection.execute('UPDATE wakes SET created_at=created_at-? WHERE id=?', (age * 86400, role.id))
+    got = day(e, '15T02:30', step=60); assert when(got, mine) == ['15T02:00'] and '15T02:10' in when(got, role), got
+
+
+def test_two_that_wait_do_not_count_on_the_same_place(full):
+    e = full; limits(e, max_model_wakes_per_day=80); a, b = one(e, 'in 94m', expires_at=at('15T02:02')), one(e, 'in 94m', expires_at=at('15T02:02')); mine = add(e, 'add in 102m Tablet')
+    got = day(e, '15T03:00', step=60); assert len(when(got, a) + when(got, b)) == 2 and when(got, mine)[0] <= '15T01:45', got
+
+
+def test_nobody_waits_for_a_reminder_that_has_ended(queue):
+    e = queue; w = add(e, 'add every 1d at 01:15 Tablet'); s, until = e.store.get_session(KEY), at('15T02:00'); assert e.owners_times(s, until) == [at('15T01:15')]
+    e.store.cas_wake(w.id, 'active', expires_at=at('15T01:10')); assert e.owners_times(s, until) == []
+    e.store.cas_wake(w.id, 'active', expires_at=None, max_fires=1, fires=1); assert e.owners_times(s, until) == []
