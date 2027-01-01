@@ -89,12 +89,12 @@ def test_a_cron_is_judged_by_its_real_rhythm(full, cron, first):
 
 
 @pytest.mark.parametrize('kind', ['roles', 'promises'])
-@pytest.mark.parametrize('hourly, spacing', [((0, 20, 40), 10), ((30,), 30), ((0, 30), 15), (range(0, 60, 10), 10)])
+@pytest.mark.parametrize('hourly, spacing', [((0, 20, 40), 10), ((30,), 30), ((0, 30), 15), (range(0, 60, 10), 10), ((0,), 60)])
 def test_the_agent_always_gets_its_turn(full, kind, hourly, spacing):
     """With the owner's reminders closer together than twice the spacing it had none at all."""
     e = full; limits(e, max_model_wakes_per_day=300, max_messages_per_day=300, max_unanswered=99, wake_spacing_minutes=spacing)
     mine = {ask(e, f'{m} * * * *').id for m in hourly}; own_work(e, kind); got = day(e, '15T12:00', step=60); agent = [t for t, i, _ in got if i not in mine]
-    gaps = [float(b[3:5]) * 60 + float(b[6:]) - float(a[3:5]) * 60 - float(a[6:]) for a, b in zip(agent, agent[1:])]; assert len(agent) >= 3 and max(gaps) <= 245, agent
+    gaps = [float(b[3:5]) * 60 + float(b[6:]) - float(a[3:5]) * 60 - float(a[6:]) for a, b in zip(agent, agent[1:])]; assert len(agent) >= 3 and max(gaps) <= max(245, 5 * spacing), agent
     assert len(got) - len(agent) >= len(got) / 2
 
 
@@ -121,3 +121,15 @@ def test_pulse_run_and_pulse_test_know_the_order(queue):
     e.clock.wall = at('15T01:10'); e.store.add_occurrence(owner.id, 't:1.5'); pulse(e, f'run {role.id}')
     first = e.waiting()[0]; assert first.wake_id == owner.id and e.waiting()[1].wake_id == role.id
     agents = next(o for o in e.waiting() if o.wake_id not in (owner.id, role.id)); assert e.place(e.store.get_wake(agents.wake_id), agents) == 2
+
+
+def test_a_frequent_one_of_the_owners_has_its_turn_beside_many_hourly_ones(full):
+    e = full; limits(e, max_model_wakes_per_day=300, max_messages_per_day=300, max_unanswered=99); [ask(e, f'{m} * * * *') for m in range(0, 60, 10)]
+    w = add(e, 'add every 30m Drink'); own_work(e, 'promises'); got = day(e, '15T12:00', step=60); assert len(when(got, w)) >= 2, when(got, w)  # none at all before
+
+
+def test_the_guarantee_makes_no_reminder_late_without_need(full):
+    """Three reminders in a row, then a wake of the agent's just before the fourth: it can wait the few minutes."""
+    e = full; limits(e, max_model_wakes_per_day=80, max_messages_per_day=40, max_unanswered=99); mine = [add(e, f'add every 1d at {t} Tablet') for t in ('02:00', '03:00', '04:00', '04:30')]
+    owner_turn(e); w, _ = create(e, kind='at', trigger={'kind': 'at', 'at': 'in 264m'}, requested=False); finish(e); got = day(e, '15T06:00', step=60)
+    assert when(got, mine[-1]) == ['15T04:30'] and when(got, w) == ['15T04:40'], got

@@ -804,32 +804,38 @@ class Poller:
 
     def place(self,w,o=None):
         """1 for a reminder of the owner's, an alert they asked for or a /pulse run: they don't wait behind the agent's own work (2).
-        0 for the agent's own when its turn has come. What comes more often than once an hour waits like the agent's."""
+        0 for one of those behind whose turn has come."""
         try:
             if w is None or is_keep_warm(w): return 2
             if o is not None and o.dedupe_key.startswith(RUN_KEY_PREFIX): return 1
-            if not goes_first(w) or w.role: return 0 if self.agents_turn(w.session_key) else 2
-            if is_watcher(w): return 2 if sum(x.id==w.id and at>self.clock.now()-3600 for x,at in self.recent_turns(w.session_key))>2 else 1
-            if w.kind not in RECURRING_KINDS: return 1
-            gap=w.eff_interval_s or w.base_interval_s or 0
-            if w.kind=='cron' and gap<3600:  # For a cron this is only the least it may be.
-                plan=lambda at: next_cron(w.trigger_json['cron'],now=at,timezone=self.policy.resolved_timezone(),minimum_interval_s=gap)
-                first=plan(self.clock.now()); gap=plan(first)-first
-            return 1 if gap>=3600 else 2
+            if self.ahead(w) and not (is_watcher(w) and sum(x.id==w.id and at>self.clock.now()-3600 for x,at in self.recent_turns(w.session_key))>2): return 1
+            return 0 if o is not None and self.turn_has_come(w,o) else 2
         except Exception: return 2  # One broken row must not stop the others; evaluate() deals with it.
 
+    def ahead(self,w):
+        """Whether a wake is the owner's or asked for by them, and doesn't come more often than once an hour: then it would leave the agent nothing."""
+        if not goes_first(w) or w.role: return False
+        if w.kind not in RECURRING_KINDS: return True
+        gap=w.eff_interval_s or w.base_interval_s or 0
+        if w.kind=='cron' and gap<3600:  # For a cron this is only the least it may be.
+            plan=lambda at: next_cron(w.trigger_json['cron'],now=at,timezone=self.policy.resolved_timezone(),minimum_interval_s=gap)
+            first=plan(self.clock.now()); gap=plan(first)-first
+        return gap>=3600
+
     def recent_turns(self,key):
-        """The wake turns of this chat in the last three hours, newest first: (wake, when it began)."""
+        """The wake turns of this chat in the last three hours (longer with a long spacing), newest first: (wake, when it began)."""
         kept={} if self._owner_reserve is None else self._owner_reserve
         if (key,'turns') not in kept:
-            try: kept[key,'turns']=[x for x in self.store.turns_since(key,self.clock.now()-10800) if not is_keep_warm(x[0])]
+            try: kept[key,'turns']=[x for x in self.store.turns_since(key,self.clock.now()-max(10800,360*self.policy.wake_spacing_minutes)) if not is_keep_warm(x[0])]
             except Exception: kept[key,'turns']=[]  # A broken row: no guarantee this time, but no stop either.
         return kept[key,'turns']
 
-    def agents_turn(self,key):
-        """Whether the last three turns all went to the owner's wakes: then the agent's own work has the next, or many reminders would leave it none."""
-        last=self.recent_turns(key)[:3]
-        return len(last)==3 and all(goes_first(w) and not w.role for w,_ in last)
+    def turn_has_come(self,w,o):
+        """Whether one that waits behind the owner's has waited for an hour while the last three turns all went to those ahead."""
+        now=self.clock.now()
+        if now-min(self.due_at(w,o),o.created_at or now)<3600: return False  # An event's key holds no time.
+        last=self.recent_turns(w.session_key)[:3]
+        return len(last)==3 and all(self.ahead(x) for x,_ in last)
 
     def _shared_route(self, chat):
         return (not self.store.backend and chat is not None
@@ -1862,9 +1868,9 @@ class Poller:
 
     def owner_due(self,w,o,s,spacing):
         """Whether a reminder of the owner's comes due within the spacing, so that a turn of the agent's own work now would make it late.
-        The agent doesn't step aside when its turn has come, or when its wake would expire meanwhile."""
+        It doesn't step aside when its turn has come, or when it would expire meanwhile."""
         from .commands import wake_quiet_until
-        if self.place(w,o)==1 or is_keep_warm(w) or goes_first(w) and not w.role or self.agents_turn(s.session_key): return False
+        if self.place(w,o)!=2 or is_keep_warm(w) or goes_first(w) and not w.role: return False
         now=self.clock.now(); soon=now+spacing
         if w.expires_at is not None and w.expires_at<=soon+spacing: return False
         kept={} if self._owner_reserve is None else self._owner_reserve
