@@ -2,8 +2,9 @@
 
 ## 0.8.2 — 2027-01-02
 
-**Documentation only.** The plugin's code is the same as in 0.8.1; there is no need to hurry with this update.
+**Your reminders no longer wait behind the agent's own wakes.** No daily limit changes, no new Hermes hook and no change to the database.
 
+- **Yours go first.** HeartBeat starts at most one wake turn every ten minutes in a chat (`wake_spacing_minutes`). When the agent had planned more than that, its wakes formed a queue, and a reminder of yours waited at the end of it: with twelve ahead of it, one came an hour and three quarters late. This was so in every version. Now your reminders and the alerts you asked for go before the agent's own wakes and take the next free place. So one can still be up to ten minutes late when the agent has just had a wake turn. A reminder that comes more often than once an hour waits its turn as before, so that the agent isn't crowded out.
 - **The README now says when a message can be taken for yours by mistake.** Under "Known limits": a bot's message that waited while the chat was busy, a few turns that Hermes starts itself, and a subagent on Hermes 0.23.x can count as yours, so a one-time reminder set there can pass the daily limits. The README also names the cases in which a message of yours isn't recognised, and when a silent wake can show its reply on Hermes 0.21. These limits were only in the release notes until now.
 
 ## 0.8.1 — 2027-01-01
