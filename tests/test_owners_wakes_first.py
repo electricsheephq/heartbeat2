@@ -5,7 +5,7 @@ import pytest
 
 from test_427_room_for_the_owner import ask, at, day, e, full, limits, own_work  # noqa: F401
 from test_475_named_time import pulse
-from test_engine import KEY, engine  # noqa: F401
+from test_engine import KEY, engine, session  # noqa: F401
 from test_v0113 import create, finish, owner_turn
 
 
@@ -66,13 +66,6 @@ def test_the_agent_waits_when_a_reminder_is_about_to_come(queue):
     e = queue; w = add(e, 'add in 74m Tablet'); got = day(e, '15T06:00', step=60); assert when(got, w) == ['15T01:15'] and len(got) == 13, got
 
 
-@pytest.mark.parametrize('quiet', ['', '01:10-02:00'])
-def test_it_does_not_wait_for_one_that_quiet_hours_hold(queue, quiet):
-    e = queue; limits(e, quiet_hours=quiet, max_model_wakes_per_day=80, max_messages_per_day=40, max_unanswered=99, quiet_hours_urgent=True)
-    w = add(e, 'add in 74m Tablet'); e.clock.wall = at('15T01:08'); s = e.store.get_session(KEY); agents = next(x for x in e.store.list_wakes() if x.id != w.id)
-    assert e.owner_due(agents, None, s, 600) is (not quiet) and not e.owner_due(w, None, s, 600)
-
-
 @pytest.mark.parametrize('text, first', [('add every 1h Drink', True), ('add every 30m Drink', False), ('add every 1d at 18:00 Tablet', True), ('add in 74m Tablet', True)])
 def test_which_ones_go_first(full, text, first):
     w = add(full, text); assert (full.place(w) == 1) is first, (w.kind, w.base_interval_s, w.eff_interval_s)
@@ -95,13 +88,7 @@ def test_the_agent_always_gets_its_turn(full, kind, hourly, spacing):
     e = full; limits(e, max_model_wakes_per_day=300, max_messages_per_day=300, max_unanswered=99, wake_spacing_minutes=spacing)
     mine = {ask(e, f'{m} * * * *').id for m in hourly}; own_work(e, kind); got = day(e, '15T10:00'); agent = [t for t, i, _ in got if i not in mine]
     gaps = [float(b[3:5]) * 60 + float(b[6:]) - float(a[3:5]) * 60 - float(a[6:]) for a, b in zip(agent, agent[1:])]; assert len(agent) >= (2 if spacing == 60 else 3) and max(gaps) <= max(245, 5 * spacing), agent
-    assert len(got) - len(agent) >= len(got) / 2
-
-
-def test_a_wake_that_would_expire_does_not_step_aside(full):
-    e = full; limits(e, max_model_wakes_per_day=80, max_messages_per_day=40); owner_turn(e)
-    w, _ = create(e, kind='at', trigger={'kind': 'at', 'at': 'in 55m'}, requested=False); finish(e); e.store.cas_wake(w.id, 'active', expires_at=at('15T01:06'))
-    add(e, 'add in 62m Tablet'); assert when(day(e, '15T02:00', step=60), w) == ['15T00:56']
+    assert len(got) - len(agent) >= .65 * len(mine) * 9, got  # and the owner's come
 
 
 @pytest.mark.parametrize('broken', ['[1,2]', 'null'])
@@ -150,19 +137,93 @@ def test_pulse_test_names_the_owners_as_the_one_ahead(queue):
     assert f'another wake ({owner.id}) takes the turn first' in pulse(e, f'test {agents.id}') and 'Would run now: yes' in pulse(e, f'test {owner.id}') and e.store.list_occurrences() == rows
 
 
+def aside(e, w, span=None):
+    """Whether the agent's wake lets a reminder of the owner's go first now."""
+    return e.steps_aside(w, None, e.store.get_session(KEY), e.daily(KEY), span)
+
+
+def agents(e): return next(x for x in e.store.list_wakes() if x.creator == 'agent' and not x.owner_requested)
+
+
+def one(e, trigger, **changes):
+    owner_turn(e); w, _ = create(e, kind='at', trigger={'kind': 'at', 'at': trigger}, requested=False); finish(e)
+    if changes: e.store.cas_wake(w.id, 'active', **changes)
+    return w
+
+
+# What the agent's wake must not lose by stepping aside (found by an independent reader of 0.8.2)
+
+def test_it_keeps_its_last_place_before_quiet_hours(full):
+    e = full; limits(e, quiet_hours='22:00-08:00'); e.clock.wall = at('15T21:30'); w = one(e, 'in 25m', expires_at=at('15T22:30')); add(e, 'add in 28m Tablet')
+    assert when(day(e, '16T09:00', step=60), w) == ['15T21:55']
+
+
+def test_it_keeps_its_last_place_before_its_lifetime_ends(full):
+    e = full; limits(e, max_model_wakes_per_day=80); w = one(e, 'in 24h'); e.clock.wall = at('16T00:01') - 300; limits(e, max_model_wakes_per_day=80, max_lifetime_days=1, max_reminder_days=1)
+    s = e.store.get_session(KEY); add(e, 'add in 3m Tablet'); w = e.store.get_wake(w.id); assert not aside(e, replace(w, created_at=e.clock.now() - 86400 + 300)) and aside(e, replace(w, created_at=e.clock.now(), expires_at=None))
+
+
+def test_it_keeps_its_share_of_a_small_daily_limit(full):
+    e = full; limits(e, quiet_hours='22:00-08:00', max_model_wakes_per_day=2); w = one(e, 'in 479m'); [add(e, f'add every 1d at {t} Tablet') for t in ('08:01', '08:11')]
+    got = day(e, '15T12:00', step=60); assert when(got, w) == ['15T08:00'] and len(got) == 2
+
+
+def test_it_uses_the_place_after_the_reminder_when_it_still_can(full):
+    e = full; limits(e, max_model_wakes_per_day=80); w = one(e, 'in 56m', expires_at=at('15T01:13')); mine = add(e, 'add in 59m Tablet'); got = day(e, '15T02:00', step=60)
+    assert when(got, mine) == ['15T01:00'] and when(got, w) == ['15T01:10']
+
+
+def test_exactly_the_spacing_apart_is_far_enough(full):
+    e = full; limits(e, max_model_wakes_per_day=80); w = one(e, 'in 49m'); mine = add(e, 'add in 59m Tablet'); got = day(e, '15T02:00', step=60)
+    assert when(got, w) == ['15T00:50'] and when(got, mine) == ['15T01:00']
+
+
 def test_a_span_that_is_about_to_end_does_not_step_aside(queue):
     from types import SimpleNamespace as NS
-    e = queue; add(e, 'add in 74m Tablet'); e.clock.wall = at('15T01:08'); s = e.store.get_session(KEY); w = next(x for x in e.store.list_wakes() if x.creator == 'agent')
-    assert e.owner_due(w, None, s, 600) and not e.owner_due(w, None, s, 600, NS(ends_at=at('15T01:12'))) and e.owner_due(w, None, s, 600, NS(ends_at=at('15T03:00')))
+    e = queue; add(e, 'add in 74m Tablet'); e.clock.wall = at('15T01:08'); w = agents(e)
+    assert aside(e, w) and not aside(e, w, NS(ends_at=at('15T01:12'))) and aside(e, w, NS(ends_at=at('15T03:00')))
 
+
+# When a reminder of the owner's will really start
 
 @pytest.mark.parametrize('text, waits', [('add every 1d at 01:15 Tablet', False), ('add in 74m Tablet', True)])
 def test_nobody_waits_for_a_reminder_that_the_message_limit_stops(queue, text, waits):
-    e = queue; w = add(e, text); e.clock.wall = at('15T01:08'); s = e.store.get_session(KEY); agents = next(x for x in e.store.list_wakes() if x.creator == 'agent')
-    assert e.owner_due(agents, None, s, 600); e.ledger(w, delivered=40); assert e.owner_due(agents, None, s, 600) is waits
+    e = queue; w = add(e, text); e.clock.wall = at('15T01:08'); a = agents(e); assert aside(e, a); e.ledger(w, delivered=40)
+    times = e.owners_times(e.store.get_session(KEY), at('15T02:00')); assert bool(times) is waits
 
 
-def test_a_follow_up_that_cannot_speak_has_its_turn_too(full):
+def test_the_next_day_has_its_own_message_limit(queue):
+    e = queue; w = add(e, 'add every 1d at 00:05 Tablet'); e.clock.wall = at('15T23:58'); e.store.cas_wake(w.id, 'active', next_due_at=at('16T00:05')); e.ledger(w, delivered=40); assert e.owners_times(e.store.get_session(KEY), at('16T01:00')) == [at('16T00:05')]
+
+
+def test_one_that_waits_for_the_end_of_quiet_hours_counts_from_then(full):
+    e = full; limits(e, quiet_hours='22:00-08:00'); e.clock.wall = at('15T12:00'); owner_turn(e); w, _ = create(e, kind='at', trigger={'kind': 'at', 'at': 'in 11h'}, requested=True); finish(e)
+    day(e, '16T07:55'); assert when([], w) == [] and e.store.list_occurrences(w.id)[0].state == 'pending'
+    assert set(e.owners_times(e.store.get_session(KEY), at('16T09:00'))) == {at('16T08:00')}
+
+
+def test_an_unreadable_wake_does_not_stop_the_others(queue):
+    """Broken JSON in a wake with a waiting occurrence stopped every tick before the first start."""
+    e = queue; w, bad = add(e, 'add in 74m Tablet'), one(e, 'in 30m'); e.tick(); e.clock.wall = at('15T01:16'); e.store.add_occurrence(bad.id, 't:5')
+    e.store.add_occurrence(w.id, f"t:{at('15T01:15')}"); e.store.cas_wake(w.id, 'active', next_due_at=None)
+    with e.store.atomic(): e.store.connection.execute("UPDATE wakes SET probe_state_json='{broken',status='cancelled' WHERE id=?", (bad.id,))
+    n = len(e.ctx.calls); e.dispatch_pending(); assert len(e.ctx.calls) == n + 1 and next(o for o in e.store.list_occurrences(w.id)).state == 'claimed'
+
+
+def test_the_queue_is_read_at_once(queue, monkeypatch):
+    e = queue; [e.store.add_occurrence(w.id, f't:{n}') for n, w in enumerate(e.store.list_wakes())]; e.clock.wall = at('15T05:00'); asked = []
+    turns, one_ = e.store.turns_since, e.store.get_wake; monkeypatch.setattr(e.store, 'turns_since', lambda *a: asked.append('turns') or turns(*a)); monkeypatch.setattr(e.store, 'get_wake', lambda i: asked.append('wake') or one_(i))
+    assert len(e.waiting()) == 12 and asked == ['turns']
+
+
+def test_a_follow_up_that_cannot_speak_fits_into_the_gaps(full):
     """Muted, the agent's follow-ups let the owner's reminders go first. With three of those an hour they waited for hours."""
     e = full; limits(e, max_model_wakes_per_day=80, max_messages_per_day=6, max_unanswered=99); mine = {ask(e, f'{m} * * * *').id for m in (0, 20, 40)}
-    own_work(e, 'promises'); got = day(e, '15T10:00'); assert sum(i not in mine and not sent for _, i, sent in got) >= 4, got
+    own_work(e, 'promises'); got = day(e, '15T07:00', step=60); assert sum(i not in mine and not sent for _, i, sent in got) >= 4, got
+
+
+def test_a_silent_one_never_starts_just_before_the_owners(full):
+    """The owner's don't keep the distance to a silent turn, so one that has waited for an hour must not start when theirs is due."""
+    e = full; limits(e, max_model_wakes_per_day=80, max_messages_per_day=3, max_unanswered=99); mine = [add(e, f'add in {m}m Tablet') for m in (59, 69, 79, 89)]
+    w = one(e, 'in 5m'); e.ledger(w, delivered=3); session(e, busy_since=e.clock.now(), busy_epoch='x'); e.clock.wall = at('15T00:59'); session(e, busy_since=None, busy_epoch=None)
+    got = [(t, i) for t, i, _ in day(e, '15T02:00', step=60)]; assert [t for t, i in got if i != w.id] == ['15T01:00', '15T01:10', '15T01:20', '15T01:30'] and dict((i, t) for t, i in got)[w.id] >= '15T01:31', got

@@ -792,24 +792,27 @@ class Poller:
             self._app_closed_until={o.id:self._app_closed_until[o.id] for o in occurrences if o.id in self._app_closed_until}
         for o in occurrences:
             if not self.eligible(): break
-            w=self.store.get_wake(o.wake_id)
+            try: w=self.store.get_wake(o.wake_id)
+            except Exception as exc:  # An unreadable row: the others still start.
+                self.log.warning('heartbeat2 wake unreadable (%s)',type(exc).__name__); continue
             if w is None: continue  # A legacy session may have been stamped after listing.
             cache_line=self.cache_line(w)  # Pricing may fetch metadata; never hold the write lock.
             self.evaluate(w,lambda o=o,cache_line=cache_line:self.dispatch(o,cache_line=cache_line))
 
-    def waiting(self):
-        """The waiting occurrences in the order they get a turn: the owner's, the agent's own, each as they came due."""
-        rows=self.store.list_occurrences(state='pending'); wakes={o.wake_id:self.store.get_wake(o.wake_id) for o in rows}
-        return sorted(rows,key=lambda o:self.place(wakes[o.wake_id],o))
+    def waiting(self,kept=None):
+        """The waiting occurrences in the order they get a turn: the owner's, the agent's own, each as they came due. `kept`: what one
+        look at the queue reads only once, outside a tick."""
+        wakes=self.store.waiting_wakes(); kept={} if kept is None else kept
+        return sorted(self.store.list_occurrences(state='pending'),key=lambda o:self.place(wakes.get(o.wake_id),o,kept))
 
-    def place(self,w,o=None):
+    def place(self,w,o=None,kept=None):
         """1 for a reminder of the owner's, an alert they asked for or a /pulse run: they don't wait behind the agent's own work (2).
         0 for one of those behind whose turn has come."""
         try:
             if w is None or is_keep_warm(w): return 2
             if o is not None and o.dedupe_key.startswith(RUN_KEY_PREFIX): return 1
-            if self.ahead(w) and not (is_watcher(w) and sum(x.id==w.id and at>self.clock.now()-3600 for x,at in self.recent_turns(w.session_key))>2): return 1
-            return 0 if o is not None and self.turn_has_come(w,o) else 2
+            if self.ahead(w) and not (is_watcher(w) and sum(x.id==w.id and at>self.clock.now()-3600 for x,at in self.recent_turns(w.session_key,kept))>2): return 1
+            return 0 if o is not None and self.turn_has_come(w,o,kept) else 2
         except Exception: return 2  # One broken row must not stop the others; evaluate() deals with it.
 
     def ahead(self,w):
@@ -822,20 +825,20 @@ class Poller:
             first=plan(self.clock.now()); gap=plan(first)-first
         return gap>=3600
 
-    def recent_turns(self,key):
+    def recent_turns(self,key,kept=None):
         """The wake turns of this chat in the last three hours (longer with a long spacing), newest first: (wake, when it began)."""
-        kept={} if self._owner_reserve is None else self._owner_reserve
+        kept=self._owner_reserve if self._owner_reserve is not None else {} if kept is None else kept
         if (key,'turns') not in kept:
             try: kept[key,'turns']=[x for x in self.store.turns_since(key,self.clock.now()-max(10800,360*self.policy.wake_spacing_minutes)) if not is_keep_warm(x[0])]
             except Exception: kept[key,'turns']=[]  # A broken row: no guarantee this time, but no stop either.
         return kept[key,'turns']
 
-    def turn_has_come(self,w,o):
+    def turn_has_come(self,w,o,kept=None):
         """Whether one that waits behind the owner's has waited for an hour while the last three turns all went to those ahead. For the
         agent's own work these are all of the owner's, the frequent ones too."""
         now=self.clock.now()
         if now-min(self.due_at(w,o),o.created_at or now)<3600: return False  # An event's key holds no time.
-        last=self.recent_turns(w.session_key)[:3]
+        last=self.recent_turns(w.session_key,kept)[:3]
         own=not goes_first(w) or bool(w.role)
         return len(last)==3 and all(goes_first(x) and not x.role if own else self.ahead(x) for x,_ in last)
 
@@ -1868,23 +1871,48 @@ class Poller:
                 if reason!='quiet_hours' and not reason.startswith('held_'): return True
         return False
 
-    def owner_due(self,w,o,s,spacing,span=None):
-        """Whether a reminder of the owner's comes due within the spacing, so that a turn of the agent's own work now would make it late.
-        It doesn't step aside when its turn has come, or when it would expire meanwhile."""
+    def near(self):
+        """How close before a reminder a turn makes it late: the spacing, but a few seconds more or less don't count."""
+        spacing=self.policy.wake_spacing_minutes*60
+        return max(0,spacing-min(60,spacing/10))
+
+    def owners_times(self,s,until):
+        """When reminders of the owner's in this chat will start until then, as far as it is known: not those that come more often than
+        once an hour, and not one that quiet hours skip or the message limit stops."""
+        from .commands import wake_quiet_until
+        kept={} if self._owner_reserve is None else self._owner_reserve
+        if (s.session_key,'due') in kept: return kept[s.session_key,'due']
+        now,tz,times=self.clock.now(),self.policy.resolved_timezone(),[]
+        full=self.daily(s.session_key)['delivered']>=self.policy.max_messages_per_day
+        try: mine=self.store.owner_wakes(s.session_key)
+        except Exception: mine=[]
+        for x in mine:
+            try:
+                if self.place(x)!=1: continue
+                held=[float(self.store.get_meta('not_before:'+o.id) or 0) for o in self.store.list_occurrences(x.id,state='pending')]  # Until quiet hours end, for example.
+                at=x.deadline_at if is_watcher(x) else x.next_due_at
+                if at is not None and (quiet:=wake_quiet_until(self,x,at,now=at)) is not None: at=None if x.kind in RECURRING_KINDS else quiet
+                if at is not None and full and x.kind in RECURRING_KINDS and not holds_messages(x) and local_day(at,tz)==local_day(now,tz): at=None
+                times+=[t for t in (*held,at) if t is not None and now<t<=until]
+            except Exception: continue
+        kept[s.session_key,'due']=sorted(times); return kept[s.session_key,'due']
+
+    def steps_aside(self,w,o,s,totals,span=None,message_held=''):
+        """Whether the agent's own work lets a reminder of the owner's go first that a turn now would make late. Only if it has a free place
+        of its own after that, within the hour: before it ends, outside quiet hours and within the day's limits."""
         from .commands import wake_quiet_until
         if self.place(w,o)!=2 or is_keep_warm(w) or goes_first(w) and not w.role: return False
-        now=self.clock.now(); soon=now+spacing
-        if min(w.expires_at or math.inf,span.ends_at if span else math.inf)<=soon+spacing: return False
-        kept={} if self._owner_reserve is None else self._owner_reserve
-        if (s.session_key,'due') not in kept:  # Every waiting wake asks: once a tick.
-            full=self.daily(s.session_key)['delivered']>=self.policy.max_messages_per_day  # Then one set with /pulse add doesn't run.
-            def due(x):
-                try: return (x.next_due_at is not None and now<x.next_due_at<=soon and not is_watcher(x) and self.place(x)==1
-                             and not (full and x.kind in RECURRING_KINDS and not holds_messages(x))
-                             and wake_quiet_until(self,x,x.next_due_at,now=x.next_due_at) is None)
-                except Exception: return False
-            kept[s.session_key,'due']=any(due(x) for x in self.store.owner_wakes(s.session_key))
-        return kept[s.session_key,'due']
+        now,spacing=self.clock.now(),self.policy.wake_spacing_minutes*60
+        free,near,ahead=now,self.near(),0
+        for at in self.owners_times(s,now+3600+spacing):
+            if at>=free+near: break
+            free=max(at,free if ahead else at)+spacing; ahead+=1
+        if not ahead or free>now+3600: return False
+        ends=min(w.created_at+self.policy.max_life_s(w),math.inf if w.expires_at is None else w.expires_at,math.inf if span is None else span.ends_at)
+        if free>=ends or wake_quiet_until(self,w,self.due_at(w,o) if o is not None else free,now=free) is not None: return False
+        tz=self.policy.resolved_timezone()
+        return local_day(free,tz)!=local_day(now,tz) or (totals['model_turns']+ahead<self.policy.max_model_wakes_per_day
+                                                         and (bool(message_held) or totals['delivered']+ahead<self.policy.max_messages_per_day))
 
     def usually_speaks(self,w):
         """Whether a repeating reminder needs a message as well as a turn: "check this every hour, tell me only if …" mostly doesn't."""
@@ -2041,7 +2069,7 @@ class Poller:
         if s.busy_since is not None: return 'busy',True,None
         spacing=self.policy.wake_spacing_minutes*60
         last=self.last_turn(s,goes_first(w))
-        if last is not None and now-last<spacing or silent and self.place(w,o)!=0 and self.owner_first(s,now+spacing) or self.owner_due(w,o,s,spacing,span): return 'wake_spacing',True,None
+        if last is not None and now-last<spacing or silent and self.owner_first(s,now+self.near()) or self.steps_aside(w,o,s,totals,span,message_held): return 'wake_spacing',True,None
         if span is not None:
             # A pending slot may have been queued before a settings change raised the gap.
             due=span_next_due(span,self.store.span_occurrences(span_id)[:-1])

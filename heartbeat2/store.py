@@ -608,6 +608,17 @@ class Store:
                                            f"AND {self._host_filter('wakes.session_key')}", (session_key,)).fetchall()
         return [w for w in (_record(Wake, row) for row in rows) if goes_first(w)]
 
+    def waiting_wakes(self):
+        """The wakes that have a waiting occurrence, by id, read at once; one that can't be read is left out."""
+        with self._lock:
+            rows = self.connection.execute("SELECT * FROM wakes WHERE id IN (SELECT wake_id FROM occurrences WHERE state='pending') "
+                                           f"AND {self._host_filter('wakes.session_key')}").fetchall()
+        found = {}
+        for row in rows:
+            try: found[row['id']] = _record(Wake, row)
+            except (ValueError, TypeError): continue
+        return found
+
     def turns_since(self, session_key, since):
         """The turns that began in this chat since then, newest first: (wake, when)."""
         with self._lock:
