@@ -790,12 +790,19 @@ class Poller:
         occurrences=self.store.list_occurrences(state='pending')
         if self.store.backend:
             self._app_closed_until={o.id:self._app_closed_until[o.id] for o in occurrences if o.id in self._app_closed_until}
-        for o in occurrences:
+        wakes={o.wake_id:self.store.get_wake(o.wake_id) for o in occurrences}
+        for o in sorted(occurrences,key=lambda o:not self.before_the_queue(wakes[o.wake_id],o)):  # Otherwise as they came due.
             if not self.eligible(): break
             w=self.store.get_wake(o.wake_id)
             if w is None: continue  # A legacy session may have been stamped after listing.
             cache_line=self.cache_line(w)  # Pricing may fetch metadata; never hold the write lock.
             self.evaluate(w,lambda o=o,cache_line=cache_line:self.dispatch(o,cache_line=cache_line))
+
+    def before_the_queue(self,w,o):
+        """A reminder of the owner's, or an alert they asked for, doesn't wait behind the agent's own work. One that comes again within
+        the hour waits its turn: it would leave the agent none."""
+        return (w is not None and goes_first(w) and not w.role and not is_keep_warm(w)
+                and not (w.kind in RECURRING_KINDS and w.next_due_at is not None and w.next_due_at-self.due_at(w,o)<3600))
 
     def _shared_route(self, chat):
         return (not self.store.backend and chat is not None
